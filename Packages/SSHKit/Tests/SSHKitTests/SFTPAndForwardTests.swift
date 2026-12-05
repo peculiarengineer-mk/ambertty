@@ -222,6 +222,93 @@ final class SFTPAndForwardTests: XCTestCase {
 
         XCTAssertEqual(SSHConnection.sftpOperationTimeout, .seconds(30))
         XCTAssertEqual(SSHConnection.maxForwardConcurrentClients, 64)
+        XCTAssertEqual(SFTPUtil.streamChunkSize, 64 * 1024)
+        XCTAssertEqual(SFTPUtil.defaultProgressStride, 256 * 1024)
+    }
+
+    func testSFTPProgressThrottle() {
+        // Empty file reports 0 on final, never duplicates.
+        var emptyThrottle = SFTPProgressThrottle()
+        XCTAssertTrue(emptyThrottle.shouldReport(totalBytes: 0, isFinal: true))
+        XCTAssertFalse(emptyThrottle.shouldReport(totalBytes: 0, isFinal: true))
+
+        // Small file below 256 KB stride reports only at final.
+        var smallThrottle = SFTPProgressThrottle()
+        XCTAssertFalse(smallThrottle.shouldReport(totalBytes: 64 * 1024))
+        XCTAssertFalse(smallThrottle.shouldReport(totalBytes: 128 * 1024))
+        XCTAssertTrue(smallThrottle.shouldReport(totalBytes: 128 * 1024, isFinal: true))
+        XCTAssertFalse(smallThrottle.shouldReport(totalBytes: 128 * 1024, isFinal: true))
+
+        // Exact multiple of stride emits at 256 KB and 512 KB, and final does not duplicate.
+        var exactThrottle = SFTPProgressThrottle()
+        var reported: [Int64] = []
+        for chunk in 1...8 {
+            let total = Int64(chunk) * 64 * 1024
+            if exactThrottle.shouldReport(totalBytes: total) {
+                reported.append(total)
+            }
+        }
+        if exactThrottle.shouldReport(totalBytes: 512 * 1024, isFinal: true) {
+            reported.append(512 * 1024)
+        }
+        XCTAssertEqual(reported, [256 * 1024, 512 * 1024].map(Int64.init))
+
+        // Non-multiple emits at stride boundaries plus trailing final count.
+        var trailingThrottle = SFTPProgressThrottle()
+        var trailingReported: [Int64] = []
+        let samples: [Int64] = [64, 256, 300, 512, 600].map { Int64($0) * 1024 }
+        for total in samples {
+            if trailingThrottle.shouldReport(totalBytes: total) {
+                trailingReported.append(total)
+            }
+        }
+        if trailingThrottle.shouldReport(totalBytes: 600 * 1024, isFinal: true) {
+            trailingReported.append(600 * 1024)
+        }
+        XCTAssertEqual(trailingReported, [256, 512, 600].map { Int64($0) * 1024 })
+    }
+
+    func testSFTPStreamingStateGuardsBeforeConnectAndAfterClose() async throws {
+        let conn = SSHConnection(host: "127.0.0.1", username: "u", auth: .password("p"))
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sftp-stream-guard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let downloadURL = tempDir.appendingPathComponent("out.bin")
+        let uploadURL = tempDir.appendingPathComponent("in.bin")
+        try Data("hello".utf8).write(to: uploadURL)
+
+        do {
+            _ = try await conn.sftpDownloadFile(remotePath: "/etc/hosts", to: downloadURL)
+            XCTFail("Expected SFTPError.notConnected")
+        } catch let error as SFTPError {
+            XCTAssertEqual(error, .notConnected)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: downloadURL.path))
+
+        do {
+            _ = try await conn.sftpUploadFile(from: uploadURL, remotePath: "/tmp/in.bin", exclusive: true)
+            XCTFail("Expected SFTPError.notConnected")
+        } catch let error as SFTPError {
+            XCTAssertEqual(error, .notConnected)
+        }
+
+        await conn.close()
+
+        do {
+            _ = try await conn.sftpDownloadFile(remotePath: "/etc/hosts", to: downloadURL)
+            XCTFail("Expected SFTPError.notConnected after close")
+        } catch let error as SFTPError {
+            XCTAssertEqual(error, .notConnected)
+        }
+
+        do {
+            _ = try await conn.sftpUploadFile(from: uploadURL, remotePath: "/tmp/in.bin")
+            XCTFail("Expected SFTPError.notConnected after close")
+        } catch let error as SFTPError {
+            XCTAssertEqual(error, .notConnected)
+        }
     }
 
     func testSFTPUtilHelpers() {

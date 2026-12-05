@@ -6,10 +6,11 @@ import TermUI
 
 /// Sheet for browsing and managing remote files over SFTP on an active `SSHConnection`.
 struct SFTPBrowserView: View {
-    private static let maxUploadBytes = 50 * 1024 * 1024
+    nonisolated static let textPreviewByteLimit: UInt64 = 1 * 1024 * 1024
+    nonisolated static let imagePreviewByteLimit: UInt64 = 10 * 1024 * 1024
 
     struct PendingUpload {
-        let data: Data
+        let localURL: URL
         let fileName: String
         let targetDirectory: String
     }
@@ -26,9 +27,9 @@ struct SFTPBrowserView: View {
     @State private var loadedEntriesByDirectory: [String: [SFTPEntry]] = [:]
     @State private var workingStatus: String?
     @State private var activeTransferTask: Task<Void, Never>?
-    @State private var fileImportTask: Task<Void, Never>?
     @State private var mutationGeneration = 0
     @State private var previewEntry: SFTPEntry?
+    @State private var shareFile: SFTPShareFile?
     @State private var showingImporter = false
     @State private var importerTargetDirectory = ""
     @State private var showingNewFolderAlert = false
@@ -58,7 +59,7 @@ struct SFTPBrowserView: View {
         "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst", "lz4", "dmg", "pkg", "deb", "rpm",
     ]
 
-    static let imageExtensions: Set<String> = [
+    nonisolated static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "heif", "bmp", "tiff", "ico", "raw",
     ]
 
@@ -76,6 +77,13 @@ struct SFTPBrowserView: View {
             SFTPFileDetailSheet(entry: entry, connection: connection)
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 .tint(palette.accent)
+        }
+        .sheet(item: $shareFile) { item in
+            SFTPActivityShareSheet(url: item.url)
+                .presentationDetents([.medium, .large])
+                .onDisappear {
+                    item.cleanup()
+                }
         }
         .fileImporter(
             isPresented: $showingImporter,
@@ -98,16 +106,21 @@ struct SFTPBrowserView: View {
                 onRename: { entry, name in renameEntry(entry, to: name, in: renameSourceDirectory) },
                 onDelete: { entry in deleteEntry(entry, in: deleteSourceDirectory) },
                 onConfirmOverwrite: { pending in
-                    performUpload(data: pending.data, fileName: pending.fileName, in: pending.targetDirectory)
+                    performUpload(
+                        from: pending.localURL,
+                        fileName: pending.fileName,
+                        in: pending.targetDirectory,
+                        exclusive: false
+                    )
                 }
             )
         )
         .onDisappear {
-            fileImportTask?.cancel()
-            fileImportTask = nil
             activeTransferTask?.cancel()
             activeTransferTask = nil
             pendingOverwriteUpload = nil
+            shareFile?.cleanup()
+            shareFile = nil
         }
     }
 
@@ -131,6 +144,9 @@ struct SFTPBrowserView: View {
             },
             onPreviewFile: { entry in
                 previewEntry = entry
+            },
+            onDownloadFile: { entry in
+                downloadAndShare(entry)
             },
             onNewFolder: { targetDir in
                 newFolderTargetDirectory = targetDir
@@ -209,8 +225,6 @@ struct SFTPBrowserView: View {
     private func cancelActiveTransfer() {
         AppHaptics.impact(.light)
         mutationGeneration += 1
-        fileImportTask?.cancel()
-        fileImportTask = nil
         activeTransferTask?.cancel()
         activeTransferTask = nil
         workingStatus = nil
@@ -219,12 +233,19 @@ struct SFTPBrowserView: View {
     private func startMutation(
         status: String,
         failurePrefix: String,
-        operation: @escaping @MainActor () async throws -> Void
+        operation: @escaping @MainActor (@escaping @Sendable (String) -> Void) async throws -> Void
     ) {
         activeTransferTask?.cancel()
         mutationGeneration += 1
         let generation = mutationGeneration
         workingStatus = status
+
+        let updateStatus: @Sendable (String) -> Void = { newStatus in
+            Task { @MainActor in
+                guard generation == mutationGeneration else { return }
+                workingStatus = newStatus
+            }
+        }
 
         activeTransferTask = Task { @MainActor in
             defer {
@@ -234,7 +255,7 @@ struct SFTPBrowserView: View {
                 }
             }
             do {
-                try await operation()
+                try await operation(updateStatus)
             } catch is CancellationError {
                 return
             } catch {
@@ -246,7 +267,6 @@ struct SFTPBrowserView: View {
     }
 
     private func handleFileImport(_ result: Result<URL, any Error>, targetDirectory: String) {
-        fileImportTask?.cancel()
         switch result {
         case .success(let url):
             let fileName = url.lastPathComponent
@@ -254,39 +274,13 @@ struct SFTPBrowserView: View {
                 actionError = "Selected file has an invalid filename."
                 return
             }
-            let statusText = "Preparing \(fileName)…"
-            workingStatus = statusText
-            fileImportTask = Task { @MainActor in
-                defer {
-                    fileImportTask = nil
-                    if workingStatus == statusText {
-                        workingStatus = nil
-                    }
-                }
-                do {
-                    let data = try await SecurityScopedFileReader.readData(
-                        from: url,
-                        maxBytes: Self.maxUploadBytes
-                    )
-                    guard !Task.isCancelled else { return }
-                    if workingStatus == statusText {
-                        workingStatus = nil
-                    }
-                    uploadFile(data: data, fileName: fileName, in: targetDirectory)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    AppHaptics.notify(.error)
-                    actionError = "Could not read selected file: \(error.localizedDescription)"
-                }
-            }
+            uploadFile(from: url, fileName: fileName, in: targetDirectory)
         case .failure(let error):
             actionError = "Could not import file: \(error.localizedDescription)"
         }
     }
 
-    private func uploadFile(data: Data, fileName: String, in targetDir: String) {
+    private func uploadFile(from localURL: URL, fileName: String, in targetDir: String) {
         guard !targetDir.isEmpty else { return }
         guard Self.isValidEntryName(fileName) else {
             actionError = "Selected file has an invalid filename."
@@ -298,19 +292,83 @@ struct SFTPBrowserView: View {
                 actionError = "A folder named \"\(fileName)\" already exists in \(targetDir)."
                 return
             }
-            pendingOverwriteUpload = PendingUpload(data: data, fileName: fileName, targetDirectory: targetDir)
+            pendingOverwriteUpload = PendingUpload(localURL: localURL, fileName: fileName, targetDirectory: targetDir)
             return
         }
-        performUpload(data: data, fileName: fileName, in: targetDir)
+        performUpload(from: localURL, fileName: fileName, in: targetDir, exclusive: true)
     }
 
-    private func performUpload(data: Data, fileName: String, in targetDir: String) {
+    private func performUpload(from localURL: URL, fileName: String, in targetDir: String, exclusive: Bool) {
         let remotePath = SFTPPath.join(targetDir, fileName)
-        startMutation(status: "Uploading \(fileName)…", failurePrefix: "Upload failed") {
-            try await connection.sftpUploadFile(data: data, remotePath: remotePath)
+        startMutation(
+            status: Self.formatTransferStatus(verb: "Uploading", fileName: fileName, transferredBytes: 0, totalBytes: nil),
+            failurePrefix: "Upload failed"
+        ) { updateStatus in
+            let didStart = localURL.startAccessingSecurityScopedResource()
+            defer {
+                if didStart {
+                    localURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            _ = try await connection.sftpUploadFile(
+                from: localURL,
+                remotePath: remotePath,
+                exclusive: exclusive,
+                onProgress: { sent, total in
+                    updateStatus(
+                        Self.formatTransferStatus(
+                            verb: "Uploading",
+                            fileName: fileName,
+                            transferredBytes: sent,
+                            totalBytes: total
+                        )
+                    )
+                }
+            )
             guard !Task.isCancelled else { return }
             AppHaptics.notify(.success)
             triggerRefresh(for: targetDir)
+        }
+    }
+
+    private func downloadAndShare(_ entry: SFTPEntry) {
+        let expectedTotal: Int64? = entry.size > 0 ? Int64(clamping: entry.size) : nil
+        let destination = Self.makeDownloadDestination(fileName: entry.name)
+        startMutation(
+            status: Self.formatTransferStatus(
+                verb: "Downloading",
+                fileName: entry.name,
+                transferredBytes: 0,
+                totalBytes: expectedTotal
+            ),
+            failurePrefix: "Download failed"
+        ) { updateStatus in
+            do {
+                _ = try await connection.sftpDownloadFile(
+                    remotePath: entry.path,
+                    to: destination.url,
+                    onProgress: { received in
+                        updateStatus(
+                            Self.formatTransferStatus(
+                                verb: "Downloading",
+                                fileName: entry.name,
+                                transferredBytes: received,
+                                totalBytes: expectedTotal
+                            )
+                        )
+                    }
+                )
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: destination.cleanupDirectory)
+                    return
+                }
+                AppHaptics.notify(.success)
+                shareFile?.cleanup()
+                shareFile = SFTPShareFile(url: destination.url, cleanupDirectory: destination.cleanupDirectory)
+            } catch {
+                try? FileManager.default.removeItem(at: destination.cleanupDirectory)
+                throw error
+            }
         }
     }
 
@@ -322,7 +380,7 @@ struct SFTPBrowserView: View {
         }
         guard !targetDir.isEmpty else { return }
         let folderPath = SFTPPath.join(targetDir, trimmed)
-        startMutation(status: "Creating folder…", failurePrefix: "Could not create folder") {
+        startMutation(status: "Creating folder…", failurePrefix: "Could not create folder") { _ in
             try await connection.sftpMakeDirectory(path: folderPath)
             guard !Task.isCancelled else { return }
             AppHaptics.notify(.success)
@@ -339,7 +397,7 @@ struct SFTPBrowserView: View {
         }
         guard trimmed != entry.name else { return }
         let destination = SFTPPath.join(SFTPPath.parent(of: entry.path), trimmed)
-        startMutation(status: "Renaming…", failurePrefix: "Rename failed") {
+        startMutation(status: "Renaming…", failurePrefix: "Rename failed") { _ in
             try await connection.sftpRename(from: entry.path, to: destination)
             guard !Task.isCancelled else { return }
             AppHaptics.notify(.success)
@@ -348,7 +406,7 @@ struct SFTPBrowserView: View {
     }
 
     private func deleteEntry(_ entry: SFTPEntry, in targetDir: String) {
-        startMutation(status: "Deleting…", failurePrefix: "Delete failed") {
+        startMutation(status: "Deleting…", failurePrefix: "Delete failed") { _ in
             try await connection.sftpDelete(path: entry.path, isDirectory: entry.isDirectory)
             guard !Task.isCancelled else { return }
             AppHaptics.notify(.warning)
@@ -356,7 +414,43 @@ struct SFTPBrowserView: View {
         }
     }
 
-    static func isValidEntryName(_ name: String) -> Bool {
+    nonisolated static func previewByteLimit(for fileName: String) -> UInt64 {
+        let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+        return imageExtensions.contains(ext) ? imagePreviewByteLimit : textPreviewByteLimit
+    }
+
+    nonisolated static func canPreviewInline(entry: SFTPEntry) -> Bool {
+        !entry.isDirectory && entry.size <= previewByteLimit(for: entry.name)
+    }
+
+    nonisolated static func formatTransferStatus(
+        verb: String,
+        fileName: String,
+        transferredBytes: Int64,
+        totalBytes: Int64?
+    ) -> String {
+        let clampedTransferred = max(0, transferredBytes)
+        if let totalBytes, totalBytes > 0 {
+            let sentText = ByteCountFormatter.string(fromByteCount: clampedTransferred, countStyle: .file)
+            let totalText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            return "\(verb) \(fileName) (\(sentText) / \(totalText))"
+        }
+        if clampedTransferred > 0 {
+            let sentText = ByteCountFormatter.string(fromByteCount: clampedTransferred, countStyle: .file)
+            return "\(verb) \(fileName) (\(sentText))"
+        }
+        return "\(verb) \(fileName)…"
+    }
+
+    nonisolated static func makeDownloadDestination(fileName: String) -> (url: URL, cleanupDirectory: URL) {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sftp-downloads", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let safeName = isValidEntryName(fileName) ? fileName : "download"
+        return (tempDir.appendingPathComponent(safeName), tempDir)
+    }
+
+    nonisolated static func isValidEntryName(_ name: String) -> Bool {
         guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else {
             return false
         }
@@ -414,6 +508,7 @@ private struct SFTPDirectoryView: View {
     let onLoadedEntries: (String, [SFTPEntry]) -> Void
     let onNavigateToDirectory: (String) -> Void
     let onPreviewFile: (SFTPEntry) -> Void
+    let onDownloadFile: (SFTPEntry) -> Void
     let onNewFolder: (String) -> Void
     let onUploadFile: (String) -> Void
     let onRenameEntry: (SFTPEntry, String) -> Void
@@ -547,8 +642,11 @@ private struct SFTPDirectoryView: View {
             }
             .contextMenu {
                 if !entry.isDirectory {
-                    Button("Preview / Download", systemImage: "doc.text.magnifyingglass") {
+                    Button("Preview", systemImage: "doc.text.magnifyingglass") {
                         onPreviewFile(entry)
+                    }
+                    Button("Download / Share", systemImage: "square.and.arrow.up") {
+                        onDownloadFile(entry)
                     }
                 }
                 Button("Rename", systemImage: "pencil") {
@@ -809,30 +907,30 @@ private struct SFTPDirectoryView: View {
     }
 }
 
-/// Lightweight `FileDocument` wrapper for exporting downloaded SFTP data via `.fileExporter`.
-struct SFTPExportDocument: FileDocument {
-    static let readableContentTypes: [UTType] = [.data]
+/// Represents a downloaded temporary file ready to hand to the system Share Sheet, with automatic cleanup.
+private struct SFTPShareFile: Identifiable {
+    let id = UUID()
+    let url: URL
+    let cleanupDirectory: URL
 
-    var data: Data
-
-    init(data: Data = Data()) {
-        self.data = data
-    }
-
-    init(configuration: ReadConfiguration) throws {
-        self.data = configuration.file.regularFileContents ?? Data()
-    }
-
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
+    func cleanup() {
+        try? FileManager.default.removeItem(at: cleanupDirectory)
     }
 }
 
-/// File detail / image & text preview / export sheet opened when tapping a remote file in `SFTPBrowserView`.
-private struct SFTPFileDetailSheet: View {
-    private static let textPreviewByteLimit: UInt64 = 512 * 1024
-    private static let imagePreviewByteLimit: UInt64 = 5 * 1024 * 1024
+/// Presents `UIActivityViewController` directly for a file URL on disk without buffering the file in RAM.
+private struct SFTPActivityShareSheet: UIViewControllerRepresentable {
+    let url: URL
 
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// File detail / image & text preview / streaming download & share sheet opened when tapping a remote file in `SFTPBrowserView`.
+private struct SFTPFileDetailSheet: View {
     let entry: SFTPEntry
     let connection: SSHConnection
 
@@ -840,26 +938,26 @@ private struct SFTPFileDetailSheet: View {
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
     @State private var downloadedData: Data?
-    @State private var fetchedOnlyForExport = false
     @State private var previewImage: UIImage?
     @State private var previewText: String?
+    @State private var previewTooLarge = false
     @State private var isLoadingPreview = false
     @State private var isDownloadingForExport = false
+    @State private var downloadProgressStatus: String?
     @State private var errorMessage: String?
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
     @State private var previewTask: Task<Void, Never>?
     @State private var exportTask: Task<Void, Never>?
-    @State private var exportDocument: SFTPExportDocument?
-    @State private var isExporting = false
+    @State private var shareFile: SFTPShareFile?
     @State private var didStartInitialLoad = false
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
     private var fileExtension: String { URL(fileURLWithPath: entry.name).pathExtension.lowercased() }
     private var isImageFile: Bool { SFTPBrowserView.imageExtensions.contains(fileExtension) }
-    private var previewByteLimit: UInt64 { isImageFile ? Self.imagePreviewByteLimit : Self.textPreviewByteLimit }
-    private var canPreviewInline: Bool { entry.size <= previewByteLimit }
+    private var previewByteLimit: UInt64 { SFTPBrowserView.previewByteLimit(for: entry.name) }
+    private var canPreviewInline: Bool { SFTPBrowserView.canPreviewInline(entry: entry) && !previewTooLarge }
 
     private static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
@@ -900,7 +998,7 @@ private struct SFTPFileDetailSheet: View {
                         if isDownloadingForExport {
                             ProgressView()
                         } else {
-                            Label("Download / Export", systemImage: "square.and.arrow.up")
+                            Label("Download / Share", systemImage: "square.and.arrow.up")
                         }
                     }
                     .disabled(isLoadingPreview || isDownloadingForExport)
@@ -920,26 +1018,15 @@ private struct SFTPFileDetailSheet: View {
                 previewTask = nil
                 exportTask?.cancel()
                 exportTask = nil
-                clearExportOnlyData()
+                shareFile?.cleanup()
+                shareFile = nil
             }
-            .fileExporter(
-                isPresented: $isExporting,
-                document: exportDocument,
-                contentType: .data,
-                defaultFilename: entry.name
-            ) { result in
-                switch result {
-                case .success:
-                    AppHaptics.notify(.success)
-                case .failure(let error):
-                    errorMessage = "Export failed: \(error.localizedDescription)"
-                }
-                clearExportOnlyData()
-            }
-            .onChange(of: isExporting) { _, exporting in
-                if !exporting {
-                    clearExportOnlyData()
-                }
+            .sheet(item: $shareFile) { item in
+                SFTPActivityShareSheet(url: item.url)
+                    .presentationDetents([.medium, .large])
+                    .onDisappear {
+                        item.cleanup()
+                    }
             }
         }
     }
@@ -1009,7 +1096,7 @@ private struct SFTPFileDetailSheet: View {
             Button {
                 startExport()
             } label: {
-                Label("Export…", systemImage: "square.and.arrow.up")
+                Label("Share…", systemImage: "square.and.arrow.up")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -1070,30 +1157,44 @@ private struct SFTPFileDetailSheet: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Files larger than \(Self.byteFormatter.string(fromByteCount: Int64(previewByteLimit))) are not previewed inline. Download to view or save to Files.")
+                    Text("Files larger than \(Self.byteFormatter.string(fromByteCount: Int64(previewByteLimit))) are not previewed inline. Tap Download / Share below to stream the full file at unlimited size.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
 
             Section {
-                Button {
-                    startExport()
-                } label: {
-                    HStack {
-                        Spacer()
-                        if isDownloadingForExport {
+                if isDownloadingForExport {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
                             ProgressView()
-                                .padding(.trailing, 6)
-                            Text("Downloading…")
-                        } else {
-                            Label("Download / Export…", systemImage: "square.and.arrow.up")
+                            Text(downloadProgressStatus ?? "Downloading…")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Button("Cancel Download", role: .cancel) {
+                            cancelExport()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .fontWeight(.semibold)
+                    .padding(.vertical, 4)
+                } else {
+                    Button {
+                        startExport()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("Download / Share…", systemImage: "square.and.arrow.up")
+                            Spacer()
+                        }
+                        .fontWeight(.semibold)
+                    }
+                    .disabled(isLoadingPreview)
                 }
-                .disabled(isLoadingPreview || isDownloadingForExport)
             }
         }
         .listStyle(.insetGrouped)
@@ -1119,7 +1220,7 @@ private struct SFTPFileDetailSheet: View {
             )
             guard !Task.isCancelled else { return }
             downloadedData = data
-            fetchedOnlyForExport = false
+            previewTooLarge = false
             if isImageFile, let image = UIImage(data: data) {
                 previewImage = image
                 previewText = nil
@@ -1132,6 +1233,10 @@ private struct SFTPFileDetailSheet: View {
             }
         } catch is CancellationError {
             return
+        } catch SFTPError.fileTooLarge {
+            guard !Task.isCancelled else { return }
+            previewTooLarge = true
+            errorMessage = nil
         } catch {
             guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
@@ -1146,38 +1251,79 @@ private struct SFTPFileDetailSheet: View {
         }
     }
 
+    private func cancelExport() {
+        AppHaptics.impact(.light)
+        exportTask?.cancel()
+        exportTask = nil
+        isDownloadingForExport = false
+        downloadProgressStatus = nil
+    }
+
     private func exportFile() async {
+        let destination = SFTPBrowserView.makeDownloadDestination(fileName: entry.name)
+        let expectedTotal: Int64? = entry.size > 0 ? Int64(clamping: entry.size) : nil
+
         if let downloadedData {
-            exportDocument = SFTPExportDocument(data: downloadedData)
-            isExporting = true
+            do {
+                try FileManager.default.createDirectory(
+                    at: destination.cleanupDirectory,
+                    withIntermediateDirectories: true
+                )
+                try downloadedData.write(to: destination.url, options: .atomic)
+                shareFile?.cleanup()
+                shareFile = SFTPShareFile(url: destination.url, cleanupDirectory: destination.cleanupDirectory)
+            } catch {
+                try? FileManager.default.removeItem(at: destination.cleanupDirectory)
+                AppHaptics.notify(.error)
+                errorMessage = "Export failed: \(error.localizedDescription)"
+            }
             return
         }
 
         isDownloadingForExport = true
+        downloadProgressStatus = SFTPBrowserView.formatTransferStatus(
+            verb: "Downloading",
+            fileName: entry.name,
+            transferredBytes: 0,
+            totalBytes: expectedTotal
+        )
         errorMessage = nil
-        defer { isDownloadingForExport = false }
+        defer {
+            isDownloadingForExport = false
+            downloadProgressStatus = nil
+        }
 
         do {
-            let data = try await connection.sftpDownloadFile(remotePath: entry.path)
-            guard !Task.isCancelled else { return }
-            downloadedData = data
-            fetchedOnlyForExport = true
-            exportDocument = SFTPExportDocument(data: data)
-            isExporting = true
+            _ = try await connection.sftpDownloadFile(
+                remotePath: entry.path,
+                to: destination.url,
+                onProgress: { received in
+                    let formatted = SFTPBrowserView.formatTransferStatus(
+                        verb: "Downloading",
+                        fileName: entry.name,
+                        transferredBytes: received,
+                        totalBytes: expectedTotal
+                    )
+                    Task { @MainActor in
+                        downloadProgressStatus = formatted
+                    }
+                }
+            )
+            guard !Task.isCancelled else {
+                try? FileManager.default.removeItem(at: destination.cleanupDirectory)
+                return
+            }
+            AppHaptics.notify(.success)
+            shareFile?.cleanup()
+            shareFile = SFTPShareFile(url: destination.url, cleanupDirectory: destination.cleanupDirectory)
         } catch is CancellationError {
+            try? FileManager.default.removeItem(at: destination.cleanupDirectory)
             return
         } catch {
+            try? FileManager.default.removeItem(at: destination.cleanupDirectory)
             guard !Task.isCancelled else { return }
             AppHaptics.notify(.error)
             errorMessage = "Download failed: \(error.localizedDescription)"
-        }
-    }
-
-    private func clearExportOnlyData() {
-        exportDocument = nil
-        if fetchedOnlyForExport {
-            downloadedData = nil
-            fetchedOnlyForExport = false
         }
     }
 

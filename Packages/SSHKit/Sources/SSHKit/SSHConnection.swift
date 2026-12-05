@@ -1143,6 +1143,88 @@ public actor SSHConnection: Session {
         }
     }
 
+    /// Streams a remote file directly to `localURL` in constant 64 KB memory with no file size limit.
+    public func sftpDownloadFile(
+        remotePath: String,
+        to localURL: URL,
+        onProgress: (@Sendable (Int64) -> Void)? = nil
+    ) async throws -> Int64 {
+        guard lifecycle == .connected, session != nil else { throw SFTPError.notConnected }
+        let remotePathLen = try SFTPUtil.pathLength(remotePath)
+        try await acquireLock(.sftp)
+        defer { releaseLock(.sftp) }
+        let sftp = try await ensureSFTP()
+
+        let (handleID, handle) = try await openSFTPHandle(sftp: sftp, context: remotePath) {
+            remotePath.withCString { ptr in
+                libssh2_sftp_open_ex(
+                    sftp,
+                    ptr,
+                    remotePathLen,
+                    UInt(LIBSSH2_FXF_READ),
+                    0,
+                    LIBSSH2_SFTP_OPENFILE
+                )
+            }
+        }
+
+        let chunkCapacity = SFTPUtil.streamChunkSize
+        let chunkBuf = UnsafeMutablePointer<CChar>.allocate(capacity: chunkCapacity)
+        defer { chunkBuf.deallocate() }
+
+        var fileHandle: FileHandle?
+        var createdLocalFile = false
+
+        do {
+            let parentDir = localURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            guard FileManager.default.createFile(atPath: localURL.path, contents: nil) else {
+                throw SFTPError.ioFailed("Failed to create local file at \(localURL.path)")
+            }
+            createdLocalFile = true
+            let fh = try FileHandle(forWritingTo: localURL)
+            fileHandle = fh
+
+            var totalBytes: Int64 = 0
+            var throttle = SFTPProgressThrottle()
+            while true {
+                try Task.checkCancellation()
+                let n = try await performSFTP(sftp: sftp, context: remotePath) {
+                    libssh2_sftp_read(handle, chunkBuf, chunkCapacity)
+                }
+                if n == 0 { break }
+                let chunk = Data(
+                    bytesNoCopy: UnsafeMutableRawPointer(chunkBuf),
+                    count: n,
+                    deallocator: .none
+                )
+                try fh.write(contentsOf: chunk)
+                totalBytes += Int64(n)
+                if throttle.shouldReport(totalBytes: totalBytes) {
+                    onProgress?(totalBytes)
+                }
+            }
+
+            fileHandle = nil
+            try fh.close()
+            if throttle.shouldReport(totalBytes: totalBytes, isFinal: true) {
+                onProgress?(totalBytes)
+            }
+            await closeSFTPHandle(handleID: handleID)
+            return totalBytes
+        } catch {
+            if let fh = fileHandle {
+                try? fh.close()
+                fileHandle = nil
+            }
+            if createdLocalFile {
+                try? FileManager.default.removeItem(at: localURL)
+            }
+            await closeSFTPHandle(handleID: handleID)
+            throw error
+        }
+    }
+
     /// Uploads `data` to `remotePath` (creating or truncating the remote file).
     public func sftpUploadFile(data: Data, remotePath: String, permissions: Int = 0o644, exclusive: Bool = false) async throws {
         guard lifecycle == .connected, session != nil else { throw SFTPError.notConnected }
@@ -1186,6 +1268,81 @@ public actor SSHConnection: Session {
                 offset += written
             }
             await closeSFTPHandle(handleID: handleID)
+        } catch {
+            await closeSFTPHandle(handleID: handleID)
+            throw error
+        }
+    }
+
+    /// Streams a local file at `localURL` directly to `remotePath` in constant 64 KB memory with no file size limit.
+    public func sftpUploadFile(
+        from localURL: URL,
+        remotePath: String,
+        permissions: Int = 0o644,
+        exclusive: Bool = false,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws -> Int64 {
+        guard lifecycle == .connected, session != nil else { throw SFTPError.notConnected }
+        let remotePathLen = try SFTPUtil.pathLength(remotePath)
+        let fileHandle = try FileHandle(forReadingFrom: localURL)
+        defer { try? fileHandle.close() }
+        let totalSize: Int64? = (try? localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+
+        try await acquireLock(.sftp)
+        defer { releaseLock(.sftp) }
+        let sftp = try await ensureSFTP()
+
+        let flags = SFTPUtil.uploadOpenFlags(exclusive: exclusive)
+        let (handleID, handle) = try await openSFTPHandle(sftp: sftp, context: remotePath) {
+            remotePath.withCString { ptr in
+                libssh2_sftp_open_ex(
+                    sftp,
+                    ptr,
+                    remotePathLen,
+                    flags,
+                    permissions,
+                    LIBSSH2_SFTP_OPENFILE
+                )
+            }
+        }
+
+        do {
+            var totalSent: Int64 = 0
+            var throttle = SFTPProgressThrottle()
+            while true {
+                try Task.checkCancellation()
+                guard let chunk = try fileHandle.read(upToCount: SFTPUtil.streamChunkSize), !chunk.isEmpty else {
+                    break
+                }
+                var offset = 0
+                while offset < chunk.count {
+                    try Task.checkCancellation()
+                    let remaining = chunk.count - offset
+                    let written = try await performSFTP(sftp: sftp, context: remotePath) {
+                        chunk.withUnsafeBytes { raw in
+                            guard let base = raw.baseAddress else { return 0 }
+                            return libssh2_sftp_write(
+                                handle,
+                                base.assumingMemoryBound(to: CChar.self) + offset,
+                                remaining
+                            )
+                        }
+                    }
+                    guard written > 0 else {
+                        throw SFTPError.ioFailed("Failed writing \(remotePath): short write (0 bytes)")
+                    }
+                    offset += written
+                    totalSent += Int64(written)
+                    if throttle.shouldReport(totalBytes: totalSent) {
+                        onProgress?(totalSent, totalSize)
+                    }
+                }
+            }
+            if throttle.shouldReport(totalBytes: totalSent, isFinal: true) {
+                onProgress?(totalSent, totalSize)
+            }
+            await closeSFTPHandle(handleID: handleID)
+            return totalSent
         } catch {
             await closeSFTPHandle(handleID: handleID)
             throw error

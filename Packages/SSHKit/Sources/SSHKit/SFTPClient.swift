@@ -166,6 +166,9 @@ enum SFTPUtil {
         }
     }
 
+    static let streamChunkSize = 64 * 1024
+    static let defaultProgressStride: Int64 = 256 * 1024
+
     static func uploadOpenFlags(exclusive: Bool) -> UInt {
         var flags = UInt(LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC)
         if exclusive {
@@ -183,5 +186,27 @@ enum SFTPUtil {
 
     static func pathLength(_ path: String) throws -> UInt32 {
         try sftpLength(byteCount: path.utf8.count)
+    }
+}
+
+/// Throttles streaming SFTP progress callbacks so UI updates fire every `stride` bytes plus the final byte count.
+struct SFTPProgressThrottle: Sendable {
+    let stride: Int64
+    private(set) var lastReportedBytes: Int64 = -1
+
+    init(stride: Int64 = SFTPUtil.defaultProgressStride) {
+        self.stride = max(1, stride)
+    }
+
+    mutating func shouldReport(totalBytes: Int64, isFinal: Bool = false) -> Bool {
+        if isFinal {
+            guard lastReportedBytes != totalBytes else { return false }
+            lastReportedBytes = totalBytes
+            return true
+        }
+        let baseline = max(lastReportedBytes, 0)
+        guard totalBytes - baseline >= stride else { return false }
+        lastReportedBytes = totalBytes
+        return true
     }
 }
