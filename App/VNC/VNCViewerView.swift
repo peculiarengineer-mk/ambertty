@@ -1,5 +1,6 @@
 import SSHKit
 import Store
+import SwiftData
 import SwiftUI
 import TermUI
 import UIKit
@@ -27,6 +28,7 @@ struct VNCViewerView: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Query private var hosts: [Host]
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
     @State private var session = VNCTunnelSession()
@@ -38,6 +40,7 @@ struct VNCViewerView: View {
     @State private var fitToScreenTrigger: Int = 0
     @State private var isKeyboardActive: Bool = false
     @State private var showingSettingsPopover: Bool = false
+    @State private var usernameInput: String = ""
     @State private var passwordInput: String = ""
     @State private var savePasswordToKeychain: Bool = true
     @State private var toastMessage: String?
@@ -624,18 +627,38 @@ struct VNCViewerView: View {
                         theme: theme
                     )
 
-                    Text("VNC Authentication")
+                    Text(session.authRequiresUsername ? "macOS Screen Sharing" : "VNC Authentication")
                         .font(.title3.bold())
                         .foregroundStyle(theme.foregroundColor)
 
-                    Text("Enter the VNC password for \(hostTitle) (\(session.remoteHost):\(session.remotePort)).")
+                    Text(
+                        session.authRequiresUsername
+                            ? "Enter your macOS username and password for Screen Sharing."
+                            : "Enter the VNC password for \(hostTitle) (\(session.remoteHost):\(session.remotePort))."
+                    )
                         .font(.footnote)
                         .foregroundStyle(theme.secondaryForegroundColor)
                         .multilineTextAlignment(.center)
                 }
 
                 VStack(spacing: 12) {
-                    SecureField("VNC Password", text: $passwordInput)
+                    if session.authRequiresUsername {
+                        TextField("macOS / VNC Username", text: $usernameInput)
+                            .textContentType(.username)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.next)
+                            .padding(12)
+                            .background(
+                                palette.inputFill,
+                                in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                            )
+                    }
+
+                    SecureField(
+                        session.authRequiresUsername ? "Password" : "VNC Password",
+                        text: $passwordInput
+                    )
                         .textContentType(.password)
                         .submitLabel(.go)
                         .onSubmit {
@@ -647,7 +670,10 @@ struct VNCViewerView: View {
                             in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
                         )
 
-                    Toggle("Save password in Keychain", isOn: $savePasswordToKeychain)
+                    Toggle(
+                        session.authRequiresUsername ? "Save credentials" : "Save password in Keychain",
+                        isOn: $savePasswordToKeychain
+                    )
                         .font(.subheadline)
                         .foregroundStyle(theme.foregroundColor)
                 }
@@ -666,14 +692,22 @@ struct VNCViewerView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .tint(palette.proBrandAmber)
-                .disabled(passwordInput.isEmpty)
+                .disabled(
+                    passwordInput.isEmpty
+                        || (session.authRequiresUsername && usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                )
 
                 Spacer()
             }
             .padding(20)
             .background(theme.backgroundColor.ignoresSafeArea())
-            .navigationTitle("VNC Password")
+            .navigationTitle(session.authRequiresUsername ? "Sign In" : "VNC Password")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if usernameInput.isEmpty && !session.username.isEmpty {
+                    usernameInput = session.username
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -759,10 +793,13 @@ struct VNCViewerView: View {
         guard savedConnection == nil, let port = parsedPort else { return }
         let host = remoteHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { return }
+        let existing = VNCPreferencesStore.load(for: hostID)
         let config = VNCHostConfig(
             remoteHost: host,
             remotePort: port,
-            viewOnly: viewOnlyToggle
+            username: existing.username,
+            viewOnly: viewOnlyToggle,
+            scalingMode: existing.scalingMode
         )
         VNCPreferencesStore.save(config, for: hostID)
     }
@@ -781,16 +818,47 @@ struct VNCViewerView: View {
         }
     }
 
+    private func resolvedInitialUsername() -> String {
+        if let savedConnection {
+            let savedUser = savedConnection.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !savedUser.isEmpty {
+                return savedUser
+            }
+            if let tunnelID = savedConnection.sshTunnelHostID,
+               let tunnelHost = hosts.first(where: { $0.id == tunnelID }) {
+                return tunnelHost.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return ""
+        }
+
+        let prefsUser = VNCPreferencesStore.load(for: hostID).username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prefsUser.isEmpty {
+            return prefsUser
+        }
+        if let sshHost = hosts.first(where: { $0.id == hostID }) {
+            return sshHost.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
     private func startConnection() {
         guard let port = parsedPort else { return }
         let host = remoteHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { return }
 
+        let initialUsername = resolvedInitialUsername()
+        if usernameInput.isEmpty && !initialUsername.isEmpty {
+            usernameInput = initialUsername
+        }
+
         if let connection {
+            let existing = VNCPreferencesStore.load(for: hostID)
             let config = VNCHostConfig(
                 remoteHost: host,
                 remotePort: port,
-                viewOnly: viewOnlyToggle
+                username: savedConnection == nil ? existing.username : (savedConnection?.username ?? ""),
+                viewOnly: viewOnlyToggle,
+                scalingMode: existing.scalingMode
             )
             if savedConnection == nil {
                 VNCPreferencesStore.save(config, for: hostID)
@@ -799,7 +867,9 @@ struct VNCViewerView: View {
                 connection: connection,
                 hostID: hostID,
                 hostLabel: hostTitle,
-                config: config
+                config: config,
+                savedConnection: savedConnection,
+                defaultUsername: initialUsername
             )
         } else {
             session.connectDirect(
@@ -807,15 +877,22 @@ struct VNCViewerView: View {
                 hostLabel: hostTitle,
                 hostname: host,
                 port: port,
-                viewOnly: viewOnlyToggle
+                username: initialUsername,
+                viewOnly: viewOnlyToggle,
+                savedConnection: savedConnection
             )
         }
     }
 
     private func submitEnteredPassword() {
         let entered = passwordInput
+        let enteredUsername = usernameInput
         passwordInput = ""
-        session.submitPassword(entered, saveToKeychain: savePasswordToKeychain)
+        session.submitCredentials(
+            username: enteredUsername,
+            password: entered,
+            saveCredentials: savePasswordToKeychain
+        )
     }
 
     private func showToast(_ message: String) {

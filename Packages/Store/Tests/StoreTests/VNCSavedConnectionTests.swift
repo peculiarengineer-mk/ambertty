@@ -106,8 +106,18 @@ final class VNCSavedConnectionTests: XCTestCase {
         XCTAssertEqual(VNCSavedConnectionStore.loadAll(defaults: defaults), [])
 
         // Upserting after corrupt data overwrites cleanly.
-        let valid = VNCSavedConnection(label: "Studio", hostname: "192.168.1.9", port: 5900)
+        let valid = VNCSavedConnection(label: "Studio", hostname: "192.168.1.9", port: 5900, username: "keith")
         VNCSavedConnectionStore.upsert(valid, defaults: defaults)
         XCTAssertEqual(VNCSavedConnectionStore.loadAll(defaults: defaults), [valid])
+        XCTAssertEqual(VNCSavedConnectionStore.loadAll(defaults: defaults).first?.username, "keith")
+    }
+
+    func testLegacyJSONWithoutUsernameDecodesCleanly() throws {
+        let legacyJSON = #"{"label":"Mac Mini","hostname":"192.168.1.50","port":5900,"viewOnly":false}"#
+        let decoded = try JSONDecoder().decode(VNCSavedConnection.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.label, "Mac Mini")
+        XCTAssertEqual(decoded.hostname, "192.168.1.50")
+        XCTAssertEqual(decoded.port, 5900)
+        XCTAssertEqual(decoded.username, "")
     }
 }

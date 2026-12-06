@@ -142,6 +142,22 @@ final class VNCPreferencesTests: XCTestCase {
     func testPartialJSONDecodesWithDefaults() throws {
         let decoded = try JSONDecoder().decode(VNCHostConfig.self, from: Data("{}".utf8))
         XCTAssertEqual(decoded, .defaultConfig)
+        XCTAssertEqual(decoded.username, "")
+
+        // Legacy JSON without `username` decodes cleanly with empty username.
+        let legacyJSON = #"{"remoteHost":"10.0.0.5","remotePort":5901,"viewOnly":true,"scalingMode":"actualSize"}"#
+        let legacy = try JSONDecoder().decode(VNCHostConfig.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacy.remoteHost, "10.0.0.5")
+        XCTAssertEqual(legacy.remotePort, 5901)
+        XCTAssertEqual(legacy.username, "")
+        XCTAssertTrue(legacy.viewOnly)
+        XCTAssertEqual(legacy.scalingMode, .actualSize)
+
+        // Round-trip with username preserved.
+        let withUser = VNCHostConfig(remoteHost: "127.0.0.1", remotePort: 5900, username: "keith")
+        let encoded = try JSONEncoder().encode(withUser)
+        let roundTripped = try JSONDecoder().decode(VNCHostConfig.self, from: encoded)
+        XCTAssertEqual(roundTripped.username, "keith")
     }
 
     // MARK: - Keychain VNC Password Helpers

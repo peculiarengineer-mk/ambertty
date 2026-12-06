@@ -6,6 +6,7 @@ public struct VNCSavedConnection: Identifiable, Codable, Equatable, Hashable, Se
     public var label: String
     public var hostname: String
     public var port: UInt16
+    public var username: String
     /// `nil` means Direct VNC; non-nil tunnels over `-L` through the referenced saved SSH `Host`.
     public var sshTunnelHostID: UUID?
     public var viewOnly: Bool
@@ -17,6 +18,7 @@ public struct VNCSavedConnection: Identifiable, Codable, Equatable, Hashable, Se
         label: String = "",
         hostname: String = "",
         port: UInt16 = 5900,
+        username: String = "",
         sshTunnelHostID: UUID? = nil,
         viewOnly: Bool = false,
         createdAt: Date = Date(),
@@ -26,6 +28,7 @@ public struct VNCSavedConnection: Identifiable, Codable, Equatable, Hashable, Se
         self.label = label
         self.hostname = hostname
         self.port = port
+        self.username = username
         self.sshTunnelHostID = sshTunnelHostID
         self.viewOnly = viewOnly
         self.createdAt = createdAt
@@ -51,6 +54,7 @@ public struct VNCSavedConnection: Identifiable, Codable, Equatable, Hashable, Se
         case label
         case hostname
         case port
+        case username
         case sshTunnelHostID
         case viewOnly
         case createdAt
@@ -63,6 +67,7 @@ public struct VNCSavedConnection: Identifiable, Codable, Equatable, Hashable, Se
         label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
         hostname = try container.decodeIfPresent(String.self, forKey: .hostname) ?? ""
         port = try container.decodeIfPresent(UInt16.self, forKey: .port) ?? 5900
+        username = try container.decodeIfPresent(String.self, forKey: .username) ?? ""
         sshTunnelHostID = try container.decodeIfPresent(UUID.self, forKey: .sshTunnelHostID)
         viewOnly = try container.decodeIfPresent(Bool.self, forKey: .viewOnly) ?? false
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()

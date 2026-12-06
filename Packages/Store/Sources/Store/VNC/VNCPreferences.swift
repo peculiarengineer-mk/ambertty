@@ -10,6 +10,7 @@ public enum VNCScalingMode: String, Codable, Equatable, Hashable, CaseIterable, 
 public struct VNCHostConfig: Codable, Equatable, Hashable, Sendable {
     public var remoteHost: String
     public var remotePort: UInt16
+    public var username: String
     public var viewOnly: Bool
     public var scalingMode: VNCScalingMode
 
@@ -18,11 +19,13 @@ public struct VNCHostConfig: Codable, Equatable, Hashable, Sendable {
     public init(
         remoteHost: String = "127.0.0.1",
         remotePort: UInt16 = 5900,
+        username: String = "",
         viewOnly: Bool = false,
         scalingMode: VNCScalingMode = .fit
     ) {
         self.remoteHost = remoteHost
         self.remotePort = remotePort
+        self.username = username
         self.viewOnly = viewOnly
         self.scalingMode = scalingMode
     }
@@ -30,6 +33,7 @@ public struct VNCHostConfig: Codable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case remoteHost
         case remotePort
+        case username
         case viewOnly
         case scalingMode
     }
@@ -38,6 +42,7 @@ public struct VNCHostConfig: Codable, Equatable, Hashable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         remoteHost = try container.decodeIfPresent(String.self, forKey: .remoteHost) ?? "127.0.0.1"
         remotePort = try container.decodeIfPresent(UInt16.self, forKey: .remotePort) ?? 5900
+        username = try container.decodeIfPresent(String.self, forKey: .username) ?? ""
         viewOnly = try container.decodeIfPresent(Bool.self, forKey: .viewOnly) ?? false
         scalingMode = try container.decodeIfPresent(VNCScalingMode.self, forKey: .scalingMode) ?? .fit
     }

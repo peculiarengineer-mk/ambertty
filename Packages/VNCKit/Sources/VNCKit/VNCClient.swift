@@ -3,11 +3,24 @@ import Foundation
 import Network
 import os
 
+/// Credentials supplied for VNC authentication.
+/// `username` is used for Apple Remote Desktop (`ARD`, security type `30`) and ignored for standard `VNCAuth` (`2`).
+public struct VNCCredentials: Sendable, Equatable {
+    public let username: String
+    public let password: String
+
+    public init(username: String = "", password: String) {
+        self.username = username
+        self.password = password
+    }
+}
+
 /// Connection lifecycle state for `VNCClient`.
 public enum VNCClientState: Sendable, Equatable {
     case disconnected
     case connecting
     case awaitingPassword
+    case awaitingCredentials(requiresUsername: Bool)
     case connected(desktopName: String, width: Int, height: Int)
     case failed(String)
 }
@@ -60,6 +73,31 @@ public actor VNCClient {
         port: UInt16,
         passwordProvider: (@Sendable () async -> String?)? = nil
     ) async throws {
+        let provider: (@Sendable (_ requiresUsername: Bool) async -> VNCCredentials?)?
+        if let passwordProvider {
+            provider = { _ in
+                guard let password = await passwordProvider() else { return nil }
+                return VNCCredentials(username: "", password: password)
+            }
+        } else {
+            provider = nil
+        }
+        try await connect(host: host, port: port, credentialsProvider: provider)
+    }
+
+    /// Connects to a VNC server, completes the RFB handshake and authentication (including
+    /// Apple Remote Desktop security type `30`), and starts the background framebuffer update loop.
+    ///
+    /// - Parameters:
+    ///   - host: Hostname or IP address (defaults to `"127.0.0.1"` for SSH `-L` tunnels).
+    ///   - port: TCP port (e.g. `5900` or local forwarded port).
+    ///   - credentialsProvider: Async closure invoked when the server requires authentication.
+    ///     `requiresUsername` is `true` for Apple Remote Desktop (`30`) and `false` for `VNCAuth` (`2`).
+    public func connect(
+        host: String = "127.0.0.1",
+        port: UInt16,
+        credentialsProvider: (@Sendable (_ requiresUsername: Bool) async -> VNCCredentials?)?
+    ) async throws {
         // Tear down any previous connection without finishing the event stream
         receiveTask?.cancel()
         receiveTask = nil
@@ -86,11 +124,11 @@ public actor VNCClient {
             let version = try RFBVersion.negotiate(serverBanner: serverBanner)
             try await conn.send(version.wireData)
 
-            // 2. Security handshake (RFC 6143 §7.1.2 & §7.1.3)
+            // 2. Security handshake (RFC 6143 §7.1.2 & §7.1.3 + Apple Remote Desktop)
             try await performSecurityHandshake(
                 conn: conn,
                 version: version,
-                passwordProvider: passwordProvider
+                credentialsProvider: credentialsProvider
             )
 
             // 3. ClientInit & ServerInit (RFC 6143 §7.3)
@@ -197,7 +235,7 @@ public actor VNCClient {
     private func performSecurityHandshake(
         conn: RFBConnection,
         version: RFBVersion,
-        passwordProvider: (@Sendable () async -> String?)?
+        credentialsProvider: (@Sendable (_ requiresUsername: Bool) async -> VNCCredentials?)?
     ) async throws {
         let chosenSecurity: RFBSecurityType
 
@@ -223,30 +261,54 @@ public actor VNCClient {
                 throw RFBError.securityFailed(reason)
             }
             let offered = Array(try await conn.readExact(count))
-            if offered.contains(RFBSecurityType.none.rawValue) {
-                chosenSecurity = .none
-            } else if offered.contains(RFBSecurityType.vncAuth.rawValue) {
-                chosenSecurity = .vncAuth
-            } else {
+            guard let selected = RFBSecurityType.selectPreferred(from: offered) else {
                 throw RFBError.unsupportedSecurityTypes(offered)
             }
+            chosenSecurity = selected
             try await conn.send(Data([chosenSecurity.rawValue]))
         }
 
         if chosenSecurity == .vncAuth {
             let challenge = try await conn.readExact(16)
             updateState(.awaitingPassword)
-            guard let password = await passwordProvider?() else {
+            guard let credentials = await credentialsProvider?(false) else {
                 throw RFBError.authenticationCancelled
             }
-            guard let response = VNCAuthDES.encryptChallenge(challenge, password: password) else {
+            guard let response = VNCAuthDES.encryptChallenge(challenge, password: credentials.password) else {
                 throw RFBError.authenticationFailed("Invalid VNC challenge length")
             }
             try await conn.send(response)
+        } else if chosenSecurity == .appleRemoteDesktop {
+            let header = try await conn.readExact(4)
+            let generator = header.readUInt16BE(at: 0)
+            let keyLength = Int(header.readUInt16BE(at: 2))
+            guard (1...512).contains(keyLength) else {
+                throw RFBError.authenticationFailed("Invalid ARD key length: \(keyLength)")
+            }
+            let payload = try await conn.readExact(2 * keyLength)
+            let prime = Data(payload.prefix(keyLength))
+            let serverPublicKey = Data(payload.suffix(keyLength))
+            let challenge = try VNCARDChallenge(
+                generator: generator,
+                keyLength: keyLength,
+                prime: prime,
+                serverPublicKey: serverPublicKey
+            )
+
+            updateState(.awaitingCredentials(requiresUsername: true))
+            guard let credentials = await credentialsProvider?(true) else {
+                throw RFBError.authenticationCancelled
+            }
+            let response = try VNCAuthARD.makeResponse(
+                challenge: challenge,
+                username: credentials.username,
+                password: credentials.password
+            )
+            try await conn.send(response)
         }
 
-        // SecurityResult is always sent in RFB 3.8, and for VNCAuth in 3.3 / 3.7.
-        if version == .v3_8 || chosenSecurity == .vncAuth {
+        // SecurityResult is always sent in RFB 3.8, and for VNCAuth / ARD in 3.3 / 3.7.
+        if version == .v3_8 || chosenSecurity == .vncAuth || chosenSecurity == .appleRemoteDesktop {
             let resultData = try await conn.readExact(4)
             let result = resultData.readUInt32BE(at: 0)
             if result != 0 {

@@ -23,6 +23,8 @@ final class VNCTunnelSession {
     private(set) var currentImage: CGImage?
     private(set) var remotePort: UInt16 = 5900
     private(set) var remoteHost: String = "127.0.0.1"
+    private(set) var username: String = ""
+    private(set) var authRequiresUsername: Bool = false
     var viewOnly: Bool = false
     private(set) var isPostQuantumTunnel: Bool = false
     private(set) var isDirectConnection: Bool = false
@@ -55,7 +57,8 @@ final class VNCTunnelSession {
 
     private let teardownBox = TeardownBox()
     private var activeHostID: UUID?
-    private var passwordContinuation: CheckedContinuation<String?, Never>?
+    private var activeSavedConnection: VNCSavedConnection?
+    private var credentialsContinuation: CheckedContinuation<VNCCredentials?, Never>?
     private var skipKeychainOnNextAuth: Bool = false
     private var lastAuthUsedKeychain: Bool = false
 
@@ -83,7 +86,9 @@ final class VNCTunnelSession {
         connection: SSHConnection,
         hostID: UUID,
         hostLabel: String,
-        config: VNCHostConfig
+        config: VNCHostConfig,
+        savedConnection: VNCSavedConnection? = nil,
+        defaultUsername: String = ""
     ) {
         let connectTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -91,7 +96,9 @@ final class VNCTunnelSession {
                 connection: connection,
                 hostID: hostID,
                 hostLabel: hostLabel,
-                config: config
+                config: config,
+                savedConnection: savedConnection,
+                defaultUsername: defaultUsername
             )
         }
         teardownBox.lock.withLock { $0.connectTask?.cancel(); $0.connectTask = connectTask }
@@ -103,12 +110,18 @@ final class VNCTunnelSession {
         hostLabel: String,
         hostname: String,
         port: UInt16,
-        viewOnly: Bool
+        username: String = "",
+        viewOnly: Bool,
+        savedConnection: VNCSavedConnection? = nil
     ) {
         let trimmedHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         activeHostID = hostID
+        activeSavedConnection = savedConnection
         remoteHost = trimmedHost
         remotePort = port
+        self.username = trimmedUser
+        self.authRequiresUsername = false
         self.viewOnly = viewOnly
         isPostQuantumTunnel = false
         isDirectConnection = true
@@ -122,7 +135,9 @@ final class VNCTunnelSession {
                 hostLabel: hostLabel,
                 hostname: trimmedHost,
                 port: port,
-                viewOnly: viewOnly
+                username: trimmedUser,
+                viewOnly: viewOnly,
+                savedConnection: savedConnection
             )
         }
         teardownBox.lock.withLock { $0.connectTask?.cancel(); $0.connectTask = connectTask }
@@ -130,7 +145,7 @@ final class VNCTunnelSession {
 
     /// Disconnects the VNC client and always tears down the active SSH `-L` local port forward.
     func disconnect() async {
-        resolvePendingPassword(with: nil)
+        resolvePendingCredentials(with: nil)
         clearModifierLatches()
 
         let resources = teardownBox.takeAll()
@@ -147,30 +162,56 @@ final class VNCTunnelSession {
         currentImage = nil
         isPostQuantumTunnel = false
         isDirectConnection = false
+        authRequiresUsername = false
         if state != .idle {
             state = .idle
         }
     }
 
-    /// Submits a password to an awaiting VNC authentication challenge.
-    func submitPassword(_ password: String, saveToKeychain: Bool) {
-        if saveToKeychain, let hostID = activeHostID, !password.isEmpty {
-            try? KeychainStore().saveVNCPassword(
-                password,
-                for: hostID,
-                synchronizable: AppContainer.syncEnabledAtLaunch
-            )
+    /// Submits credentials (optional username for ARD + password) to an awaiting VNC authentication challenge.
+    func submitCredentials(username: String, password: String, saveCredentials: Bool) {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if authRequiresUsername || !trimmedUser.isEmpty {
+            self.username = trimmedUser
         }
+
+        if saveCredentials, let hostID = activeHostID {
+            if !password.isEmpty {
+                try? KeychainStore().saveVNCPassword(
+                    password,
+                    for: hostID,
+                    synchronizable: AppContainer.syncEnabledAtLaunch
+                )
+            }
+            if authRequiresUsername && !trimmedUser.isEmpty {
+                if var saved = activeSavedConnection {
+                    saved.username = trimmedUser
+                    saved.updatedAt = Date()
+                    VNCSavedConnectionStore.upsert(saved)
+                    activeSavedConnection = saved
+                } else {
+                    var prefs = VNCPreferencesStore.load(for: hostID)
+                    prefs.username = trimmedUser
+                    VNCPreferencesStore.save(prefs, for: hostID)
+                }
+            }
+        }
+
         skipKeychainOnNextAuth = false
         if state == .awaitingPassword {
             state = .connecting
         }
-        resolvePendingPassword(with: password)
+        resolvePendingCredentials(with: VNCCredentials(username: trimmedUser, password: password))
     }
 
-    /// Cancels an awaiting VNC password prompt.
+    /// Submits a password to an awaiting VNC authentication challenge.
+    func submitPassword(_ password: String, saveToKeychain: Bool) {
+        submitCredentials(username: username, password: password, saveCredentials: saveToKeychain)
+    }
+
+    /// Cancels an awaiting VNC credential prompt.
     func cancelPasswordPrompt() {
-        resolvePendingPassword(with: nil)
+        resolvePendingCredentials(with: nil)
     }
 
     // MARK: - Input Forwarding (no-op when viewOnly == true)
@@ -260,7 +301,7 @@ final class VNCTunnelSession {
     }
 
     private func teardownPreviousSession() async {
-        resolvePendingPassword(with: nil)
+        resolvePendingCredentials(with: nil)
         clearModifierLatches()
         let previous = teardownBox.lock.withLock { state -> TeardownBox.Resources in
             let copy = TeardownBox.Resources(
@@ -289,16 +330,29 @@ final class VNCTunnelSession {
         connection: SSHConnection,
         hostID: UUID,
         hostLabel: String,
-        config: VNCHostConfig
+        config: VNCHostConfig,
+        savedConnection: VNCSavedConnection?,
+        defaultUsername: String
     ) async {
         // Tear down any prior session/tunnel before opening a new one.
         await teardownPreviousSession()
 
         guard !Task.isCancelled else { return }
 
+        let resolvedUsername: String = {
+            let configUser = config.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !configUser.isEmpty { return configUser }
+            let savedUser = savedConnection?.username.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !savedUser.isEmpty { return savedUser }
+            return defaultUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+
         activeHostID = hostID
+        activeSavedConnection = savedConnection
         remoteHost = config.remoteHost
         remotePort = config.remotePort
+        username = resolvedUsername
+        authRequiresUsername = false
         viewOnly = config.viewOnly
         isDirectConnection = false
         currentImage = nil
@@ -351,9 +405,9 @@ final class VNCTunnelSession {
             try await client.connect(
                 host: "127.0.0.1",
                 port: activeForward.boundLocalPort,
-                passwordProvider: { [weak self] in
+                credentialsProvider: { [weak self] requiresUsername in
                     guard let self else { return nil }
-                    return await self.requestPassword(for: hostID)
+                    return await self.requestCredentials(for: hostID, requiresUsername: requiresUsername)
                 }
             )
         } catch {
@@ -388,7 +442,9 @@ final class VNCTunnelSession {
         hostLabel: String,
         hostname: String,
         port: UInt16,
-        viewOnly: Bool
+        username: String,
+        viewOnly: Bool,
+        savedConnection: VNCSavedConnection?
     ) async {
         _ = hostLabel
         await teardownPreviousSession()
@@ -401,8 +457,11 @@ final class VNCTunnelSession {
         }
 
         activeHostID = hostID
+        activeSavedConnection = savedConnection
         remoteHost = hostname
         remotePort = port
+        self.username = username
+        self.authRequiresUsername = false
         self.viewOnly = viewOnly
         isPostQuantumTunnel = false
         isDirectConnection = true
@@ -429,9 +488,9 @@ final class VNCTunnelSession {
             try await client.connect(
                 host: hostname,
                 port: port,
-                passwordProvider: { [weak self] in
+                credentialsProvider: { [weak self] requiresUsername in
                     guard let self else { return nil }
-                    return await self.requestPassword(for: hostID)
+                    return await self.requestCredentials(for: hostID, requiresUsername: requiresUsername)
                 }
             )
         } catch {
@@ -470,7 +529,15 @@ final class VNCTunnelSession {
                     state = .connecting
                 }
             case .awaitingPassword:
-                state = .awaitingPassword
+                if credentialsContinuation != nil {
+                    authRequiresUsername = false
+                    state = .awaitingPassword
+                }
+            case .awaitingCredentials(let requiresUsername):
+                if credentialsContinuation != nil {
+                    authRequiresUsername = requiresUsername
+                    state = .awaitingPassword
+                }
             case .connected(let desktopName, let width, let height):
                 state = .connected(desktopName: desktopName, width: width, height: height)
             case .failed(let message):
@@ -485,25 +552,35 @@ final class VNCTunnelSession {
         }
     }
 
-    private func requestPassword(for hostID: UUID) async -> String? {
+    private func requestCredentials(for hostID: UUID, requiresUsername: Bool) async -> VNCCredentials? {
+        authRequiresUsername = requiresUsername
+
         if !skipKeychainOnNextAuth,
-           let saved = try? KeychainStore().readVNCPassword(for: hostID),
-           !saved.isEmpty {
-            lastAuthUsedKeychain = true
-            return saved
+           let savedPassword = try? KeychainStore().readVNCPassword(for: hostID),
+           !savedPassword.isEmpty {
+            if requiresUsername {
+                let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedUser.isEmpty {
+                    lastAuthUsedKeychain = true
+                    return VNCCredentials(username: trimmedUser, password: savedPassword)
+                }
+            } else {
+                lastAuthUsedKeychain = true
+                return VNCCredentials(username: "", password: savedPassword)
+            }
         }
 
         lastAuthUsedKeychain = false
         state = .awaitingPassword
-        return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-            self.passwordContinuation = continuation
+        return await withCheckedContinuation { (continuation: CheckedContinuation<VNCCredentials?, Never>) in
+            self.credentialsContinuation = continuation
         }
     }
 
-    private func resolvePendingPassword(with password: String?) {
-        guard let continuation = passwordContinuation else { return }
-        passwordContinuation = nil
-        continuation.resume(returning: password)
+    private func resolvePendingCredentials(with credentials: VNCCredentials?) {
+        guard let continuation = credentialsContinuation else { return }
+        credentialsContinuation = nil
+        continuation.resume(returning: credentials)
     }
 
     private func consumeLatchedModifiers() -> [VNCSpecialKey] {

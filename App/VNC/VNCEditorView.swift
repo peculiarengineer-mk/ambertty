@@ -10,7 +10,7 @@ struct VNCEditorView: View {
     }
 
     private enum Field: Hashable {
-        case label, hostname, port, password
+        case label, hostname, port, username, password
     }
 
     let connection: VNCSavedConnection?
@@ -26,6 +26,7 @@ struct VNCEditorView: View {
     @State private var sshTunnelHostID: UUID?
     @State private var hostname: String = ""
     @State private var port: String = "5900"
+    @State private var username: String = ""
     @State private var password: String = ""
     @State private var hasSavedPassword: Bool = false
     @State private var pendingPasswordClear: Bool = false
@@ -155,7 +156,7 @@ struct VNCEditorView: View {
                     .font(.body.monospacedDigit())
                     .focused($focusedField, equals: .port)
                     .submitLabel(.next)
-                    .onSubmit { focusedField = .password }
+                    .onSubmit { focusedField = .username }
             } header: {
                 Text(mode == .direct ? "VNC Server" : "Remote VNC Endpoint")
             } footer: {
@@ -165,6 +166,14 @@ struct VNCEditorView: View {
             }
 
             Section {
+                TextField("Username (macOS Screen Sharing)", text: $username)
+                    .textContentType(.username)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($focusedField, equals: .username)
+                    .submitLabel(.next)
+                    .onSubmit { focusedField = .password }
+
                 SecureField(
                     hasSavedPassword && !pendingPasswordClear
                         ? "Saved password (enter new to replace)"
@@ -259,6 +268,7 @@ struct VNCEditorView: View {
         label = existing.label
         hostname = existing.hostname
         port = String(existing.port)
+        username = existing.username
         viewOnly = existing.viewOnly
         if let tunnelID = existing.sshTunnelHostID {
             mode = .sshTunnel
@@ -283,6 +293,7 @@ struct VNCEditorView: View {
             label: label.trimmingCharacters(in: .whitespacesAndNewlines),
             hostname: trimmedHost,
             port: validPort,
+            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             sshTunnelHostID: mode == .sshTunnel ? sshTunnelHostID : nil,
             viewOnly: viewOnly,
             createdAt: connection?.createdAt ?? now,

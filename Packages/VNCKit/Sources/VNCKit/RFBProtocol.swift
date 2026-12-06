@@ -72,6 +72,8 @@ public enum RFBVersion: Sendable, Equatable, Comparable {
 
     /// Parses a 12-byte server version banner (`RFB XXX.YYY\n`) and negotiates
     /// the highest mutually supported version (`3.8`, `3.7`, or `3.3`).
+    /// Apple Screen Sharing's `RFB 003.889\n` (and any `major == 3, minor >= 8`)
+    /// cleanly negotiates `.v3_8` (`RFB 003.008\n`).
     public static func negotiate(serverBanner data: Data) throws -> RFBVersion {
         guard data.count == 12,
               let banner = String(data: data, encoding: .ascii),
@@ -107,11 +109,27 @@ public enum RFBVersion: Sendable, Equatable, Comparable {
     }
 }
 
-/// RFB Security Types per RFC 6143 §7.1.2.
+/// RFB Security Types per RFC 6143 §7.1.2 and Apple Remote Desktop extension (type 30).
 public enum RFBSecurityType: UInt8, Sendable, Equatable {
     case invalid = 0
     case none = 1
     case vncAuth = 2
+    case appleRemoteDesktop = 30
+
+    /// Selects the preferred supported security type from a server-offered list.
+    /// Priority: `.none` (1) → `.vncAuth` (2) → `.appleRemoteDesktop` (30).
+    public static func selectPreferred(from offered: [UInt8]) -> RFBSecurityType? {
+        if offered.contains(RFBSecurityType.none.rawValue) {
+            return RFBSecurityType.none
+        }
+        if offered.contains(RFBSecurityType.vncAuth.rawValue) {
+            return RFBSecurityType.vncAuth
+        }
+        if offered.contains(RFBSecurityType.appleRemoteDesktop.rawValue) {
+            return RFBSecurityType.appleRemoteDesktop
+        }
+        return nil
+    }
 }
 
 /// RFB Pixel Format structure (16 bytes) per RFC 6143 §7.4.
