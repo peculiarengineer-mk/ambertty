@@ -25,6 +25,7 @@ final class VNCTunnelSession {
     private(set) var remoteHost: String = "127.0.0.1"
     var viewOnly: Bool = false
     private(set) var isPostQuantumTunnel: Bool = false
+    private(set) var isDirectConnection: Bool = false
     private(set) var lastClipboardText: String?
 
     var ctrlLatched: Bool = false
@@ -96,6 +97,37 @@ final class VNCTunnelSession {
         teardownBox.lock.withLock { $0.connectTask?.cancel(); $0.connectTask = connectTask }
     }
 
+    /// Connects `VNCClient` directly to `(hostname, port)` without creating an SSH `-L` tunnel.
+    func connectDirect(
+        hostID: UUID,
+        hostLabel: String,
+        hostname: String,
+        port: UInt16,
+        viewOnly: Bool
+    ) {
+        let trimmedHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeHostID = hostID
+        remoteHost = trimmedHost
+        remotePort = port
+        self.viewOnly = viewOnly
+        isPostQuantumTunnel = false
+        isDirectConnection = true
+        currentImage = nil
+        state = .connecting
+
+        let connectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performConnectDirect(
+                hostID: hostID,
+                hostLabel: hostLabel,
+                hostname: trimmedHost,
+                port: port,
+                viewOnly: viewOnly
+            )
+        }
+        teardownBox.lock.withLock { $0.connectTask?.cancel(); $0.connectTask = connectTask }
+    }
+
     /// Disconnects the VNC client and always tears down the active SSH `-L` local port forward.
     func disconnect() async {
         resolvePendingPassword(with: nil)
@@ -113,6 +145,8 @@ final class VNCTunnelSession {
         }
 
         currentImage = nil
+        isPostQuantumTunnel = false
+        isDirectConnection = false
         if state != .idle {
             state = .idle
         }
@@ -225,13 +259,7 @@ final class VNCTunnelSession {
         teardownBox.lock.withLock { $0.client }
     }
 
-    private func performConnect(
-        connection: SSHConnection,
-        hostID: UUID,
-        hostLabel: String,
-        config: VNCHostConfig
-    ) async {
-        // Tear down any prior session/tunnel before opening a new one.
+    private func teardownPreviousSession() async {
         resolvePendingPassword(with: nil)
         clearModifierLatches()
         let previous = teardownBox.lock.withLock { state -> TeardownBox.Resources in
@@ -255,6 +283,16 @@ final class VNCTunnelSession {
         if let prevConn = previous.connection, let prevID = previous.activeForwardID {
             await prevConn.stopLocalForward(id: prevID)
         }
+    }
+
+    private func performConnect(
+        connection: SSHConnection,
+        hostID: UUID,
+        hostLabel: String,
+        config: VNCHostConfig
+    ) async {
+        // Tear down any prior session/tunnel before opening a new one.
+        await teardownPreviousSession()
 
         guard !Task.isCancelled else { return }
 
@@ -262,6 +300,7 @@ final class VNCTunnelSession {
         remoteHost = config.remoteHost
         remotePort = config.remotePort
         viewOnly = config.viewOnly
+        isDirectConnection = false
         currentImage = nil
         state = .tunneling
 
@@ -333,6 +372,80 @@ final class VNCTunnelSession {
                 if $0.activeForwardID == activeForward.id {
                     $0.connection = nil
                     $0.activeForwardID = nil
+                    $0.client = nil
+                    $0.eventTask = nil
+                }
+            }
+
+            if !Task.isCancelled {
+                state = cancelled ? .idle : .failed(failureMessage)
+            }
+        }
+    }
+
+    private func performConnectDirect(
+        hostID: UUID,
+        hostLabel: String,
+        hostname: String,
+        port: UInt16,
+        viewOnly: Bool
+    ) async {
+        _ = hostLabel
+        await teardownPreviousSession()
+
+        guard !Task.isCancelled else { return }
+
+        guard !hostname.isEmpty else {
+            state = .failed("Hostname cannot be empty.")
+            return
+        }
+
+        activeHostID = hostID
+        remoteHost = hostname
+        remotePort = port
+        self.viewOnly = viewOnly
+        isPostQuantumTunnel = false
+        isDirectConnection = true
+        currentImage = nil
+        state = .connecting
+
+        let client = VNCClient()
+        teardownBox.lock.withLock {
+            $0.connection = nil
+            $0.activeForwardID = nil
+            $0.client = client
+        }
+
+        let eventTask = Task { @MainActor [weak self] in
+            for await event in client.events {
+                guard let self, !Task.isCancelled else { break }
+                self.handleClientEvent(event)
+            }
+        }
+        teardownBox.lock.withLock { $0.eventTask = eventTask }
+
+        lastAuthUsedKeychain = false
+        do {
+            try await client.connect(
+                host: hostname,
+                port: port,
+                passwordProvider: { [weak self] in
+                    guard let self else { return nil }
+                    return await self.requestPassword(for: hostID)
+                }
+            )
+        } catch {
+            if case RFBError.authenticationFailed = error, lastAuthUsedKeychain {
+                skipKeychainOnNextAuth = true
+            }
+
+            let cancelled = Task.isCancelled || (error as? RFBError) == .authenticationCancelled
+            let failureMessage = error.localizedDescription
+
+            eventTask.cancel()
+            await client.disconnect()
+            teardownBox.lock.withLock {
+                if $0.client === client {
                     $0.client = nil
                     $0.eventTask = nil
                 }

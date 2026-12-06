@@ -319,4 +319,37 @@ final class VNCViewerTests: XCTestCase {
         await session.disconnect()
         XCTAssertEqual(session.state, .idle)
     }
+
+    @MainActor
+    func testTunnelSessionConnectDirectStateSetupAndDisconnectSafety() async {
+        let session = VNCTunnelSession()
+        let hostID = UUID()
+
+        session.connectDirect(
+            hostID: hostID,
+            hostLabel: "Mac Mini Desktop",
+            hostname: "192.168.1.50",
+            port: 5901,
+            viewOnly: true
+        )
+
+        XCTAssertEqual(session.state, .connecting)
+        XCTAssertEqual(session.remoteHost, "192.168.1.50")
+        XCTAssertEqual(session.remotePort, 5901)
+        XCTAssertTrue(session.viewOnly)
+        XCTAssertFalse(session.isPostQuantumTunnel)
+        XCTAssertTrue(session.isDirectConnection)
+        XCTAssertNil(session.currentImage)
+
+        // Disconnect cancels in-flight direct connect safely and resets state cleanly.
+        await session.disconnect()
+        XCTAssertEqual(session.state, .idle)
+        XCTAssertNil(session.currentImage)
+        XCTAssertFalse(session.isPostQuantumTunnel)
+        XCTAssertFalse(session.isDirectConnection)
+
+        // Repeated disconnect after direct session is a safe no-op.
+        await session.disconnect()
+        XCTAssertEqual(session.state, .idle)
+    }
 }

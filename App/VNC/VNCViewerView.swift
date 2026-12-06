@@ -5,11 +5,26 @@ import TermUI
 import UIKit
 import VNCKit
 
-/// Full-screen VNC remote desktop viewer tunneled over an active SSH `-L` connection.
+/// Full-screen VNC remote desktop viewer supporting both SSH `-L` tunneled and direct VNC connections.
 struct VNCViewerView: View {
-    let connection: SSHConnection
+    let connection: SSHConnection?
     let hostID: UUID
     let hostTitle: String
+    let savedConnection: VNCSavedConnection?
+
+    init(connection: SSHConnection, hostID: UUID, hostTitle: String) {
+        self.connection = connection
+        self.hostID = hostID
+        self.hostTitle = hostTitle
+        self.savedConnection = nil
+    }
+
+    init(savedConnection: VNCSavedConnection, tunnelSSHConnection: SSHConnection? = nil) {
+        self.connection = tunnelSSHConnection
+        self.hostID = savedConnection.id
+        self.hostTitle = savedConnection.displayTitle
+        self.savedConnection = savedConnection
+    }
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
@@ -29,6 +44,7 @@ struct VNCViewerView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var isDirectMode: Bool { connection == nil }
 
     private var isConnected: Bool {
         if case .connected = session.state { return true }
@@ -132,8 +148,16 @@ struct VNCViewerView: View {
                 .interactiveDismissDisabled()
         }
         .task {
-            loadSavedPreferences()
-            await detectPorts()
+            if let savedConnection {
+                remoteHostInput = savedConnection.hostname
+                remotePortInput = String(savedConnection.port)
+                viewOnlyToggle = savedConnection.viewOnly
+                session.viewOnly = savedConnection.viewOnly
+                startConnection()
+            } else {
+                loadSavedPreferences()
+                await detectPorts()
+            }
         }
         .onDisappear {
             isKeyboardActive = false
@@ -172,14 +196,34 @@ struct VNCViewerView: View {
                         .foregroundStyle(theme.foregroundColor)
                         .lineLimit(1)
 
-                    Image(systemName: session.isPostQuantumTunnel ? "lock.shield.fill" : "lock.fill")
+                    if isDirectMode {
+                        HStack(spacing: 3) {
+                            Image(systemName: "network")
+                            Text("Direct VNC")
+                        }
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(session.isPostQuantumTunnel ? palette.healthy : palette.proBrandAmber)
-                        .accessibilityLabel(
-                            session.isPostQuantumTunnel
-                                ? "Post-Quantum SSH Tunnel"
-                                : "Encrypted SSH Tunnel"
-                        )
+                        .foregroundStyle(palette.proBrandAmber)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.pillFill(for: palette.proBrandAmber), in: Capsule())
+                        .accessibilityLabel("Direct VNC Connection")
+                    } else if session.isPostQuantumTunnel {
+                        HStack(spacing: 3) {
+                            Image(systemName: "lock.shield.fill")
+                            Text("PQ SSH")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.healthy)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.pillFill(for: palette.healthy), in: Capsule())
+                        .accessibilityLabel("Post-Quantum SSH Tunnel")
+                    } else {
+                        Image(systemName: "lock.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.proBrandAmber)
+                            .accessibilityLabel("Encrypted SSH Tunnel")
+                    }
 
                     if let resolution = connectedResolutionText {
                         Text(resolution)
@@ -280,11 +324,15 @@ struct VNCViewerView: View {
                         theme: theme
                     )
 
-                    Text("VNC over SSH")
+                    Text(isDirectMode ? "Direct VNC" : "VNC over SSH")
                         .font(.title3.bold())
                         .foregroundStyle(theme.foregroundColor)
 
-                    Text("Encrypted through your active SSH session via local port forwarding (`-L`).")
+                    Text(
+                        isDirectMode
+                            ? "Connects directly to your VNC desktop over LAN or Tailscale."
+                            : "Encrypted through your active SSH session via local port forwarding (`-L`)."
+                    )
                         .font(.footnote)
                         .foregroundStyle(theme.secondaryForegroundColor)
                         .multilineTextAlignment(.center)
@@ -708,7 +756,7 @@ struct VNCViewerView: View {
     }
 
     private func persistCurrentPreferences() {
-        guard let port = parsedPort else { return }
+        guard savedConnection == nil, let port = parsedPort else { return }
         let host = remoteHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { return }
         let config = VNCHostConfig(
@@ -720,6 +768,7 @@ struct VNCViewerView: View {
     }
 
     private func detectPorts() async {
+        guard let connection else { return }
         isDetectingPorts = true
         let ports = await VNCPortDetector.detectListeningVNCPorts(on: connection)
         detectedPorts = ports
@@ -737,18 +786,30 @@ struct VNCViewerView: View {
         let host = remoteHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { return }
 
-        let config = VNCHostConfig(
-            remoteHost: host,
-            remotePort: port,
-            viewOnly: viewOnlyToggle
-        )
-        VNCPreferencesStore.save(config, for: hostID)
-        session.connect(
-            connection: connection,
-            hostID: hostID,
-            hostLabel: hostTitle,
-            config: config
-        )
+        if let connection {
+            let config = VNCHostConfig(
+                remoteHost: host,
+                remotePort: port,
+                viewOnly: viewOnlyToggle
+            )
+            if savedConnection == nil {
+                VNCPreferencesStore.save(config, for: hostID)
+            }
+            session.connect(
+                connection: connection,
+                hostID: hostID,
+                hostLabel: hostTitle,
+                config: config
+            )
+        } else {
+            session.connectDirect(
+                hostID: hostID,
+                hostLabel: hostTitle,
+                hostname: host,
+                port: port,
+                viewOnly: viewOnlyToggle
+            )
+        }
     }
 
     private func submitEnteredPassword() {

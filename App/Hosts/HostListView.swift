@@ -1,3 +1,4 @@
+import SSHKit
 import SwiftUI
 import SwiftData
 import Store
@@ -127,6 +128,30 @@ struct HostListView: View {
     @State private var showingPaywall = false
     @State private var deletingHost: Host?
     @State private var deleteError: String?
+    @State private var savedVNCConnections: [VNCSavedConnection] = []
+    @State private var addingVNC = false
+    @State private var editingVNC: VNCSavedConnection?
+    @State private var deletingVNC: VNCSavedConnection?
+    @State private var activeVNCLaunch: ActiveVNCLaunch?
+    @State private var pendingSSHTunnelLaunch: PendingSSHTunnelLaunch?
+
+    private enum ActiveVNCLaunch: Identifiable {
+        case saved(VNCSavedConnection, tunnelConnection: SSHConnection?)
+        case hostSession(SSHConnection, hostID: UUID, hostTitle: String)
+
+        var id: UUID {
+            switch self {
+            case .saved(let saved, _): saved.id
+            case .hostSession(_, let hostID, _): hostID
+            }
+        }
+    }
+
+    private struct PendingSSHTunnelLaunch: Identifiable {
+        let id = UUID()
+        let sshHost: Host
+        let savedVNC: VNCSavedConnection?
+    }
 
     private struct HostSyncSignature: Equatable {
         let id: UUID
@@ -195,12 +220,95 @@ struct HostListView: View {
         filtered.filter { (sessionsByHost[$0.id] ?? []).isEmpty }
     }
 
+    private var hostsByID: [UUID: Host] {
+        Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0) })
+    }
+
+    private var filteredVNCConnections: [VNCSavedConnection] {
+        guard activeTag == nil else { return [] }
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return savedVNCConnections }
+        return savedVNCConnections.filter { vnc in
+            if vnc.displayTitle.localizedCaseInsensitiveContains(q)
+                || vnc.hostname.localizedCaseInsensitiveContains(q)
+                || vnc.endpointSummary.localizedCaseInsensitiveContains(q) {
+                return true
+            }
+            if let tunnelID = vnc.sshTunnelHostID, let tunnelHost = hostsByID[tunnelID] {
+                return tunnelHost.label.localizedCaseInsensitiveContains(q)
+                    || tunnelHost.hostname.localizedCaseInsensitiveContains(q)
+            }
+            return false
+        }
+    }
+
     var body: some View {
         hostsContent
             .navigationTitle("Hosts")
             .sheet(isPresented: $adding) { NavigationStack { HostEditorView(host: nil) } }
+            .sheet(isPresented: $addingVNC) {
+                NavigationStack {
+                    VNCEditorView(connection: nil, onSaved: reloadSavedVNCConnections)
+                }
+            }
             .sheet(isPresented: $importingConfig) { SSHConfigImportView() }
             .sheet(item: $editing) { host in NavigationStack { HostEditorView(host: host) } }
+            .sheet(item: $editingVNC) { vnc in
+                NavigationStack {
+                    VNCEditorView(
+                        connection: vnc,
+                        onSaved: reloadSavedVNCConnections,
+                        onDeleted: reloadSavedVNCConnections
+                    )
+                }
+            }
+            .sheet(item: $pendingSSHTunnelLaunch) { pending in
+                NavigationStack {
+                    HostConnectionView(
+                        host: pending.sshHost,
+                        onConnected: { liveID in
+                            pendingSSHTunnelLaunch = nil
+                            guard let live = manager.sessions.first(where: { $0.id == liveID }),
+                                  let sshConn = live.session as? SSHConnection else {
+                                return
+                            }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(350))
+                                if let savedVNC = pending.savedVNC {
+                                    activeVNCLaunch = .saved(savedVNC, tunnelConnection: sshConn)
+                                } else {
+                                    let title = pending.sshHost.label.isEmpty
+                                        ? pending.sshHost.hostname
+                                        : pending.sshHost.label
+                                    activeVNCLaunch = .hostSession(
+                                        sshConn,
+                                        hostID: pending.sshHost.id,
+                                        hostTitle: title
+                                    )
+                                }
+                            }
+                        },
+                        onCancel: {
+                            pendingSSHTunnelLaunch = nil
+                        }
+                    )
+                    .navigationTitle("SSH Tunnel")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
+            .fullScreenCover(item: $activeVNCLaunch) { launch in
+                Group {
+                    switch launch {
+                    case .saved(let savedVNC, let tunnelConn):
+                        VNCViewerView(savedConnection: savedVNC, tunnelSSHConnection: tunnelConn)
+                    case .hostSession(let conn, let hostID, let hostTitle):
+                        VNCViewerView(connection: conn, hostID: hostID, hostTitle: hostTitle)
+                    }
+                }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            }
             .sheet(item: $agentLaunchHost) { host in
                 LaunchAIAgentSheet(initialHost: host)
                     .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
@@ -231,6 +339,22 @@ struct HostListView: View {
                 let name = host.label.isEmpty ? host.hostname : host.label
                 Text("Deleting \"\(name)\" will also remove its saved password, port-forward rules, and project presets.")
             }
+            .confirmationDialog(
+                "Delete VNC desktop?",
+                isPresented: Binding(
+                    get: { deletingVNC != nil },
+                    set: { if !$0 { deletingVNC = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: deletingVNC
+            ) { vnc in
+                Button("Delete VNC Desktop", role: .destructive) {
+                    deleteVNC(vnc)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { vnc in
+                Text("Deleting \"\(vnc.displayTitle)\" will also remove its saved VNC password.")
+            }
     }
 
     private var hostsContent: some View {
@@ -254,9 +378,19 @@ struct HostListView: View {
                         }
                     }
                 }
-            } else {
-                ForEach(filtered) { host in
-                    hostRow(host, liveSessions: [])
+            } else if !filtered.isEmpty {
+                Section(filteredVNCConnections.isEmpty ? "" : "SSH Hosts") {
+                    ForEach(filtered) { host in
+                        hostRow(host, liveSessions: [])
+                    }
+                }
+            }
+
+            if !filteredVNCConnections.isEmpty {
+                Section("VNC Desktops") {
+                    ForEach(filteredVNCConnections) { vnc in
+                        vncRow(vnc)
+                    }
                 }
             }
         }
@@ -268,20 +402,28 @@ struct HostListView: View {
         }
         .overlay {
             if quickConnectTarget == nil {
-                if hosts.isEmpty {
+                if hosts.isEmpty && savedVNCConnections.isEmpty {
                     ContentUnavailableView {
                         Label("No Hosts", systemImage: "server.rack")
                     } description: {
-                        Text("Add an SSH server manually or import your existing ~/.ssh/config.")
+                        Text("Add an SSH server, a VNC desktop, or import your existing ~/.ssh/config.")
                     } actions: {
                         Button {
                             AppHaptics.impact(.light)
                             adding = true
                         } label: {
-                            Label("Add Host", systemImage: "plus")
+                            Label("Add SSH Host", systemImage: "server.rack")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(palette.accent)
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            addingVNC = true
+                        } label: {
+                            Label("Add VNC Desktop", systemImage: "display")
+                        }
+                        .buttonStyle(.bordered)
 
                         Button {
                             AppHaptics.impact(.light)
@@ -291,7 +433,7 @@ struct HostListView: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                } else if filtered.isEmpty {
+                } else if filtered.isEmpty && filteredVNCConnections.isEmpty {
                     ContentUnavailableView(
                         "No matching hosts",
                         systemImage: "magnifyingglass",
@@ -304,7 +446,8 @@ struct HostListView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu("Add", systemImage: "plus") {
-                    Button("New Host", systemImage: "plus") { adding = true }
+                    Button("Add SSH Host", systemImage: "server.rack") { adding = true }
+                    Button("Add VNC Desktop", systemImage: "display") { addingVNC = true }
                     Button("Import ~/.ssh/config…", systemImage: "doc.text") { importingConfig = true }
                 }
             }
@@ -316,6 +459,7 @@ struct HostListView: View {
         }
         .onAppear {
             WidgetSyncCoordinator.syncHosts(hosts)
+            reloadSavedVNCConnections()
         }
         .onChange(of: hostSyncSignature) { _, _ in
             WidgetSyncCoordinator.syncHosts(hosts)
@@ -480,6 +624,10 @@ struct HostListView: View {
                 AppHaptics.impact(.light)
                 openAIAgentLauncher(for: host)
             }
+            Button("Screen (VNC)", systemImage: "display") {
+                AppHaptics.impact(.light)
+                openVNC(for: host)
+            }
             Button("Edit", systemImage: "pencil") { editing = host }
             Button("Delete", systemImage: "trash", role: .destructive) { deletingHost = host }
         }
@@ -611,6 +759,167 @@ struct HostListView: View {
         } else {
             showingPaywall = true
         }
+    }
+
+    private func reloadSavedVNCConnections() {
+        savedVNCConnections = VNCSavedConnectionStore.loadAll()
+    }
+
+    private func vncRow(_ vnc: VNCSavedConnection) -> some View {
+        let tunnelHost = vnc.sshTunnelHostID.flatMap { hostsByID[$0] }
+        let badgeText: String
+        let badgeTint: Color
+        if let tunnelID = vnc.sshTunnelHostID {
+            if let tunnelHost {
+                let name = tunnelHost.label.isEmpty ? tunnelHost.hostname : tunnelHost.label
+                badgeText = "via \(name)"
+                badgeTint = palette.healthy
+            } else {
+                _ = tunnelID
+                badgeText = "SSH host missing"
+                badgeTint = palette.warning
+            }
+        } else {
+            badgeText = "Direct"
+            badgeTint = palette.proBrandAmber
+        }
+
+        return Button {
+            AppHaptics.impact(.light)
+            openVNC(vnc)
+        } label: {
+            HStack(spacing: 12) {
+                ProSquircleIcon(
+                    symbolName: "display",
+                    tint: palette.proBrandAmber,
+                    size: .row,
+                    theme: theme
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(vnc.displayTitle)
+                        .font(.headline)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+
+                    Text(vnc.endpointSummary)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+
+                    HStack(spacing: 6) {
+                        Text(badgeText)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(badgeTint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.pillFill(for: badgeTint), in: Capsule())
+
+                        if vnc.viewOnly {
+                            Text("View-Only")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .foregroundStyle(.primary)
+        .contextMenu {
+            Button("Connect", systemImage: "play.fill") {
+                AppHaptics.impact(.light)
+                openVNC(vnc)
+            }
+            Button("Edit", systemImage: "pencil") {
+                editingVNC = vnc
+            }
+            Button("Delete", systemImage: "trash", role: .destructive) {
+                deletingVNC = vnc
+            }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                AppHaptics.impact(.light)
+                openVNC(vnc)
+            } label: {
+                Label("Connect", systemImage: "play.fill")
+            }
+            .tint(palette.healthy)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                deletingVNC = vnc
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            Button {
+                editingVNC = vnc
+            } label: {
+                Label("Edit", systemImage: "pencil")
+            }
+            .tint(.blue)
+        }
+    }
+
+    private func openVNC(_ vnc: VNCSavedConnection) {
+        guard proStore.isProUnlocked else {
+            showingPaywall = true
+            return
+        }
+
+        guard let tunnelHostID = vnc.sshTunnelHostID else {
+            activeVNCLaunch = .saved(vnc, tunnelConnection: nil)
+            return
+        }
+
+        if let existingConn = activeSSHConnection(for: tunnelHostID) {
+            activeVNCLaunch = .saved(vnc, tunnelConnection: existingConn)
+            return
+        }
+
+        guard let tunnelHost = hostsByID[tunnelHostID] else {
+            deleteError = "The SSH tunnel host for \"\(vnc.displayTitle)\" was deleted. Edit this VNC desktop to choose another SSH host or switch to Direct mode."
+            return
+        }
+
+        pendingSSHTunnelLaunch = PendingSSHTunnelLaunch(sshHost: tunnelHost, savedVNC: vnc)
+    }
+
+    private func openVNC(for host: Host) {
+        guard proStore.isProUnlocked else {
+            showingPaywall = true
+            return
+        }
+
+        if let existingConn = activeSSHConnection(for: host.id) {
+            let title = host.label.isEmpty ? host.hostname : host.label
+            activeVNCLaunch = .hostSession(existingConn, hostID: host.id, hostTitle: title)
+            return
+        }
+
+        pendingSSHTunnelLaunch = PendingSSHTunnelLaunch(sshHost: host, savedVNC: nil)
+    }
+
+    private func activeSSHConnection(for hostID: UUID) -> SSHConnection? {
+        manager.sessions
+            .first(where: { $0.hostID == hostID && $0.connectionStatus == .connected })?
+            .session as? SSHConnection
+    }
+
+    private func deleteVNC(_ vnc: VNCSavedConnection) {
+        deletingVNC = nil
+        VNCSavedConnectionStore.delete(id: vnc.id)
+        try? KeychainStore().deleteVNCPassword(for: vnc.id)
+        reloadSavedVNCConnections()
+        AppHaptics.notify(.warning)
     }
 
     private func delete(_ host: Host) {
