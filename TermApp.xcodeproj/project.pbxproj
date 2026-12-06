@@ -10,9 +10,11 @@
 		A10000000000000000000001 /* SSHKit in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000041 /* SSHKit */; };
 		A10000000000000000000002 /* Store in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000042 /* Store */; };
 		A10000000000000000000003 /* TermUI in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000043 /* TermUI */; };
+		A10000000000000000000004 /* VNCKit in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000047 /* VNCKit */; };
 		A10000000000000000000101 /* SSHKit in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000141 /* SSHKit */; };
 		A10000000000000000000102 /* Store in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000142 /* Store */; };
 		A10000000000000000000103 /* TermUI in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000143 /* TermUI */; };
+		A10000000000000000000104 /* VNCKit in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000144 /* VNCKit */; };
 		A10000000000000000000201 /* AgentActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000213 /* AgentActivityAttributes.swift */; };
 		A10000000000000000000202 /* AgentActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000213 /* AgentActivityAttributes.swift */; };
 		A10000000000000000000203 /* Store in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000242 /* Store */; };
@@ -65,6 +67,7 @@
 		A10000000000000000000013 /* SSHKit */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = SSHKit; path = Packages/SSHKit; sourceTree = "<group>"; };
 		A10000000000000000000014 /* Store */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = Store; path = Packages/Store; sourceTree = "<group>"; };
 		A10000000000000000000015 /* TermUI */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = TermUI; path = Packages/TermUI; sourceTree = "<group>"; };
+		A10000000000000000000016 /* VNCKit */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = VNCKit; path = Packages/VNCKit; sourceTree = "<group>"; };
 		A10000000000000000000111 /* TermAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = TermAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000211 /* TermAppWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = TermAppWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000213 /* AgentActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentActivityAttributes.swift; sourceTree = "<group>"; };
@@ -101,6 +104,7 @@
 				A10000000000000000000001 /* SSHKit in Frameworks */,
 				A10000000000000000000002 /* Store in Frameworks */,
 				A10000000000000000000003 /* TermUI in Frameworks */,
+				A10000000000000000000004 /* VNCKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -111,6 +115,7 @@
 				A10000000000000000000101 /* SSHKit in Frameworks */,
 				A10000000000000000000102 /* Store in Frameworks */,
 				A10000000000000000000103 /* TermUI in Frameworks */,
+				A10000000000000000000104 /* VNCKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -157,6 +162,7 @@
 				A10000000000000000000013 /* SSHKit */,
 				A10000000000000000000014 /* Store */,
 				A10000000000000000000015 /* TermUI */,
+				A10000000000000000000016 /* VNCKit */,
 			);
 			name = Packages;
 			sourceTree = "<group>";
@@ -228,6 +234,7 @@
 				A10000000000000000000041 /* SSHKit */,
 				A10000000000000000000042 /* Store */,
 				A10000000000000000000043 /* TermUI */,
+				A10000000000000000000047 /* VNCKit */,
 			);
 			productName = TermApp;
 			productReference = A10000000000000000000010 /* TermApp.app */;
@@ -254,6 +261,7 @@
 				A10000000000000000000141 /* SSHKit */,
 				A10000000000000000000142 /* Store */,
 				A10000000000000000000143 /* TermUI */,
+				A10000000000000000000144 /* VNCKit */,
 			);
 			productName = TermAppTests;
 			productReference = A10000000000000000000111 /* TermAppTests.xctest */;
@@ -314,6 +322,7 @@
 				A10000000000000000000044 /* XCLocalSwiftPackageReference "Packages/SSHKit" */,
 				A10000000000000000000045 /* XCLocalSwiftPackageReference "Packages/Store" */,
 				A10000000000000000000046 /* XCLocalSwiftPackageReference "Packages/TermUI" */,
+				A10000000000000000000048 /* XCLocalSwiftPackageReference "Packages/VNCKit" */,
 			);
 			productRefGroup = A10000000000000000000053 /* Products */;
 			projectDirPath = "";
@@ -629,6 +638,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/TermUI;
 		};
+		A10000000000000000000048 /* XCLocalSwiftPackageReference "Packages/VNCKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/VNCKit;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -644,6 +657,10 @@
 			isa = XCSwiftPackageProductDependency;
 			productName = TermUI;
 		};
+		A10000000000000000000047 /* VNCKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = VNCKit;
+		};
 		A10000000000000000000141 /* SSHKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = SSHKit;
@@ -655,6 +672,10 @@
 		A10000000000000000000143 /* TermUI */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = TermUI;
+		};
+		A10000000000000000000144 /* VNCKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = VNCKit;
 		};
 		A10000000000000000000242 /* Store */ = {
 			isa = XCSwiftPackageProductDependency;

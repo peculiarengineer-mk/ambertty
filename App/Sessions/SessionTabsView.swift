@@ -756,8 +756,7 @@ struct SessionTabsView<HostList: View>: View {
                     }
                 }
                 Button("Close Session", role: .destructive) {
-                    AppHaptics.impact(.light)
-                    manager.close(live.id)
+                    closeLiveSession(live)
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { live in
@@ -1165,9 +1164,14 @@ struct SessionTabsView<HostList: View>: View {
             AppHaptics.impact(.light)
             closingTab = live
         } else {
-            AppHaptics.impact(.light)
-            manager.close(live.id)
+            closeLiveSession(live)
         }
+    }
+
+    private func closeLiveSession(_ live: LiveSession) {
+        AppHaptics.impact(.light)
+        manager.close(live.id)
+        AppReviewPrompter.recordSuccessfulSession()
     }
 
     func addTab(_ id: UUID) {
@@ -2064,6 +2068,7 @@ enum SessionToolSheet: Identifiable {
     case snippets(LiveSession)
     case sftp(LiveSession, SSHConnection)
     case portForwards(LiveSession, SSHConnection)
+    case vncScreen(LiveSession, SSHConnection)
     case gitDiff(LiveSession)
     case devServerPreview(LiveSession)
     case security(LiveSession, NegotiatedAlgorithms)
@@ -2074,11 +2079,27 @@ enum SessionToolSheet: Identifiable {
         case .snippets(let live): "snippets-\(live.id)"
         case .sftp(let live, _): "sftp-\(live.id)"
         case .portForwards(let live, _): "forwards-\(live.id)"
+        case .vncScreen(let live, _): "vnc-\(live.id)"
         case .gitDiff(let live): "gitdiff-\(live.id)"
         case .devServerPreview(let live): "preview-\(live.id)"
         case .security(let live, _): "security-\(live.id)"
         case .paywall: "paywall"
         }
+    }
+
+    var isFullScreen: Bool {
+        if case .vncScreen = self { return true }
+        return false
+    }
+
+    @MainActor
+    static func vncScreen(for live: LiveSession, isProUnlocked: Bool) -> SessionToolSheet? {
+        guard live.connectionStatus == .connected else { return nil }
+        if !isProUnlocked {
+            return .paywall
+        }
+        guard let sshConnection = live.session as? SSHConnection else { return nil }
+        return .vncScreen(live, sshConnection)
     }
 
     @MainActor
@@ -2139,6 +2160,18 @@ struct SessionToolsMenu: View {
                 }
             }
             .disabled(isProUnlocked && sshConnection == nil)
+
+            Button("Screen (VNC)", systemImage: "display") {
+                AppHaptics.impact(.light)
+                guard isProUnlocked else {
+                    onSelect(.paywall)
+                    return
+                }
+                if let sshConnection {
+                    onSelect(.vncScreen(live, sshConnection))
+                }
+            }
+            .disabled(isProUnlocked && (sshConnection == nil || live.connectionStatus != .connected))
 
             Divider()
 
@@ -2207,9 +2240,37 @@ private struct SessionToolSheetsModifier: ViewModifier {
     @Binding var item: SessionToolSheet?
     let theme: TerminalTheme
 
+    private var sheetBinding: Binding<SessionToolSheet?> {
+        Binding(
+            get: {
+                guard let current = item, !current.isFullScreen else { return nil }
+                return current
+            },
+            set: { newValue in
+                if newValue == nil, item?.isFullScreen == false {
+                    item = nil
+                }
+            }
+        )
+    }
+
+    private var fullScreenBinding: Binding<SessionToolSheet?> {
+        Binding(
+            get: {
+                guard let current = item, current.isFullScreen else { return nil }
+                return current
+            },
+            set: { newValue in
+                if newValue == nil, item?.isFullScreen == true {
+                    item = nil
+                }
+            }
+        )
+    }
+
     func body(content: Content) -> some View {
         content
-            .sheet(item: $item) { sheet in
+            .sheet(item: sheetBinding) { sheet in
                 Group {
                     switch sheet {
                     case .snippets(let live):
@@ -2220,6 +2281,8 @@ private struct SessionToolSheetsModifier: ViewModifier {
                         SFTPBrowserView(connection: conn, hostTitle: live.title)
                     case .portForwards(let live, let conn):
                         PortForwardsView(connection: conn, hostID: live.hostID, hostTitle: live.title)
+                    case .vncScreen:
+                        EmptyView()
                     case .gitDiff(let live):
                         GitDiffInspectorSheet(live: live)
                     case .devServerPreview(let live):
@@ -2232,6 +2295,12 @@ private struct SessionToolSheetsModifier: ViewModifier {
                 }
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 .tint(theme.accentColor)
+            }
+            .fullScreenCover(item: fullScreenBinding) { sheet in
+                if case .vncScreen(let live, let conn) = sheet {
+                    VNCViewerView(connection: conn, hostID: live.hostID, hostTitle: live.title)
+                        .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                }
             }
     }
 }

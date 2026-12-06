@@ -178,3 +178,26 @@ public struct KeychainStore: Sendable, KeychainStoring {
         SecItemAdd(itemAttributes(data, service: service, account: account, synchronizable: synchronizable) as CFDictionary, nil)
     }
 }
+
+public extension KeychainStore {
+    /// Saves a UTF-8 VNC password for `hostID` under `KeychainService.vncPassword`.
+    func saveVNCPassword(_ password: String, for hostID: UUID, synchronizable: Bool = false) throws {
+        try save(
+            Data(password.utf8),
+            service: KeychainService.vncPassword,
+            account: hostID.uuidString,
+            synchronizable: synchronizable
+        )
+    }
+
+    /// Reads the saved UTF-8 VNC password for `hostID`, if present.
+    func readVNCPassword(for hostID: UUID) throws -> String? {
+        try read(service: KeychainService.vncPassword, account: hostID.uuidString)
+            .map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// Deletes any saved VNC password for `hostID`.
+    func deleteVNCPassword(for hostID: UUID) throws {
+        try delete(service: KeychainService.vncPassword, account: hostID.uuidString)
+    }
+}

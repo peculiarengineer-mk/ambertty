@@ -198,6 +198,15 @@ struct ProPaywallView: View {
             Divider()
 
             featureRow(
+                icon: "display",
+                tint: palette.proBrandAmber,
+                title: "VNC over SSH",
+                subtitle: "View and control remote desktops over encrypted post-quantum SSH tunnels."
+            )
+
+            Divider()
+
+            featureRow(
                 icon: "cloud.fill",
                 tint: palette.running,
                 title: "DigitalOcean & Cloudflare",
