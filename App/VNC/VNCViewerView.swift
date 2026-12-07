@@ -28,6 +28,7 @@ struct VNCViewerView: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Query private var hosts: [Host]
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
@@ -62,11 +63,20 @@ struct VNCViewerView: View {
         return nil
     }
 
-    private var desktopSubtitle: String {
-        if case .connected(let desktopName, _, _) = session.state, !desktopName.isEmpty {
-            return desktopName
+    private var optionalDesktopName: String? {
+        if case .connected(let desktopName, _, _) = session.state {
+            let trimmed = desktopName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedHost = hostTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed.caseInsensitiveCompare(trimmedHost) != .orderedSame {
+                return trimmed
+            }
+            return nil
         }
         return "\(session.remoteHost):\(session.remotePort)"
+    }
+
+    private var isCompactWidth: Bool {
+        horizontalSizeClass == .compact
     }
 
     private var parsedPort: UInt16? {
@@ -194,116 +204,94 @@ struct VNCViewerView: View {
             }
             .accessibilityLabel("Disconnect and Close VNC")
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(hostTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(theme.foregroundColor)
-                        .lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(hostTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.foregroundColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                    if isDirectMode {
-                        HStack(spacing: 3) {
-                            Image(systemName: "network")
-                            Text("Direct VNC")
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(palette.proBrandAmber)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(palette.pillFill(for: palette.proBrandAmber), in: Capsule())
-                        .accessibilityLabel("Direct VNC Connection")
-                    } else if session.isPostQuantumTunnel {
-                        HStack(spacing: 3) {
-                            Image(systemName: "lock.shield.fill")
-                            Text("PQ SSH")
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(palette.healthy)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(palette.pillFill(for: palette.healthy), in: Capsule())
-                        .accessibilityLabel("Post-Quantum SSH Tunnel")
-                    } else {
-                        Image(systemName: "lock.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.proBrandAmber)
-                            .accessibilityLabel("Encrypted SSH Tunnel")
-                    }
+                HStack(spacing: 6) {
+                    transportBadge
 
                     if let resolution = connectedResolutionText {
                         Text(resolution)
                             .font(.caption2.monospacedDigit().weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(theme.secondaryForegroundColor)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(palette.cardFill, in: Capsule())
                     }
-                }
 
-                Text(desktopSubtitle)
-                    .font(.caption2)
-                    .foregroundStyle(theme.secondaryForegroundColor)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            if isConnected {
-                Button {
-                    AppHaptics.impact(.light)
-                    fitToScreenTrigger += 1
-                } label: {
-                    Image(systemName: "viewfinder")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(theme.foregroundColor)
-                        .minTapTarget()
-                }
-                .accessibilityLabel("Fit to Screen")
-
-                Button {
-                    AppHaptics.impact(.light)
-                    session.requestFullRefresh()
-                    showToast("Refreshed framebuffer")
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(theme.foregroundColor)
-                        .minTapTarget()
-                }
-                .accessibilityLabel("Refresh Framebuffer")
-
-                Button {
-                    AppHaptics.impact(.light)
-                    session.viewOnly.toggle()
-                    viewOnlyToggle = session.viewOnly
-                    if session.viewOnly {
-                        isKeyboardActive = false
+                    if let subtitle = optionalDesktopName {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(theme.secondaryForegroundColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(-1)
                     }
-                    persistCurrentPreferences()
-                    showToast(session.viewOnly ? "View-Only enabled" : "Interactive mode")
-                } label: {
-                    Image(systemName: session.viewOnly ? "eye.fill" : "hand.tap.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(session.viewOnly ? palette.proBrandAmber : theme.foregroundColor)
-                        .minTapTarget()
                 }
-                .accessibilityLabel(session.viewOnly ? "Disable View-Only Mode" : "Enable View-Only Mode")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button {
-                AppHaptics.impact(.light)
-                showingSettingsPopover = true
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(theme.foregroundColor)
-                    .minTapTarget()
+            HStack(spacing: 2) {
+                if isConnected {
+                    Button {
+                        AppHaptics.impact(.light)
+                        fitToScreenTrigger += 1
+                    } label: {
+                        topBarActionIcon("viewfinder", foreground: theme.foregroundColor)
+                    }
+                    .accessibilityLabel("Fit to Screen")
+
+                    Button {
+                        AppHaptics.impact(.light)
+                        session.requestFullRefresh()
+                        showToast("Refreshed framebuffer")
+                    } label: {
+                        topBarActionIcon("arrow.clockwise", foreground: theme.foregroundColor)
+                    }
+                    .accessibilityLabel("Refresh Framebuffer")
+
+                    if !isCompactWidth {
+                        Button {
+                            AppHaptics.impact(.light)
+                            session.viewOnly.toggle()
+                            viewOnlyToggle = session.viewOnly
+                            if session.viewOnly {
+                                isKeyboardActive = false
+                            }
+                            persistCurrentPreferences()
+                            showToast(session.viewOnly ? "View-Only enabled" : "Interactive mode")
+                        } label: {
+                            topBarActionIcon(
+                                session.viewOnly ? "eye.fill" : "hand.tap.fill",
+                                foreground: session.viewOnly ? palette.proBrandAmber : theme.foregroundColor
+                            )
+                        }
+                        .accessibilityLabel(session.viewOnly ? "Disable View-Only Mode" : "Enable View-Only Mode")
+                    }
+                }
+
+                Button {
+                    AppHaptics.impact(.light)
+                    showingSettingsPopover = true
+                } label: {
+                    topBarActionIcon(
+                        "slider.horizontal.3",
+                        foreground: (isCompactWidth && session.viewOnly) ? palette.proBrandAmber : theme.foregroundColor
+                    )
+                }
+                .accessibilityLabel("VNC Connection Settings")
+                .popover(isPresented: $showingSettingsPopover) {
+                    settingsPopoverContent
+                        .presentationCompactAdaptation(.popover)
+                }
             }
-            .accessibilityLabel("VNC Connection Settings")
-            .popover(isPresented: $showingSettingsPopover) {
-                settingsPopoverContent
-                    .presentationCompactAdaptation(.popover)
-            }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -313,6 +301,61 @@ struct VNCViewerView: View {
                 .fill(palette.hairline)
                 .frame(height: 0.5)
         }
+    }
+
+    @ViewBuilder
+    private var transportBadge: some View {
+        if isDirectMode {
+            HStack(spacing: 3) {
+                Image(systemName: "network")
+                Text("Direct")
+            }
+            .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(palette.proBrandAmber)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.pillFill(for: palette.proBrandAmber), in: Capsule())
+            .accessibilityLabel("Direct VNC Connection")
+        } else if session.isPostQuantumTunnel {
+            HStack(spacing: 3) {
+                Image(systemName: "lock.shield.fill")
+                Text("PQ SSH")
+            }
+            .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(palette.healthy)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.pillFill(for: palette.healthy), in: Capsule())
+            .accessibilityLabel("Post-Quantum SSH Tunnel")
+        } else {
+            HStack(spacing: 3) {
+                Image(systemName: "lock.fill")
+                Text("SSH")
+            }
+            .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(palette.proBrandAmber)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.pillFill(for: palette.proBrandAmber), in: Capsule())
+            .accessibilityLabel("Encrypted SSH Tunnel")
+        }
+    }
+
+    private func topBarActionIcon(_ systemName: String, foreground: Color) -> some View {
+        Image(systemName: systemName)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(foreground)
+            .frame(
+                minWidth: isCompactWidth ? 36 : ProDesign.Layout.minTapTarget,
+                minHeight: ProDesign.Layout.minTapTarget
+            )
+            .contentShape(Rectangle())
     }
 
     // MARK: - Pre-Connect / Status View
@@ -606,6 +649,8 @@ struct VNCViewerView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isActive.wrappedValue ? palette.proBrandAmberButtonInk : theme.foregroundColor)
                 .padding(.horizontal, 12)
                 .frame(minWidth: ProDesign.Layout.minTapTarget, minHeight: ProDesign.Layout.minTapTarget)
@@ -623,6 +668,8 @@ struct VNCViewerView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(theme.foregroundColor)
                 .padding(.horizontal, 12)
                 .frame(minWidth: ProDesign.Layout.minTapTarget, minHeight: ProDesign.Layout.minTapTarget)
