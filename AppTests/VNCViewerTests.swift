@@ -196,6 +196,143 @@ final class VNCViewerTests: XCTestCase {
         XCTAssertEqual(tiny?.y, 0)
     }
 
+    // MARK: - VNCTrackpadMapper & VNCInteractionMode
+
+    func testTrackpadMapperPositiveNegativeDeltasAndSensitivity() {
+        let imageSize = CGSize(width: 1920, height: 1080)
+        let start = VNCTrackpadMapper.defaultCursor(for: imageSize)
+        XCTAssertEqual(start, CGPoint(x: 960, y: 540))
+
+        // Positive delta with 1.0 sensitivity.
+        let movedRightDown = VNCTrackpadMapper.applyDelta(
+            cursor: start,
+            translationDelta: CGPoint(x: 40, y: 25),
+            sensitivity: 1.0,
+            imageSize: imageSize
+        )
+        XCTAssertEqual(movedRightDown.x, 1000, accuracy: 0.001)
+        XCTAssertEqual(movedRightDown.y, 565, accuracy: 0.001)
+
+        // Negative delta with 2.5 sensitivity scaling.
+        let movedLeftUp = VNCTrackpadMapper.applyDelta(
+            cursor: movedRightDown,
+            translationDelta: CGPoint(x: -20, y: -10),
+            sensitivity: 2.5,
+            imageSize: imageSize
+        )
+        XCTAssertEqual(movedLeftUp.x, 950, accuracy: 0.001)
+        XCTAssertEqual(movedLeftUp.y, 540, accuracy: 0.001)
+
+        // Fractional sensitivity rounds cleanly when converted to UInt16 pixel coordinates.
+        let fineMove = VNCTrackpadMapper.applyDelta(
+            cursor: CGPoint(x: 100, y: 200),
+            translationDelta: CGPoint(x: 3, y: -5),
+            sensitivity: 0.5,
+            imageSize: imageSize
+        )
+        XCTAssertEqual(fineMove.x, 101.5, accuracy: 0.001)
+        XCTAssertEqual(fineMove.y, 197.5, accuracy: 0.001)
+
+        let pixels = VNCTrackpadMapper.pixelCoordinates(for: fineMove, imageSize: imageSize)
+        XCTAssertEqual(pixels?.x, 102)
+        XCTAssertEqual(pixels?.y, 198)
+    }
+
+    func testTrackpadMapperBoundaryClampingAndZeroSizeGuard() {
+        let imageSize = CGSize(width: 1280, height: 720)
+
+        // Clamp past top-left to (0, 0).
+        let clampedMin = VNCTrackpadMapper.applyDelta(
+            cursor: CGPoint(x: 10, y: 15),
+            translationDelta: CGPoint(x: -500, y: -500),
+            sensitivity: 2.0,
+            imageSize: imageSize
+        )
+        XCTAssertEqual(clampedMin, CGPoint(x: 0, y: 0))
+        let minPixels = VNCTrackpadMapper.pixelCoordinates(for: clampedMin, imageSize: imageSize)
+        XCTAssertEqual(minPixels?.x, 0)
+        XCTAssertEqual(minPixels?.y, 0)
+
+        // Clamp past bottom-right to (width - 1, height - 1).
+        let clampedMax = VNCTrackpadMapper.applyDelta(
+            cursor: CGPoint(x: 1200, y: 700),
+            translationDelta: CGPoint(x: 500, y: 500),
+            sensitivity: 1.5,
+            imageSize: imageSize
+        )
+        XCTAssertEqual(clampedMax, CGPoint(x: 1279, y: 719))
+        let maxPixels = VNCTrackpadMapper.pixelCoordinates(for: clampedMax, imageSize: imageSize)
+        XCTAssertEqual(maxPixels?.x, 1279)
+        XCTAssertEqual(maxPixels?.y, 719)
+
+        // 1x1 framebuffer always clamps to (0, 0).
+        let tiny = CGSize(width: 1, height: 1)
+        XCTAssertEqual(VNCTrackpadMapper.defaultCursor(for: tiny), .zero)
+        XCTAssertEqual(
+            VNCTrackpadMapper.applyDelta(
+                cursor: .zero,
+                translationDelta: CGPoint(x: 50, y: 50),
+                sensitivity: 1.0,
+                imageSize: tiny
+            ),
+            .zero
+        )
+        XCTAssertEqual(VNCTrackpadMapper.pixelCoordinates(for: CGPoint(x: 5, y: 5), imageSize: tiny)?.x, 0)
+        XCTAssertEqual(VNCTrackpadMapper.pixelCoordinates(for: CGPoint(x: 5, y: 5), imageSize: tiny)?.y, 0)
+
+        // Zero and negative image sizes return .zero / nil safely without crashing.
+        XCTAssertEqual(
+            VNCTrackpadMapper.applyDelta(
+                cursor: CGPoint(x: 50, y: 50),
+                translationDelta: CGPoint(x: 10, y: 10),
+                sensitivity: 1.0,
+                imageSize: .zero
+            ),
+            .zero
+        )
+        XCTAssertEqual(
+            VNCTrackpadMapper.applyDelta(
+                cursor: CGPoint(x: 50, y: 50),
+                translationDelta: CGPoint(x: 10, y: 10),
+                sensitivity: 1.0,
+                imageSize: CGSize(width: 0, height: 720)
+            ),
+            .zero
+        )
+        XCTAssertEqual(
+            VNCTrackpadMapper.applyDelta(
+                cursor: CGPoint(x: 50, y: 50),
+                translationDelta: CGPoint(x: 10, y: 10),
+                sensitivity: 1.0,
+                imageSize: CGSize(width: -100, height: 720)
+            ),
+            .zero
+        )
+        XCTAssertNil(VNCTrackpadMapper.pixelCoordinates(for: CGPoint(x: 10, y: 10), imageSize: .zero))
+        XCTAssertNil(VNCTrackpadMapper.pixelCoordinates(for: CGPoint(x: 10, y: 10), imageSize: CGSize(width: 100, height: -1)))
+    }
+
+    func testTrackpadMapperViewPointAndInteractionMode() {
+        let bounds = CGSize(width: 400, height: 400)
+        let imageSize = CGSize(width: 1000, height: 500)
+        // Fitted rect is (0, 100, 400, 200).
+        let topLeft = VNCTrackpadMapper.viewPoint(for: CGPoint(x: 0, y: 0), in: bounds, imageSize: imageSize)
+        XCTAssertEqual(topLeft?.x ?? -1, 0, accuracy: 0.001)
+        XCTAssertEqual(topLeft?.y ?? -1, 100, accuracy: 0.001)
+
+        let bottomRight = VNCTrackpadMapper.viewPoint(for: CGPoint(x: 999, y: 499), in: bounds, imageSize: imageSize)
+        XCTAssertEqual(bottomRight?.x ?? -1, 400, accuracy: 0.001)
+        XCTAssertEqual(bottomRight?.y ?? -1, 300, accuracy: 0.001)
+
+        XCTAssertNil(VNCTrackpadMapper.viewPoint(for: .zero, in: .zero, imageSize: imageSize))
+        XCTAssertNil(VNCTrackpadMapper.viewPoint(for: .zero, in: bounds, imageSize: .zero))
+
+        // Interaction mode enum sanity check.
+        XCTAssertNotEqual(VNCInteractionMode.trackpad, VNCInteractionMode.directTouch)
+        XCTAssertEqual(VNCInteractionMode(rawValue: "trackpad"), .trackpad)
+        XCTAssertEqual(VNCInteractionMode(rawValue: "directTouch"), .directTouch)
+    }
+
     // MARK: - VNCKeysym & VNCKeyboardProxy
 
     func testKeysymSpecialKeysAndASCIITranslation() throws {

@@ -38,6 +38,7 @@ struct VNCViewerView: View {
     @State private var detectedPorts: [UInt16] = []
     @State private var isDetectingPorts: Bool = false
     @State private var fitToScreenTrigger: Int = 0
+    @State private var interactionMode: VNCInteractionMode = .trackpad
     @State private var isKeyboardActive: Bool = false
     @State private var showingSettingsPopover: Bool = false
     @State private var usernameInput: String = ""
@@ -87,6 +88,7 @@ struct VNCViewerView: View {
                         VNCCanvasView(
                             image: session.currentImage,
                             viewOnly: session.viewOnly,
+                            interactionMode: interactionMode,
                             fitToScreenTrigger: fitToScreenTrigger,
                             onPointer: { x, y, mask in
                                 session.sendPointer(x: x, y: y, buttonMask: mask)
@@ -507,6 +509,24 @@ struct VNCViewerView: View {
     private var bottomToolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                Button {
+                    AppHaptics.impact(.light)
+                    interactionMode = interactionMode == .trackpad ? .directTouch : .trackpad
+                    showToast(interactionMode == .trackpad ? "Trackpad mode" : "Touch mode")
+                } label: {
+                    Image(systemName: interactionMode == .trackpad ? "cursorarrow.motionlines" : "hand.tap")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(
+                            interactionMode == .trackpad ? palette.proBrandAmberButtonInk : theme.foregroundColor
+                        )
+                        .frame(minWidth: ProDesign.Layout.minTapTarget, minHeight: ProDesign.Layout.minTapTarget)
+                        .background(
+                            interactionMode == .trackpad ? palette.proBrandAmber : palette.cardFill,
+                            in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                        )
+                }
+                .accessibilityLabel(interactionMode == .trackpad ? "Trackpad Mode" : "Touch Mode")
+
                 Button {
                     AppHaptics.impact(.light)
                     isKeyboardActive.toggle()
