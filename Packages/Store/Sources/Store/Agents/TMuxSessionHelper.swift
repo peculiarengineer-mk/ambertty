@@ -5,6 +5,8 @@ public enum TMuxSessionHelper {
     public static let sessionPrefix = "termapp-ai-"
     public static let tmuxMissingMarker = "TERMAPP_TMUX_MISSING"
     public static let panesBeginMarker = "TERMAPP_PANES_BEGIN"
+    public static let peekSessionBeginMarker = "___AMBERTTY_SESSION_BEGIN___"
+    public static let peekSessionEndMarker = "___AMBERTTY_SESSION_END___"
 
     private static let standardPATH = "$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
     private static let scanPATH = "$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/home/linuxbrew/.linuxbrew/bin:$PATH"
@@ -135,6 +137,26 @@ public enum TMuxSessionHelper {
             self.isInstalled = isInstalled
             self.packageManager = packageManager
             self.isRoot = isRoot
+        }
+    }
+
+    /// Combined metadata and captured pane text for a single `tmux` session returned by `listAndPeekSessionsCommand`.
+    public struct TMuxPeekedSession: Equatable, Hashable, Sendable {
+        public let sessionName: String
+        public let currentPath: String
+        public let currentCommand: String
+        public let paneOutput: String
+
+        public init(
+            sessionName: String,
+            currentPath: String,
+            currentCommand: String,
+            paneOutput: String
+        ) {
+            self.sessionName = sessionName
+            self.currentPath = currentPath
+            self.currentCommand = currentCommand
+            self.paneOutput = paneOutput
         }
     }
 
@@ -411,6 +433,45 @@ public enum TMuxSessionHelper {
         return "export PATH=\"\(standardPATH):$PATH\"; tmux kill-session -t \(quoted)"
     }
 
+    /// Builds a single POSIX-sh-compatible command that lists all `tmux` sessions and captures the last `captureLines`
+    /// lines of each session's active pane, wrapped in collision-proof begin/end delimiters.
+    ///
+    /// Exits 0 cleanly with empty output when `tmux` is not installed or no sessions exist.
+    public static func listAndPeekSessionsCommand(captureLines: Int = 15) -> String {
+        let clampedLines = max(1, captureLines)
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "command -v tmux >/dev/null 2>&1 || exit 0",
+            "_tab=$(printf '\\t')",
+            "_fmt=\"#{session_name}${_tab}#{pane_current_path}${_tab}#{pane_current_command}\"",
+            "tmux list-sessions -F \"$_fmt\" 2>/dev/null | while IFS= read -r _line; do [ -n \"$_line\" ] || continue; _name=${_line%%\"$_tab\"*}; [ -n \"$_name\" ] || continue; printf '\(peekSessionBeginMarker)%s\\n' \"$_line\"; tmux capture-pane -t \"=$_name\" -p -S -\(clampedLines) 2>/dev/null || true; printf '\(peekSessionEndMarker)\\n'; done || true",
+        ].joined(separator: "; ")
+        return "sh -c \(shellQuote(inner))"
+    }
+
+    /// Builds a POSIX-safe `tmux send-keys` command using literal mode (`-l --`) so special characters
+    /// are never interpreted as tmux key names or shell metacharacters.
+    public static func sendKeysCommand(
+        sessionName: String,
+        text: String,
+        pressEnter: Bool = true
+    ) -> String {
+        let quotedSession = quotedSessionTarget(sessionName)
+        let quotedText = shellQuote(text)
+        let base = "export PATH=\"\(standardPATH):$PATH\"; tmux send-keys -t \(quotedSession) -l -- \(quotedText)"
+        if pressEnter {
+            return "\(base) && tmux send-keys -t \(quotedSession) Enter"
+        }
+        return base
+    }
+
+    /// Builds a POSIX-safe `tmux send-keys` command for a single special key (e.g. `"Enter"`, `"Escape"`, `"C-c"`, `"BTab"`, `"y"`, `"n"`).
+    public static func sendSpecialKeyCommand(sessionName: String, key: String) -> String {
+        let quotedSession = quotedSessionTarget(sessionName)
+        let quotedKey = shellQuote(stripControlNewlines(key))
+        return "export PATH=\"\(standardPATH):$PATH\"; tmux send-keys -t \(quotedSession) \(quotedKey)"
+    }
+
     /// Builds a shell-agnostic command (`sh -c '...'`) to list `tmux` sessions and pane commands in tab-delimited format.
     ///
     /// Queries the default `tmux` socket first and, if no sessions are returned, probes sockets under `/tmp/tmux-$(id -u)/*`,
@@ -590,6 +651,63 @@ public enum TMuxSessionHelper {
         }
 
         return sessions
+    }
+
+    /// Parses output from `listAndPeekSessionsCommand(captureLines:)` into `TMuxPeekedSession` entries.
+    public static func parseListAndPeekOutput(_ raw: String) -> [TMuxPeekedSession] {
+        var results: [TMuxPeekedSession] = []
+        var activeName: String?
+        var activePath = ""
+        var activeCommand = ""
+        var paneLines: [String] = []
+
+        func flushCurrent() {
+            guard let name = activeName, !name.isEmpty else { return }
+            results.append(
+                TMuxPeekedSession(
+                    sessionName: name,
+                    currentPath: activePath,
+                    currentCommand: activeCommand,
+                    paneOutput: paneLines.joined(separator: "\n")
+                )
+            )
+            activeName = nil
+            activePath = ""
+            activeCommand = ""
+            paneLines = []
+        }
+
+        for rawLine in raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            var line = String(rawLine)
+            if line.hasSuffix("\r") {
+                line.removeLast()
+            }
+
+            if line.hasPrefix(peekSessionBeginMarker) {
+                flushCurrent()
+                let header = String(line.dropFirst(peekSessionBeginMarker.count))
+                let fields = header.components(separatedBy: "\t")
+                let name = fields.first?.trimmingCharacters(in: .whitespaces) ?? ""
+                guard !name.isEmpty else { continue }
+                activeName = name
+                activePath = fields.count > 1 ? fields[1] : ""
+                activeCommand = fields.count > 2 ? fields[2...].joined(separator: "\t") : ""
+                paneLines = []
+                continue
+            }
+
+            if line == peekSessionEndMarker {
+                flushCurrent()
+                continue
+            }
+
+            if activeName != nil {
+                paneLines.append(line)
+            }
+        }
+
+        flushCurrent()
+        return results
     }
 
     /// Parses output from `listDirectoriesCommand(in:)` into `RemoteDirectoryListing`.

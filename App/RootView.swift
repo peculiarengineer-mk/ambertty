@@ -32,6 +32,7 @@ struct RootView: View {
     }
 
     @Environment(AppLockManager.self) private var appLock
+    @Environment(SessionManager.self) private var sessions
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @AppStorage("onboarding.completed") private var onboardingCompleted = false
     @State private var selectedTab: AppTab = .hosts
@@ -39,6 +40,15 @@ struct RootView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+
+    private var blockedAgentsCount: Int {
+        _ = sessions.cacheRevision
+        let cached = AISessionCacheStore.load(defaults: sessions.cacheDefaults)
+        return AgentInboxReducer.blockedCount(
+            liveSessions: sessions.sessions,
+            cachedSessions: cached
+        )
+    }
 
     var body: some View {
         SessionTabsView(
@@ -64,6 +74,7 @@ struct RootView: View {
                         AgentsDashboardView()
                     }
                 }
+                .badge(blockedAgentsCount)
 
                 Tab(AppTab.cloud.title, systemImage: AppTab.cloud.systemImage, value: AppTab.cloud) {
                     tabContent(activeSessionPill: activeSessionPill) {

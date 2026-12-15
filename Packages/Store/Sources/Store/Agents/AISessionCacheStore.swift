@@ -13,6 +13,8 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
     public var detectedCommand: String?
     public var lastSeenAt: Date
     public var wasOpenInApp: Bool
+    public var lastInboxStatus: AgentInboxStatus? = nil
+    public var previewSnippet: String? = nil
 
     /// `true` for TermApp-managed sessions or any `tmux` session running a recognized AI CLI.
     public var isAISession: Bool {
@@ -29,7 +31,9 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
         isTermAppManaged: Bool = true,
         detectedCommand: String? = nil,
         lastSeenAt: Date = Date(),
-        wasOpenInApp: Bool = false
+        wasOpenInApp: Bool = false,
+        lastInboxStatus: AgentInboxStatus? = nil,
+        previewSnippet: String? = nil
     ) {
         self.hostID = hostID
         self.hostLabel = hostLabel
@@ -41,6 +45,8 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
         self.detectedCommand = detectedCommand
         self.lastSeenAt = lastSeenAt
         self.wasOpenInApp = wasOpenInApp
+        self.lastInboxStatus = lastInboxStatus
+        self.previewSnippet = previewSnippet
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -54,6 +60,8 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
         case detectedCommand
         case lastSeenAt
         case wasOpenInApp
+        case lastInboxStatus
+        case previewSnippet
     }
 
     public init(from decoder: Decoder) throws {
@@ -69,6 +77,8 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
         detectedCommand = try container.decodeIfPresent(String.self, forKey: .detectedCommand)
         lastSeenAt = try container.decode(Date.self, forKey: .lastSeenAt)
         wasOpenInApp = try container.decodeIfPresent(Bool.self, forKey: .wasOpenInApp) ?? false
+        lastInboxStatus = try container.decodeIfPresent(AgentInboxStatus.self, forKey: .lastInboxStatus)
+        previewSnippet = try container.decodeIfPresent(String.self, forKey: .previewSnippet)
     }
 }
 

@@ -4,13 +4,16 @@ import SSHKit
 import Store
 import TermUI
 
-/// Dashboard listing open AI terminal tabs and live/detached remote `tmux` sessions across saved hosts.
+/// Priority-sorted Agent Inbox listing open AI sessions and live/detached remote `tmux` sessions across saved hosts.
 struct AgentsDashboardView: View {
     struct DiscoveredSession: Identifiable, Hashable {
         let hostID: UUID
         let hostLabel: String
         let session: TMuxSessionHelper.RemoteAISession
         var isCached: Bool = false
+        var inboxStatus: AgentInboxStatus = .idle
+        var previewLines: [String] = []
+        var blockedPrompt: String? = nil
 
         var id: String { "\(hostID.uuidString)::\(session.sessionName)" }
     }
@@ -61,6 +64,7 @@ struct AgentsDashboardView: View {
         let hostLabel: String
         let sessions: [TMuxSessionHelper.RemoteAISession]
         let status: HostScanStatus
+        var peeksBySessionName: [String: AgentPanePeekResult] = [:]
 
         var id: UUID { hostID }
     }
@@ -80,6 +84,9 @@ struct AgentsDashboardView: View {
     @State private var isScanning = false
     @State private var hasScannedOnce = false
     @State private var scanGeneration = 0
+    @State private var selectedFilter: AgentInboxFilter = .all
+    @State private var dispatchingActions: [String: AgentInboxQuickAction] = [:]
+    @State private var replyTarget: AgentInboxItem?
     @State private var killingSession: DiscoveredSession?
     @State private var killError: String?
     @State private var launchSheetTarget: LaunchSheetTarget?
@@ -92,6 +99,10 @@ struct AgentsDashboardView: View {
         sessionManager.sessions
     }
 
+    private var plainLiveSessions: [LiveSession] {
+        liveSessions.filter { $0.aiAgentContext == nil }
+    }
+
     private var deduplicatedRemoteSessions: [DiscoveredSession] {
         remoteSessions.filter { !isAlreadyOpen($0) }
     }
@@ -102,6 +113,101 @@ struct AgentsDashboardView: View {
 
     private var otherTmuxSessions: [DiscoveredSession] {
         deduplicatedRemoteSessions.filter { !$0.session.isAISession }
+    }
+
+    private var allInboxItems: [AgentInboxItem] {
+        let hostsByID = Dictionary(hosts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let remoteByKey = Dictionary(
+            remoteSessions.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var items: [AgentInboxItem] = []
+
+        for live in liveSessions {
+            guard let ctx = live.aiAgentContext else { continue }
+            let key = AgentInboxReducer.deduplicationKey(hostID: live.hostID, sessionName: ctx.sessionName)
+            let remoteMatch = remoteByKey[key]
+            let hostLabel: String = {
+                if let host = hostsByID[live.hostID] ?? live.ephemeralHost {
+                    let trimmed = host.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                    if !host.hostname.isEmpty { return host.hostname }
+                }
+                return remoteMatch?.hostLabel ?? live.title
+            }()
+            let status = AgentInboxReducer.inboxStatus(for: live.agentActivityState)
+            let liveBlockedPrompt: String? = {
+                if case .waitingForApproval(let prompt) = live.agentActivityState {
+                    return prompt
+                }
+                return nil
+            }()
+            let previewLines: [String] = {
+                if let prompt = liveBlockedPrompt, !prompt.isEmpty {
+                    return [prompt]
+                }
+                if let remotePreview = remoteMatch?.previewLines, !remotePreview.isEmpty {
+                    return remotePreview
+                }
+                return []
+            }()
+
+            items.append(
+                AgentInboxItem(
+                    id: key,
+                    hostID: live.hostID,
+                    hostLabel: hostLabel,
+                    sessionName: ctx.sessionName,
+                    agentSlug: ctx.agent.slug,
+                    agentName: ctx.agent.name,
+                    agentSymbol: AgentVisuals.agentSymbol(for: ctx.agent),
+                    agentColorToken: ctx.agent.colorToken,
+                    projectSlug: TMuxSessionHelper.projectSlug(from: ctx.workingDirectory),
+                    currentPath: ctx.workingDirectory,
+                    status: status,
+                    previewLines: previewLines,
+                    blockedPrompt: liveBlockedPrompt ?? remoteMatch?.blockedPrompt,
+                    lastActivityAt: remoteMatch?.session.lastActivityAt,
+                    source: .live(sessionID: live.id),
+                    isConnected: live.connectionStatus == .connected
+                )
+            )
+        }
+
+        for remote in aiSessions {
+            let descriptor = AgentVisuals.agentDescriptor(forSlug: remote.session.agentSlug)
+            items.append(
+                AgentInboxItem(
+                    id: remote.id,
+                    hostID: remote.hostID,
+                    hostLabel: remote.hostLabel,
+                    sessionName: remote.session.sessionName,
+                    agentSlug: remote.session.agentSlug,
+                    agentName: descriptor.name,
+                    agentSymbol: AgentVisuals.agentSymbol(for: descriptor),
+                    agentColorToken: descriptor.colorToken,
+                    projectSlug: remote.session.projectSlug,
+                    currentPath: remote.session.currentPath,
+                    status: remote.inboxStatus,
+                    previewLines: remote.previewLines,
+                    blockedPrompt: remote.blockedPrompt,
+                    lastActivityAt: remote.session.lastActivityAt ?? remote.session.createdAt,
+                    source: .remote(isCached: remote.isCached),
+                    isConnected: !remote.isCached
+                )
+            )
+        }
+
+        return items
+    }
+
+    private var filteredInboxItems: [AgentInboxItem] {
+        AgentInboxReducer.filter(allInboxItems, by: selectedFilter)
+    }
+
+    private var inboxSections: [AgentInboxSection] {
+        AgentInboxReducer.groupedSections(from: filteredInboxItems)
     }
 
     private func isAlreadyOpen(_ item: DiscoveredSession) -> Bool {
@@ -185,6 +291,13 @@ struct AgentsDashboardView: View {
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 .tint(palette.accent)
         }
+        .sheet(item: $replyTarget) { item in
+            AgentQuickReplySheet(item: item, theme: theme) { text in
+                Task { await performQuickAction(.reply, on: item, replyText: text) }
+            }
+            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            .tint(palette.accent)
+        }
         .confirmationDialog(
             "Kill remote tmux session?",
             isPresented: Binding(get: { killingSession != nil }, set: { if !$0 { killingSession = nil } }),
@@ -222,24 +335,41 @@ struct AgentsDashboardView: View {
 
     private var dashboardList: some View {
         List {
-            if !liveSessions.isEmpty {
-                Section("Live Sessions") {
-                    ForEach(liveSessions) { live in
-                        liveSessionRow(live)
+            ForEach(inboxSections) { section in
+                Section {
+                    ForEach(section.items) { item in
+                        inboxCardRow(item)
                     }
+                } header: {
+                    inboxSectionHeader(section)
                 }
             }
 
-            if !aiSessions.isEmpty || (isScanning && otherTmuxSessions.isEmpty && hostScanIssues.isEmpty) {
+            if !allInboxItems.isEmpty && inboxSections.isEmpty {
                 Section {
-                    ForEach(aiSessions) { item in
-                        remoteSessionRow(item)
+                    VStack(spacing: 10) {
+                        Text("No \(selectedFilter.title.lowercased()) agents right now.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button("Show All") {
+                            AppHaptics.impact(.light)
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                selectedFilter = .all
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(palette.accent)
                     }
-                } header: {
-                    sectionHeader("Remote AI Sessions", showSpinner: isScanning)
-                } footer: {
-                    if !aiSessions.isEmpty && otherTmuxSessions.isEmpty && hostScanIssues.isEmpty {
-                        Text("Pull down to refresh active and detached tmux sessions.")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                }
+            }
+
+            if !plainLiveSessions.isEmpty {
+                Section("Live Terminal Sessions") {
+                    ForEach(plainLiveSessions) { live in
+                        liveSessionRow(live)
                     }
                 }
             }
@@ -250,7 +380,7 @@ struct AgentsDashboardView: View {
                         otherTmuxSessionRow(item)
                     }
                 } header: {
-                    sectionHeader("Other tmux Sessions", showSpinner: isScanning && aiSessions.isEmpty)
+                    sectionHeader("Other tmux Sessions", showSpinner: isScanning && allInboxItems.isEmpty)
                 } footer: {
                     if hostScanIssues.isEmpty {
                         Text("Tap to attach in a terminal tab, or swipe to kill a session.")
@@ -266,7 +396,7 @@ struct AgentsDashboardView: View {
                 } header: {
                     sectionHeader(
                         "Host Scan Status",
-                        showSpinner: isScanning && aiSessions.isEmpty && otherTmuxSessions.isEmpty
+                        showSpinner: isScanning && allInboxItems.isEmpty && otherTmuxSessions.isEmpty
                     )
                 } footer: {
                     Text("Connect once to trust host keys or sign in, then pull down to refresh.")
@@ -274,11 +404,24 @@ struct AgentsDashboardView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !allInboxItems.isEmpty {
+                AgentInboxFilterBar(
+                    selectedFilter: $selectedFilter,
+                    totalCount: allInboxItems.count,
+                    blockedCount: AgentInboxReducer.count(of: .blocked, in: allInboxItems),
+                    workingCount: AgentInboxReducer.count(of: .working, in: allInboxItems),
+                    doneCount: AgentInboxReducer.count(of: .done, in: allInboxItems),
+                    idleCount: AgentInboxReducer.count(of: .idle, in: allInboxItems),
+                    theme: theme
+                )
+            }
+        }
         .refreshable {
             await scanAllHosts()
         }
         .overlay {
-            if liveSessions.isEmpty && aiSessions.isEmpty && otherTmuxSessions.isEmpty && hostScanIssues.isEmpty && !isScanning {
+            if allInboxItems.isEmpty && plainLiveSessions.isEmpty && otherTmuxSessions.isEmpty && hostScanIssues.isEmpty && !isScanning {
                 if hosts.isEmpty {
                     ContentUnavailableView(
                         "No Saved Hosts",
@@ -302,6 +445,182 @@ struct AgentsDashboardView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func inboxSectionHeader(_ section: AgentInboxSection) -> some View {
+        HStack(spacing: 6) {
+            if section.status == .blocked {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.proBrandAmber)
+                    .accessibilityHidden(true)
+            }
+            Text(section.title)
+                .foregroundStyle(section.status == .blocked ? palette.proBrandAmber : .secondary)
+            Text("(\(section.items.count))")
+                .foregroundStyle(.secondary)
+            if isScanning && section.status == inboxSections.first?.status {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+        }
+    }
+
+    private func inboxCardRow(_ item: AgentInboxItem) -> some View {
+        let remoteMatch = aiSessions.first { $0.id == item.id }
+
+        return AgentInboxCardView(
+            item: item,
+            theme: theme,
+            activeAction: dispatchingActions[item.id],
+            onApprove: {
+                Task { await performQuickAction(.approve, on: item) }
+            },
+            onDeny: {
+                Task { await performQuickAction(.deny, on: item) }
+            },
+            onReply: {
+                replyTarget = item
+            },
+            onOpen: {
+                openInboxItem(item, forceNewTab: false)
+            }
+        )
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .contextMenu {
+            Button(item.isLive ? "Open" : (item.isCached ? "Reattach" : "Attach"), systemImage: "terminal") {
+                AppHaptics.impact(.light)
+                openInboxItem(item, forceNewTab: !item.isLive)
+            }
+            if let remoteMatch {
+                if remoteMatch.isCached {
+                    Button("Forget", systemImage: "trash", role: .destructive) {
+                        forgetCachedSession(remoteMatch)
+                    }
+                } else {
+                    Button("Kill Session", systemImage: "xmark.octagon", role: .destructive) {
+                        killingSession = remoteMatch
+                    }
+                }
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if let remoteMatch {
+                if remoteMatch.isCached {
+                    Button(role: .destructive) {
+                        forgetCachedSession(remoteMatch)
+                    } label: {
+                        Label("Forget", systemImage: "trash")
+                    }
+                } else {
+                    Button(role: .destructive) {
+                        killingSession = remoteMatch
+                    } label: {
+                        Label("Kill", systemImage: "trash")
+                    }
+                }
+            }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                AppHaptics.impact(.light)
+                openInboxItem(item, forceNewTab: false)
+            } label: {
+                Label(item.isLive ? "Open" : (item.isCached ? "Reattach" : "Attach"), systemImage: "terminal")
+            }
+            .tint(palette.healthy)
+        }
+    }
+
+    private func openInboxItem(_ item: AgentInboxItem, forceNewTab: Bool) {
+        if let liveID = item.liveSessionID {
+            openSessionTab(liveID)
+            return
+        }
+        if let remoteMatch = aiSessions.first(where: { $0.id == item.id }) {
+            attach(remoteMatch, forceNewTab: forceNewTab)
+            return
+        }
+        guard let host = hosts.first(where: { $0.id == item.hostID }) else { return }
+        let descriptor = AgentVisuals.agentDescriptor(forSlug: item.agentSlug)
+        let context = AIAgentLaunchContext(
+            agent: descriptor,
+            sessionName: item.sessionName,
+            workingDirectory: item.currentPath ?? "~",
+            hostID: host.id
+        )
+        let command = TMuxSessionHelper.attachCommand(sessionName: item.sessionName)
+        launchAIAgent?(host, context, command)
+    }
+
+    private func performQuickAction(
+        _ action: AgentInboxQuickAction,
+        on item: AgentInboxItem,
+        replyText: String? = nil
+    ) async {
+        guard dispatchingActions[item.id] == nil else { return }
+        dispatchingActions[item.id] = action
+        defer { dispatchingActions.removeValue(forKey: item.id) }
+
+        // Fast path: send directly to an active connected in-app LiveSession.
+        if let liveID = item.liveSessionID,
+           let live = sessionManager.session(id: liveID),
+           live.connectionStatus == .connected {
+            switch action {
+            case .approve:
+                live.sendQuickAction(Array("y\r".utf8))
+            case .deny:
+                live.sendQuickAction(Array("n\r".utf8))
+            case .reply:
+                let text = (replyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return }
+                let payload = TMuxSessionHelper.bracketedPastePayload(for: text, submit: true)
+                live.bridge.send(Array(payload))
+            }
+            AppHaptics.notify(.success)
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            await rescanHost(id: item.hostID)
+            return
+        }
+
+        // Remote tmux path: dispatch safely via `tmux send-keys` over SSH.
+        guard let host = hosts.first(where: { $0.id == item.hostID }) else { return }
+        let command: String
+        switch action {
+        case .approve:
+            command = TMuxSessionHelper.sendKeysCommand(sessionName: item.sessionName, text: "y", pressEnter: true)
+        case .deny:
+            command = TMuxSessionHelper.sendKeysCommand(sessionName: item.sessionName, text: "n", pressEnter: true)
+        case .reply:
+            let text = (replyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            command = TMuxSessionHelper.sendKeysCommand(sessionName: item.sessionName, text: text, pressEnter: true)
+        }
+
+        let target = AgentHostTarget(host: host, sessionManager: sessionManager, allHosts: hosts)
+        do {
+            let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
+            guard result.exitCode == 0 else {
+                let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                let stdout = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detail = !stderr.isEmpty
+                    ? stderr
+                    : (!stdout.isEmpty ? stdout : "Failed to send input (exit code \(result.exitCode)).")
+                AppHaptics.notify(.error)
+                killError = detail
+                return
+            }
+            AppHaptics.notify(.success)
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            await rescanHost(id: item.hostID)
+        } catch {
+            AppHaptics.notify(.error)
+            killError = error.localizedDescription
         }
     }
 
@@ -397,34 +716,6 @@ struct AgentsDashboardView: View {
             return "\(userPart)\(host.hostname)\(portPart)"
         }
         return live.connectionStatus.accessibilityLabel
-    }
-
-    private func remoteSessionRow(_ item: DiscoveredSession) -> some View {
-        let session = item.session
-        let descriptor = AgentVisuals.agentDescriptor(forSlug: session.agentSlug)
-        let tint = AgentVisuals.agentTint(for: descriptor)
-        let badge = session.projectSlug.isEmpty ? session.sessionName : session.projectSlug
-        let statusDescription = item.isCached ? "last known offline" : (session.isAttached ? "attached" : "idle")
-        let subtitle: String = {
-            if !session.isTermAppManaged && session.sessionName != badge {
-                let prefix = "\(item.hostLabel) · \(session.sessionName)"
-                guard let path = session.currentPath, !path.isEmpty else { return prefix }
-                return "\(prefix) · \(path)"
-            }
-            return subtitleLine(hostLabel: item.hostLabel, path: session.currentPath)
-        }()
-
-        return tmuxSessionRow(
-            item: item,
-            iconSymbol: AgentVisuals.agentSymbol(for: descriptor),
-            iconTint: tint,
-            title: descriptor.name,
-            badgeText: badge,
-            badgeTint: tint,
-            subtitle: subtitle,
-            accessibilityDescription: "\(descriptor.name) on \(item.hostLabel), \(statusDescription)",
-            onAttach: { forceNewTab in attach(item, forceNewTab: forceNewTab) }
-        )
     }
 
     private func otherTmuxSessionRow(_ item: DiscoveredSession) -> some View {
@@ -886,7 +1177,9 @@ struct AgentsDashboardView: View {
                 let discoveredCached = outcome.sessions
                     .filter(\.isAISession)
                     .map { session in
-                        CachedAISession(
+                        let peek = outcome.peeksBySessionName[session.sessionName]
+                        let snippet = peek.flatMap { $0.previewSnippet.isEmpty ? nil : $0.previewSnippet }
+                        return CachedAISession(
                             hostID: outcome.hostID,
                             hostLabel: outcome.hostLabel,
                             sessionName: session.sessionName,
@@ -896,7 +1189,9 @@ struct AgentsDashboardView: View {
                             isTermAppManaged: session.isTermAppManaged,
                             detectedCommand: session.detectedCommand,
                             lastSeenAt: session.lastActivityAt ?? session.createdAt ?? now,
-                            wasOpenInApp: false
+                            wasOpenInApp: false,
+                            lastInboxStatus: peek?.status,
+                            previewSnippet: snippet
                         )
                     }
                 AISessionCacheStore.replaceRemoteSessions(
@@ -905,12 +1200,16 @@ struct AgentsDashboardView: View {
                     defaults: cacheDefaults
                 )
                 for session in outcome.sessions {
+                    let peek = outcome.peeksBySessionName[session.sessionName]
                     discovered.append(
                         DiscoveredSession(
                             hostID: outcome.hostID,
                             hostLabel: outcome.hostLabel,
                             session: session,
-                            isCached: false
+                            isCached: false,
+                            inboxStatus: peek?.status ?? .idle,
+                            previewLines: peek?.previewLines ?? [],
+                            blockedPrompt: peek?.blockedPrompt
                         )
                     )
                 }
@@ -953,16 +1252,27 @@ struct AgentsDashboardView: View {
             isTermAppManaged: entry.isTermAppManaged,
             detectedCommand: entry.detectedCommand
         )
+        let previewLines = entry.previewSnippet?
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty } ?? []
+        let status = entry.lastInboxStatus ?? .idle
         return DiscoveredSession(
             hostID: entry.hostID,
             hostLabel: resolvedLabel,
             session: remote,
-            isCached: true
+            isCached: true,
+            inboxStatus: status,
+            previewLines: previewLines,
+            blockedPrompt: status == .blocked ? previewLines.last : nil
         )
     }
 
     private static func sortedSessions(_ sessions: [DiscoveredSession]) -> [DiscoveredSession] {
         sessions.sorted { lhs, rhs in
+            if lhs.inboxStatus.sortPriority != rhs.inboxStatus.sortPriority {
+                return lhs.inboxStatus.sortPriority < rhs.inboxStatus.sortPriority
+            }
             if lhs.isCached != rhs.isCached {
                 return !lhs.isCached && rhs.isCached
             }
@@ -998,12 +1308,26 @@ struct AgentsDashboardView: View {
         knownCommands: [String: String]
     ) async -> HostScanOutcome {
         do {
-            let result = try await AgentAuthHelper.exec(
+            let peekResult = try await AgentAuthHelper.exec(
+                TMuxSessionHelper.listAndPeekSessionsCommand(captureLines: 15),
+                on: target,
+                timeout: .seconds(8)
+            )
+            if let peekOutcome = evaluatePeekScanResult(
+                peekResult,
+                target: target,
+                knownCommands: knownCommands
+            ) {
+                return peekOutcome
+            }
+
+            // Fall back to `listSessionsCommand()` to distinguish 0 sessions vs tmuxMissing vs alternate sockets.
+            let listResult = try await AgentAuthHelper.exec(
                 TMuxSessionHelper.listSessionsCommand(),
                 on: target,
                 timeout: .seconds(8)
             )
-            return evaluateScanResult(result, target: target, knownCommands: knownCommands)
+            return evaluateScanResult(listResult, target: target, knownCommands: knownCommands)
         } catch let error as AgentRemoteError where error.isAuthOrTrustIssue {
             return HostScanOutcome(
                 hostID: target.id,
@@ -1043,6 +1367,115 @@ struct AgentsDashboardView: View {
                 status: .unreachable(reason: conciseUnreachableReason(for: error, hostLabel: target.displayName))
             )
         }
+    }
+
+    /// Parses and classifies output from `TMuxSessionHelper.listAndPeekSessionsCommand(captureLines:)`.
+    /// Returns `nil` when no peek blocks were produced so the caller can fall back to `listSessionsCommand()`.
+    nonisolated static func evaluatePeekScanResult(
+        _ result: SSHExecResult,
+        target: AgentHostTarget,
+        knownCommands: [String: String]
+    ) -> HostScanOutcome? {
+        guard result.exitCode == 0 else { return nil }
+        let peeked = TMuxSessionHelper.parseListAndPeekOutput(result.stdout)
+        guard !peeked.isEmpty else { return nil }
+
+        let commandLookup = buildNormalizedCommandLookup(knownCommands: knownCommands)
+        var sessions: [TMuxSessionHelper.RemoteAISession] = []
+        var peeksByName: [String: AgentPanePeekResult] = [:]
+
+        for entry in peeked {
+            let trimmedCmd = entry.currentCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedCmd = normalizedCommandBasename(trimmedCmd)
+            let isManaged = entry.sessionName.hasPrefix(TMuxSessionHelper.sessionPrefix)
+            let path = entry.currentPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedPath: String? = path.isEmpty ? nil : path
+
+            let classified = AgentInboxClassifier.classify(
+                paneOutput: entry.paneOutput,
+                detectedCommand: normalizedCmd
+            )
+            peeksByName[entry.sessionName] = classified
+
+            let agentSlug: String
+            let projectSlug: String
+            if isManaged {
+                let parsed = parseManagedSessionSlugs(entry.sessionName)
+                agentSlug = parsed.agentSlug
+                projectSlug = parsed.projectSlug
+            } else if let cmd = normalizedCmd, let matchedSlug = commandLookup[cmd] {
+                agentSlug = matchedSlug
+                projectSlug = resolvedPath.map { TMuxSessionHelper.projectSlug(from: $0) } ?? entry.sessionName
+            } else {
+                agentSlug = ""
+                projectSlug = resolvedPath.map { TMuxSessionHelper.projectSlug(from: $0) } ?? entry.sessionName
+            }
+
+            sessions.append(
+                TMuxSessionHelper.RemoteAISession(
+                    sessionName: entry.sessionName,
+                    agentSlug: agentSlug,
+                    projectSlug: projectSlug,
+                    isAttached: false,
+                    windowCount: 1,
+                    createdAt: nil,
+                    lastActivityAt: Date(),
+                    currentPath: resolvedPath,
+                    isTermAppManaged: isManaged,
+                    detectedCommand: normalizedCmd
+                )
+            )
+        }
+
+        return HostScanOutcome(
+            hostID: target.id,
+            hostLabel: target.displayName,
+            sessions: sessions,
+            status: .ok(sessionCount: sessions.count),
+            peeksBySessionName: peeksByName
+        )
+    }
+
+    private nonisolated static func buildNormalizedCommandLookup(
+        knownCommands: [String: String]
+    ) -> [String: String] {
+        var lookup: [String: String] = [:]
+        for builtIn in BuiltInAIAgent.allCases {
+            lookup[builtIn.command.lowercased()] = builtIn.rawValue
+        }
+        for (cmd, slug) in knownCommands {
+            if let base = normalizedCommandBasename(cmd), !slug.isEmpty {
+                lookup[base] = slug
+            }
+        }
+        return lookup
+    }
+
+    private nonisolated static func normalizedCommandBasename(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let firstToken = trimmed.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? trimmed
+        let basename: String
+        if let slash = firstToken.lastIndex(of: "/") {
+            basename = String(firstToken[firstToken.index(after: slash)...])
+        } else {
+            basename = firstToken
+        }
+        let cleaned = basename.hasPrefix("-") && basename.count > 1 ? String(basename.dropFirst()) : basename
+        return cleaned.isEmpty ? nil : cleaned.lowercased()
+    }
+
+    private nonisolated static func parseManagedSessionSlugs(
+        _ sessionName: String
+    ) -> (agentSlug: String, projectSlug: String) {
+        let rest = String(sessionName.dropFirst(TMuxSessionHelper.sessionPrefix.count))
+        guard !rest.isEmpty else { return ("", "") }
+        if let dash = rest.firstIndex(of: "-") {
+            let agent = String(rest[..<dash])
+            let project = String(rest[rest.index(after: dash)...])
+            return (agent, project)
+        }
+        return (rest, "")
     }
 
     nonisolated static func evaluateScanResult(
