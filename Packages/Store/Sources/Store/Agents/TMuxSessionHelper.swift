@@ -435,14 +435,15 @@ public enum TMuxSessionHelper {
         return interactive ? "sudo \(command)" : "sudo -n \(command)"
     }
 
-    /// Generates a POSIX-sh loop that probes deduplicated `tmux-$uid/*` sockets across standard and macOS temp
-    /// directories, executing `sockBody` for each discovered socket path in `"$sock"`.
+    /// Generates a POSIX-sh loop that probes deduplicated `tmux-$uid/*` sockets across macOS, Linux
+    /// (systemd and non-systemd), and FreeBSD/OpenBSD temp and runtime directories, executing `sockBody`
+    /// for each discovered socket path in `"$sock"`.
     private static func socketProbeLoop(sockBody: String) -> String {
         [
             "uid=$(id -u 2>/dev/null || echo 0)",
             "utmp=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)",
             "seen=\"|\"",
-            "for dir in /tmp \"${TMPDIR:-/tmp}\" \"${TMUX_TMPDIR:-}\" \"$utmp\" /var/folders/*/*/T; do [ -n \"$dir\" ] || continue",
+            "for dir in /tmp /private/tmp \"${TMPDIR:-/tmp}\" \"${TMUX_TMPDIR:-}\" \"${XDG_RUNTIME_DIR:-}\" \"/run/user/$uid\" \"$utmp\" /var/folders/*/*/T /var/tmp; do [ -n \"$dir\" ] || continue",
             "sockdir=\"${dir%/}/tmux-$uid\"",
             "[ -d \"$sockdir\" ] || continue",
             "rdir=$(CDPATH=\"\" cd -- \"$sockdir\" 2>/dev/null && pwd -P || printf \"%s\" \"$sockdir\")",
@@ -456,22 +457,25 @@ public enum TMuxSessionHelper {
 
     /// Builds a shell-agnostic POSIX command (`sh -c '...'`) to kill a specific `tmux` session.
     ///
-    /// Attempts `tmux kill-session` on the default socket first; if that fails, probes alternate `tmux-$uid/*`
-    /// sockets and exits `0` as soon as one succeeds, otherwise prints the default-socket error to stderr and exits `1`.
+    /// Passes both the exact target (`=<name>` as `$1`) and plain fallback name (`<name>` as `$2`).
+    /// Attempts `tmux kill-session` on the default socket first; if that fails, probes all cross-OS
+    /// `tmux-$uid/*` sockets and exits `0` as soon as a kill succeeds, otherwise prints the default-socket
+    /// error to stderr and exits `1`.
     public static func killSessionCommand(sessionName: String) -> String {
-        let quoted = quotedSessionTarget(sessionName)
+        let clean = stripControlNewlines(sessionName)
+        let exactTarget = shellQuote("=\(clean)")
+        let plainTarget = shellQuote(clean)
         let probe = socketProbeLoop(
-            sockBody: "tmux -S \"$sock\" kill-session -t \"$target\" 2>/dev/null && exit 0"
+            sockBody: "{ tmux -S \"$sock\" kill-session -t \"$1\" 2>/dev/null || tmux -S \"$sock\" kill-session -t \"$2\" 2>/dev/null; } && exit 0"
         )
         let inner = [
             "export PATH=\"\(scanPATH)\"",
-            "target=\"$1\"",
-            "err=$(tmux kill-session -t \"$target\" 2>&1) && exit 0",
+            "err=$({ tmux kill-session -t \"$1\" || tmux kill-session -t \"$2\"; } 2>&1) && exit 0",
             probe,
             "[ -n \"$err\" ] && printf \"%s\\n\" \"$err\" >&2",
             "exit 1",
         ].joined(separator: "; ")
-        return "sh -c \(shellQuote(inner)) _ \(quoted)"
+        return "sh -c \(shellQuote(inner)) _ \(exactTarget) \(plainTarget)"
     }
 
     /// Builds a single POSIX-sh-compatible command that lists all `tmux` sessions and captures the last `captureLines`

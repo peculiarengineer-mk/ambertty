@@ -6,6 +6,53 @@ import TermUI
 
 /// Priority-sorted Agent Inbox listing open AI sessions and live/detached remote `tmux` sessions across saved hosts.
 struct AgentsDashboardView: View {
+    struct KillTarget: Identifiable, Hashable {
+        let hostID: UUID
+        let hostLabel: String
+        let sessionName: String
+        let isAISession: Bool
+        let liveSessionID: UUID?
+        let discoveredID: String?
+
+        var id: String {
+            discoveredID ?? AgentInboxReducer.deduplicationKey(hostID: hostID, sessionName: sessionName)
+        }
+
+        init(
+            hostID: UUID,
+            hostLabel: String,
+            sessionName: String,
+            isAISession: Bool,
+            liveSessionID: UUID? = nil,
+            discoveredID: String? = nil
+        ) {
+            self.hostID = hostID
+            self.hostLabel = hostLabel
+            self.sessionName = sessionName
+            self.isAISession = isAISession
+            self.liveSessionID = liveSessionID
+            self.discoveredID = discoveredID
+        }
+
+        init(inboxItem: AgentInboxItem, discoveredID: String? = nil) {
+            self.hostID = inboxItem.hostID
+            self.hostLabel = inboxItem.hostLabel
+            self.sessionName = inboxItem.sessionName
+            self.isAISession = true
+            self.liveSessionID = inboxItem.liveSessionID
+            self.discoveredID = discoveredID ?? inboxItem.id
+        }
+
+        init(discovered: DiscoveredSession, liveSessionID: UUID? = nil) {
+            self.hostID = discovered.hostID
+            self.hostLabel = discovered.hostLabel
+            self.sessionName = discovered.session.sessionName
+            self.isAISession = discovered.session.isAISession
+            self.liveSessionID = liveSessionID
+            self.discoveredID = discovered.id
+        }
+    }
+
     struct DiscoveredSession: Identifiable, Hashable {
         let hostID: UUID
         let hostLabel: String
@@ -108,7 +155,8 @@ struct AgentsDashboardView: View {
     @State private var localReadState: [String: (acknowledgedAt: Date, lastPreviewHash: String?)] = [:]
     @State private var dispatchingActions: [String: AgentInboxQuickAction] = [:]
     @State private var replyTarget: AgentInboxItem?
-    @State private var killingSession: DiscoveredSession?
+    @State private var killingTarget: KillTarget?
+    @State private var killingSessionIDs: Set<String> = []
     @State private var killError: String?
     @State private var launchSheetTarget: LaunchSheetTarget?
     @State private var showingPaywall = false
@@ -373,19 +421,19 @@ struct AgentsDashboardView: View {
         }
         .confirmationDialog(
             "Kill remote tmux session?",
-            isPresented: Binding(get: { killingSession != nil }, set: { if !$0 { killingSession = nil } }),
+            isPresented: Binding(get: { killingTarget != nil }, set: { if !$0 { killingTarget = nil } }),
             titleVisibility: .visible,
-            presenting: killingSession
-        ) { item in
+            presenting: killingTarget
+        ) { target in
             Button("Kill Session", role: .destructive) {
-                Task { await killSession(item) }
+                Task { await killSession(target) }
             }
             Button("Cancel", role: .cancel) {}
-        } message: { item in
-            let detail = item.session.isAISession
+        } message: { target in
+            let detail = target.isAISession
                 ? "Unsaved agent state in that tmux session will stop."
                 : "Running processes in that tmux session will stop."
-            Text("This terminates \"\(item.session.sessionName)\" on \(item.hostLabel). \(detail)")
+            Text("This terminates \"\(target.sessionName)\" on \(target.hostLabel). \(detail)")
         }
         .alert(
             "Action Failed",
@@ -425,7 +473,7 @@ struct AgentsDashboardView: View {
                       scenePhase == .active,
                       autoRefreshEnabled,
                       proStore.isProUnlocked else { return }
-                guard !isScanning, !isBackgroundPolling, dispatchingActions.isEmpty else { continue }
+                guard !isScanning, !isBackgroundPolling, dispatchingActions.isEmpty, killingSessionIDs.isEmpty else { continue }
                 await scanAllHosts(silent: true)
             }
         }
@@ -738,7 +786,7 @@ struct AgentsDashboardView: View {
     }
 
     private func inboxCardRow(_ item: AgentInboxItem) -> some View {
-        let remoteMatch = aiSessions.first { $0.id == item.id }
+        let isKilling = killingSessionIDs.contains(item.id)
 
         return AgentInboxCardView(
             item: item,
@@ -760,6 +808,22 @@ struct AgentsDashboardView: View {
                 markInboxItemRead(item)
             }
         )
+        .opacity(isKilling ? 0.55 : 1.0)
+        .overlay(alignment: .center) {
+            if isKilling {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Killing…")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
+        }
+        .allowsHitTesting(!isKilling)
         .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
@@ -773,33 +837,31 @@ struct AgentsDashboardView: View {
                     markInboxItemRead(item)
                 }
             }
-            if let remoteMatch {
-                if remoteMatch.isCached {
-                    Button("Forget", systemImage: "trash", role: .destructive) {
-                        forgetCachedSession(remoteMatch)
-                    }
-                } else {
-                    Button("Kill Session", systemImage: "xmark.octagon", role: .destructive) {
-                        killingSession = remoteMatch
-                    }
+            if item.isCached {
+                Button("Forget", systemImage: "trash", role: .destructive) {
+                    forgetCachedSession(hostID: item.hostID, sessionName: item.sessionName, id: item.id)
                 }
+            } else {
+                Button("Kill Session", systemImage: "xmark.octagon", role: .destructive) {
+                    killingTarget = KillTarget(inboxItem: item)
+                }
+                .disabled(isKilling)
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if let remoteMatch {
-                if remoteMatch.isCached {
-                    Button(role: .destructive) {
-                        forgetCachedSession(remoteMatch)
-                    } label: {
-                        Label("Forget", systemImage: "trash")
-                    }
-                } else {
-                    Button(role: .destructive) {
-                        killingSession = remoteMatch
-                    } label: {
-                        Label("Kill", systemImage: "trash")
-                    }
+            if item.isCached {
+                Button(role: .destructive) {
+                    forgetCachedSession(hostID: item.hostID, sessionName: item.sessionName, id: item.id)
+                } label: {
+                    Label("Forget", systemImage: "trash")
                 }
+            } else {
+                Button(role: .destructive) {
+                    killingTarget = KillTarget(inboxItem: item)
+                } label: {
+                    Label("Kill", systemImage: "trash")
+                }
+                .disabled(isKilling)
             }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -1068,6 +1130,7 @@ struct AgentsDashboardView: View {
         onAttach: @escaping (Bool) -> Void
     ) -> some View {
         let session = item.session
+        let isKilling = killingSessionIDs.contains(item.id)
         let ledColor = item.isCached
             ? palette.neutral
             : (session.isAttached ? palette.healthy : palette.proBrandAmber)
@@ -1165,6 +1228,8 @@ struct AgentsDashboardView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .opacity(isKilling ? 0.55 : 1.0)
+        .allowsHitTesting(!isKilling)
         .accessibilityLabel(accessibilityDescription)
         .contextMenu {
             if item.isCached {
@@ -1181,8 +1246,9 @@ struct AgentsDashboardView: View {
                     onAttach(true)
                 }
                 Button("Kill Session", systemImage: "xmark.octagon", role: .destructive) {
-                    killingSession = item
+                    killingTarget = KillTarget(discovered: item)
                 }
+                .disabled(isKilling)
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -1194,10 +1260,11 @@ struct AgentsDashboardView: View {
                 }
             } else {
                 Button(role: .destructive) {
-                    killingSession = item
+                    killingTarget = KillTarget(discovered: item)
                 } label: {
                     Label("Kill", systemImage: "trash")
                 }
+                .disabled(isKilling)
             }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -1337,23 +1404,47 @@ struct AgentsDashboardView: View {
     }
 
     private func forgetCachedSession(_ item: DiscoveredSession) {
+        forgetCachedSession(hostID: item.hostID, sessionName: item.session.sessionName, id: item.id)
+    }
+
+    private func forgetCachedSession(hostID: UUID, sessionName: String, id: String) {
         AppHaptics.impact(.light)
-        remoteSessions.removeAll { $0.id == item.id }
+        remoteSessions.removeAll { $0.id == id || ($0.hostID == hostID && $0.session.sessionName == sessionName) }
+        localReadState.removeValue(forKey: id)
         AISessionCacheStore.remove(
-            hostID: item.hostID,
-            sessionName: item.session.sessionName,
+            hostID: hostID,
+            sessionName: sessionName,
             defaults: sessionManager.cacheDefaults
         )
         sessionManager.noteCacheChanged()
     }
 
-    private func killSession(_ item: DiscoveredSession) async {
-        guard let host = hosts.first(where: { $0.id == item.hostID }) else { return }
-        let target = AgentHostTarget(host: host, sessionManager: sessionManager, allHosts: hosts)
+    static func matchingLiveSessionIDs(
+        for target: KillTarget,
+        in sessions: [LiveSession]
+    ) -> [UUID] {
+        sessions.compactMap { live in
+            let matchesByID = target.liveSessionID != nil && live.id == target.liveSessionID
+            let matchesByContext = live.hostID == target.hostID
+                && live.aiAgentContext?.sessionName == target.sessionName
+            return (matchesByID || matchesByContext) ? live.id : nil
+        }
+    }
+
+    private func killSession(_ target: KillTarget) async {
+        guard !killingSessionIDs.contains(target.id) else { return }
+        let resolvedHost = hosts.first(where: { $0.id == target.hostID })
+            ?? target.liveSessionID.flatMap { sessionManager.session(id: $0)?.ephemeralHost }
+        guard let host = resolvedHost else { return }
+
+        killingSessionIDs.insert(target.id)
+        defer { killingSessionIDs.remove(target.id) }
+
+        let hostTarget = AgentHostTarget(host: host, sessionManager: sessionManager, allHosts: hosts)
         do {
             let result = try await AgentAuthHelper.exec(
-                TMuxSessionHelper.killSessionCommand(sessionName: item.session.sessionName),
-                on: target
+                TMuxSessionHelper.killSessionCommand(sessionName: target.sessionName),
+                on: hostTarget
             )
             let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             let stdout = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1366,14 +1457,30 @@ struct AgentsDashboardView: View {
                 killError = detail
                 return
             }
-            AppHaptics.notify(.success)
-            remoteSessions.removeAll { $0.id == item.id }
+
+            let matchingLiveIDs = Self.matchingLiveSessionIDs(
+                for: target,
+                in: sessionManager.sessions
+            )
+            for liveID in matchingLiveIDs {
+                sessionManager.close(liveID)
+            }
+
+            let dedupKey = AgentInboxReducer.deduplicationKey(hostID: target.hostID, sessionName: target.sessionName)
+            remoteSessions.removeAll {
+                $0.hostID == target.hostID && $0.session.sessionName == target.sessionName
+            }
             AISessionCacheStore.remove(
-                hostID: item.hostID,
-                sessionName: item.session.sessionName,
+                hostID: target.hostID,
+                sessionName: target.sessionName,
                 defaults: sessionManager.cacheDefaults
             )
+            localReadState.removeValue(forKey: target.id)
+            localReadState.removeValue(forKey: dedupKey)
+
             sessionManager.noteCacheChanged()
+            AppHaptics.notify(.success)
+            await rescanHost(id: target.hostID)
         } catch {
             AppHaptics.notify(.error)
             killError = error.localizedDescription

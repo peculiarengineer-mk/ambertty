@@ -692,6 +692,136 @@ final class AgentInboxTests: XCTestCase {
         )
         XCTAssertEqual(incomplete.status, .unreachable(reason: "Incomplete tmux scan response"))
     }
+
+    // MARK: - Live & Remote KillTarget Construction and Tab Matching
+
+    func testKillTargetConstructionAndLiveSessionMatching() {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+
+        let hostA = UUID()
+        let hostB = UUID()
+        let manager = SessionManager(cacheDefaults: defaults)
+        let claude = AIAgentDescriptor(builtIn: .claude)
+
+        // Open two live tabs attached to the same remote tmux session on hostA, plus an unrelated tab on hostB.
+        let stub1 = InboxStubSession()
+        let live1 = manager.open(
+            hostID: hostA,
+            title: "Claude · Repo",
+            session: stub1,
+            bridge: SessionBridge(session: stub1),
+            aiAgentContext: AIAgentLaunchContext(
+                agent: claude,
+                sessionName: "termapp-ai-claude-repo",
+                workingDirectory: "~/repo",
+                hostID: hostA
+            )
+        )
+        let stub2 = InboxStubSession()
+        let live2 = manager.open(
+            hostID: hostA,
+            title: "Claude · Repo (2)",
+            session: stub2,
+            bridge: SessionBridge(session: stub2),
+            aiAgentContext: AIAgentLaunchContext(
+                agent: claude,
+                sessionName: "termapp-ai-claude-repo",
+                workingDirectory: "~/repo",
+                hostID: hostA
+            )
+        )
+        let stubOther = InboxStubSession()
+        let liveOther = manager.open(
+            hostID: hostB,
+            title: "Claude · Other Host",
+            session: stubOther,
+            bridge: SessionBridge(session: stubOther),
+            aiAgentContext: AIAgentLaunchContext(
+                agent: claude,
+                sessionName: "termapp-ai-claude-repo",
+                workingDirectory: "~/repo",
+                hostID: hostB
+            )
+        )
+        defer {
+            manager.close(live1.id)
+            manager.close(live2.id)
+            manager.close(liveOther.id)
+        }
+
+        // 1. Live AI inbox item produces a KillTarget with liveSessionID and closes ALL matching live tabs on hostA.
+        let liveInboxItem = AgentInboxItem(
+            id: AgentInboxReducer.deduplicationKey(hostID: hostA, sessionName: "termapp-ai-claude-repo"),
+            hostID: hostA,
+            hostLabel: "mac-mini",
+            sessionName: "termapp-ai-claude-repo",
+            agentSlug: "claude",
+            agentName: "Claude Code",
+            agentSymbol: "sparkles",
+            agentColorToken: "amber",
+            projectSlug: "repo",
+            currentPath: "~/repo",
+            status: .working,
+            previewLines: [],
+            blockedPrompt: nil,
+            lastActivityAt: Date(),
+            source: .live(sessionID: live1.id),
+            isConnected: true
+        )
+        let liveTarget = AgentsDashboardView.KillTarget(inboxItem: liveInboxItem)
+        XCTAssertEqual(liveTarget.hostID, hostA)
+        XCTAssertEqual(liveTarget.hostLabel, "mac-mini")
+        XCTAssertEqual(liveTarget.sessionName, "termapp-ai-claude-repo")
+        XCTAssertTrue(liveTarget.isAISession)
+        XCTAssertEqual(liveTarget.liveSessionID, live1.id)
+        XCTAssertEqual(liveTarget.discoveredID, liveInboxItem.id)
+        XCTAssertEqual(liveTarget.id, liveInboxItem.id)
+
+        let matchedFromLive = AgentsDashboardView.matchingLiveSessionIDs(for: liveTarget, in: manager.sessions)
+        XCTAssertEqual(Set(matchedFromLive), Set([live1.id, live2.id]))
+        XCTAssertFalse(matchedFromLive.contains(liveOther.id))
+
+        // 2. Remote (non-cached) AI inbox item produces a KillTarget with nil liveSessionID, yet still matches live tabs by hostID + sessionName.
+        let remoteInboxItem = makeItem(
+            hostID: hostA,
+            hostLabel: "mac-mini",
+            sessionName: "termapp-ai-claude-repo",
+            status: .idle,
+            isLive: false,
+            isCached: false
+        )
+        let remoteTarget = AgentsDashboardView.KillTarget(inboxItem: remoteInboxItem)
+        XCTAssertNil(remoteTarget.liveSessionID)
+        XCTAssertTrue(remoteTarget.isAISession)
+        XCTAssertEqual(remoteTarget.id, remoteInboxItem.id)
+        let matchedFromRemote = AgentsDashboardView.matchingLiveSessionIDs(for: remoteTarget, in: manager.sessions)
+        XCTAssertEqual(Set(matchedFromRemote), Set([live1.id, live2.id]))
+
+        // 3. Discovered non-AI tmux session preserves isAISession == false.
+        let generalRemote = TMuxSessionHelper.RemoteAISession(
+            sessionName: "ops-shell",
+            agentSlug: "",
+            projectSlug: "ops-shell",
+            isAttached: false,
+            windowCount: 1,
+            isTermAppManaged: false,
+            detectedCommand: "zsh"
+        )
+        let discovered = AgentsDashboardView.DiscoveredSession(
+            hostID: hostA,
+            hostLabel: "mac-mini",
+            session: generalRemote,
+            isCached: false
+        )
+        let generalTarget = AgentsDashboardView.KillTarget(discovered: discovered)
+        XCTAssertEqual(generalTarget.hostID, hostA)
+        XCTAssertEqual(generalTarget.sessionName, "ops-shell")
+        XCTAssertFalse(generalTarget.isAISession)
+        XCTAssertNil(generalTarget.liveSessionID)
+        XCTAssertEqual(generalTarget.discoveredID, discovered.id)
+        XCTAssertTrue(AgentsDashboardView.matchingLiveSessionIDs(for: generalTarget, in: manager.sessions).isEmpty)
+    }
 }
 
 private final class InboxStubSession: Session, Sendable {

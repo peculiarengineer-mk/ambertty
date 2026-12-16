@@ -397,13 +397,17 @@ final class AIAgentTests: XCTestCase {
         XCTAssertFalse(killCmd.contains("\n"))
         XCTAssertFalse(killCmd.contains("\r"))
         XCTAssertTrue(killCmd.hasPrefix("sh -c '"))
-        XCTAssertTrue(killCmd.hasSuffix(" _ '=termapp-ai-agy-repo'"))
-        XCTAssertTrue(killCmd.contains("tmux kill-session -t \"$target\""))
-        XCTAssertTrue(killCmd.contains("tmux -S \"$sock\" kill-session -t \"$target\""))
+        XCTAssertTrue(killCmd.hasSuffix(" _ '=termapp-ai-agy-repo' 'termapp-ai-agy-repo'"))
+        XCTAssertTrue(killCmd.contains("tmux kill-session -t \"$1\" || tmux kill-session -t \"$2\""))
+        XCTAssertTrue(killCmd.contains("tmux -S \"$sock\" kill-session -t \"$1\" 2>/dev/null || tmux -S \"$sock\" kill-session -t \"$2\" 2>/dev/null"))
+        XCTAssertTrue(killCmd.contains("/private/tmp"))
         XCTAssertTrue(killCmd.contains("${TMPDIR:-/tmp}"))
         XCTAssertTrue(killCmd.contains("${TMUX_TMPDIR:-}"))
+        XCTAssertTrue(killCmd.contains("${XDG_RUNTIME_DIR:-}"))
+        XCTAssertTrue(killCmd.contains("/run/user/$uid"))
         XCTAssertTrue(killCmd.contains("DARWIN_USER_TEMP_DIR"))
         XCTAssertTrue(killCmd.contains("/var/folders/*/*/T"))
+        XCTAssertTrue(killCmd.contains("/var/tmp"))
 
         let injectedAttach = TMuxSessionHelper.attachCommand(sessionName: "sess\r\nrm -rf /")
         XCTAssertFalse(injectedAttach.contains("\n"))
@@ -414,11 +418,17 @@ final class AIAgentTests: XCTestCase {
         XCTAssertFalse(injectedKill.contains("\n"))
         XCTAssertFalse(injectedKill.contains("\r"))
         XCTAssertTrue(injectedKill.hasPrefix("sh -c '"))
-        XCTAssertTrue(injectedKill.hasSuffix(" _ '=sess'\\''1killall tmux'"))
+        XCTAssertTrue(injectedKill.hasSuffix(" _ '=sess'\\''1killall tmux' 'sess'\\''1killall tmux'"))
+
+        let metacharKill = TMuxSessionHelper.killSessionCommand(sessionName: "my \"agent\" $HOME `id`; rm -rf /")
+        XCTAssertFalse(metacharKill.contains("\n"))
+        XCTAssertFalse(metacharKill.contains("\r"))
+        XCTAssertTrue(metacharKill.hasPrefix("sh -c '"))
+        XCTAssertTrue(metacharKill.hasSuffix(" _ '=my \"agent\" $HOME `id`; rm -rf /' 'my \"agent\" $HOME `id`; rm -rf /'"))
 
         #if os(macOS)
         for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
-            for candidate in [killCmd, injectedKill] {
+            for candidate in [killCmd, injectedKill, metacharKill] {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: shellPath)
                 proc.arguments = ["-n", "-c", candidate]
@@ -428,6 +438,33 @@ final class AIAgentTests: XCTestCase {
             }
         }
         #endif
+
+        // Verify all socket-probing commands include the full cross-OS directory list.
+        let crossOSTokens = [
+            "/tmp",
+            "/private/tmp",
+            "${TMPDIR:-/tmp}",
+            "${TMUX_TMPDIR:-}",
+            "${XDG_RUNTIME_DIR:-}",
+            "/run/user/$uid",
+            "DARWIN_USER_TEMP_DIR",
+            "/var/folders/*/*/T",
+            "/var/tmp",
+        ]
+        let probedCommands = [
+            ("killSessionCommand", killCmd),
+            ("sendKeysCommand", TMuxSessionHelper.sendKeysCommand(sessionName: "s1", text: "y")),
+            ("sendSpecialKeyCommand", TMuxSessionHelper.sendSpecialKeyCommand(sessionName: "s1", key: "Escape")),
+            ("splitPaneCommand", TMuxSessionHelper.splitPaneCommand(sessionName: "s1")),
+            ("selectNextPaneCommand", TMuxSessionHelper.selectNextPaneCommand(sessionName: "s1")),
+            ("listSessionsCommand", TMuxSessionHelper.listSessionsCommand()),
+            ("listAndPeekSessionsCommand", TMuxSessionHelper.listAndPeekSessionsCommand()),
+        ]
+        for (label, cmd) in probedCommands {
+            for token in crossOSTokens {
+                XCTAssertTrue(cmd.contains(token), "\(label) missing cross-OS socket token: \(token)")
+            }
+        }
 
         let listCmd = TMuxSessionHelper.listSessionsCommand()
         XCTAssertFalse(listCmd.contains("\n"))
