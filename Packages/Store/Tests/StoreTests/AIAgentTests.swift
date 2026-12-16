@@ -383,7 +383,7 @@ final class AIAgentTests: XCTestCase {
         #endif
     }
 
-    func testAttachKillAndListCommands() {
+    func testAttachKillAndListCommands() throws {
         XCTAssertTrue(
             TMuxSessionHelper.attachCommand(sessionName: "termapp-ai-claude-app")
                 .contains("tmux attach-session -t '=termapp-ai-claude-app'")
@@ -392,20 +392,42 @@ final class AIAgentTests: XCTestCase {
             TMuxSessionHelper.attachCommand(sessionName: "odd'name")
                 .contains("tmux attach-session -t '=odd'\\''name'")
         )
-        XCTAssertTrue(
-            TMuxSessionHelper.killSessionCommand(sessionName: "termapp-ai-agy-repo")
-                .contains("tmux kill-session -t '=termapp-ai-agy-repo'")
-        )
+
+        let killCmd = TMuxSessionHelper.killSessionCommand(sessionName: "termapp-ai-agy-repo")
+        XCTAssertFalse(killCmd.contains("\n"))
+        XCTAssertFalse(killCmd.contains("\r"))
+        XCTAssertTrue(killCmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(killCmd.hasSuffix(" _ '=termapp-ai-agy-repo'"))
+        XCTAssertTrue(killCmd.contains("tmux kill-session -t \"$target\""))
+        XCTAssertTrue(killCmd.contains("tmux -S \"$sock\" kill-session -t \"$target\""))
+        XCTAssertTrue(killCmd.contains("${TMPDIR:-/tmp}"))
+        XCTAssertTrue(killCmd.contains("${TMUX_TMPDIR:-}"))
+        XCTAssertTrue(killCmd.contains("DARWIN_USER_TEMP_DIR"))
+        XCTAssertTrue(killCmd.contains("/var/folders/*/*/T"))
 
         let injectedAttach = TMuxSessionHelper.attachCommand(sessionName: "sess\r\nrm -rf /")
         XCTAssertFalse(injectedAttach.contains("\n"))
         XCTAssertFalse(injectedAttach.contains("\r"))
         XCTAssertTrue(injectedAttach.contains("tmux attach-session -t '=sessrm -rf /'"))
 
-        let injectedKill = TMuxSessionHelper.killSessionCommand(sessionName: "sess\nkillall tmux")
+        let injectedKill = TMuxSessionHelper.killSessionCommand(sessionName: "sess'1\nkillall tmux")
         XCTAssertFalse(injectedKill.contains("\n"))
         XCTAssertFalse(injectedKill.contains("\r"))
-        XCTAssertTrue(injectedKill.contains("tmux kill-session -t '=sesskillall tmux'"))
+        XCTAssertTrue(injectedKill.hasPrefix("sh -c '"))
+        XCTAssertTrue(injectedKill.hasSuffix(" _ '=sess'\\''1killall tmux'"))
+
+        #if os(macOS)
+        for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            for candidate in [killCmd, injectedKill] {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: shellPath)
+                proc.arguments = ["-n", "-c", candidate]
+                try proc.run()
+                proc.waitUntilExit()
+                XCTAssertEqual(proc.terminationStatus, 0, "\(shellPath) -n failed on killSessionCommand")
+            }
+        }
+        #endif
 
         let listCmd = TMuxSessionHelper.listSessionsCommand()
         XCTAssertFalse(listCmd.contains("\n"))
@@ -423,6 +445,21 @@ final class AIAgentTests: XCTestCase {
         XCTAssertTrue(listCmd.contains("#{pane_current_command}"))
         XCTAssertTrue(listCmd.contains("tmux list-panes -a -F"))
         XCTAssertTrue(listCmd.contains("2>/dev/null || true"))
+    }
+
+    func testIsSessionAlreadyGoneError() {
+        XCTAssertTrue(TMuxSessionHelper.isSessionAlreadyGoneError("can't find session: foo"))
+        XCTAssertTrue(TMuxSessionHelper.isSessionAlreadyGoneError("CAN'T FIND SESSION: termapp-ai-claude-repo"))
+        XCTAssertTrue(TMuxSessionHelper.isSessionAlreadyGoneError("no server running on /tmp/tmux-501/default"))
+        XCTAssertTrue(TMuxSessionHelper.isSessionAlreadyGoneError("error connecting to /tmp/tmux-501/default (No such file or directory)\nno server running"))
+        XCTAssertTrue(TMuxSessionHelper.isSessionAlreadyGoneError("session not found: dev"))
+        XCTAssertTrue(TMuxSessionHelper.isSessionAlreadyGoneError("Session Not Found"))
+
+        XCTAssertFalse(TMuxSessionHelper.isSessionAlreadyGoneError("Permission denied"))
+        XCTAssertFalse(TMuxSessionHelper.isSessionAlreadyGoneError("Connection refused"))
+        XCTAssertFalse(TMuxSessionHelper.isSessionAlreadyGoneError("ssh: connect to host example.com port 22: Operation timed out"))
+        XCTAssertFalse(TMuxSessionHelper.isSessionAlreadyGoneError("sh: tmux: command not found"))
+        XCTAssertFalse(TMuxSessionHelper.isSessionAlreadyGoneError(""))
     }
 
     func testRemotePackageManagerDisplayNames() {

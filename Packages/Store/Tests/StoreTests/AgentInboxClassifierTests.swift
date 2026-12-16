@@ -224,17 +224,39 @@ final class AgentInboxClassifierTests: XCTestCase {
 
     // MARK: - TMuxSessionHelper List + Peek
 
-    func testListAndPeekSessionsCommandStructure() {
+    func testListAndPeekSessionsCommandStructure() throws {
         let cmd = TMuxSessionHelper.listAndPeekSessionsCommand(captureLines: 20)
+        XCTAssertFalse(cmd.contains("\n"))
+        XCTAssertFalse(cmd.contains("\r"))
         XCTAssertTrue(cmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(cmd.hasSuffix("'"))
+        XCTAssertEqual(cmd.filter { $0 == "'" }.count, 2)
         XCTAssertTrue(cmd.contains("command -v tmux >/dev/null 2>&1 || exit 0"))
         XCTAssertTrue(cmd.contains(TMuxSessionHelper.peekSessionBeginMarker))
         XCTAssertTrue(cmd.contains(TMuxSessionHelper.peekSessionEndMarker))
         XCTAssertTrue(cmd.contains("capture-pane"))
         XCTAssertTrue(cmd.contains("-S -20"))
+        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" list-sessions -F"))
+        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" capture-pane -t \"=$_name\" -p -S -20"))
+        XCTAssertTrue(cmd.contains("${TMPDIR:-/tmp}"))
+        XCTAssertTrue(cmd.contains("${TMUX_TMPDIR:-}"))
+        XCTAssertTrue(cmd.contains("DARWIN_USER_TEMP_DIR"))
+        XCTAssertTrue(cmd.contains("/var/folders/*/*/T"))
 
         let clampedCmd = TMuxSessionHelper.listAndPeekSessionsCommand(captureLines: 0)
         XCTAssertTrue(clampedCmd.contains("-S -1"))
+        XCTAssertTrue(clampedCmd.contains("tmux -S \"$sock\" capture-pane -t \"=$_name\" -p -S -1"))
+
+        #if os(macOS)
+        for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: shellPath)
+            proc.arguments = ["-n", "-c", cmd]
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0, "\(shellPath) -n failed on listAndPeekSessionsCommand")
+        }
+        #endif
     }
 
     func testParseListAndPeekOutputMultiSessionAndSpecialCharacters() {
@@ -277,7 +299,7 @@ final class AgentInboxClassifierTests: XCTestCase {
 
     // MARK: - TMuxSessionHelper Safe send-keys
 
-    func testSendKeysCommandQuotingAndEscaping() {
+    func testSendKeysCommandQuotingAndEscaping() throws {
         let dangerousText = "it's $(rm -rf /); echo `id` | cat\nnext"
         let cmd = TMuxSessionHelper.sendKeysCommand(
             sessionName: "termapp-ai-claude-app",
@@ -285,26 +307,67 @@ final class AgentInboxClassifierTests: XCTestCase {
             pressEnter: true
         )
 
-        XCTAssertTrue(cmd.contains("tmux send-keys -t '=termapp-ai-claude-app' -l -- "))
-        XCTAssertTrue(cmd.contains("'it'\\''s $(rm -rf /); echo `id` | cat\nnext'"))
-        XCTAssertTrue(cmd.hasSuffix("&& tmux send-keys -t '=termapp-ai-claude-app' Enter"))
+        XCTAssertTrue(cmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(cmd.contains("tmux has-session -t \"$target\""))
+        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" has-session -t \"$target\""))
+        XCTAssertTrue(cmd.contains("tmux send-keys -t \"$target\" -l -- \"$text\" && tmux send-keys -t \"$target\" Enter"))
+        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" send-keys -t \"$target\" -l -- \"$text\" && tmux -S \"$sock\" send-keys -t \"$target\" Enter"))
+        XCTAssertTrue(cmd.contains("${TMPDIR:-/tmp}"))
+        XCTAssertTrue(cmd.contains("DARWIN_USER_TEMP_DIR"))
+        XCTAssertTrue(cmd.hasSuffix(" _ '=termapp-ai-claude-app' 'it'\\''s $(rm -rf /); echo `id` | cat\nnext'"))
 
         let noEnter = TMuxSessionHelper.sendKeysCommand(
             sessionName: "my'session",
             text: "y",
             pressEnter: false
         )
-        XCTAssertTrue(noEnter.contains("tmux send-keys -t '=my'\\''session' -l -- 'y'"))
+        XCTAssertTrue(noEnter.hasPrefix("sh -c '"))
+        XCTAssertTrue(noEnter.contains("tmux send-keys -t \"$target\" -l -- \"$text\""))
+        XCTAssertTrue(noEnter.contains("tmux -S \"$sock\" send-keys -t \"$target\" -l -- \"$text\""))
+        XCTAssertTrue(noEnter.hasSuffix(" _ '=my'\\''session' 'y'"))
         XCTAssertFalse(noEnter.contains("Enter"))
+
+        #if os(macOS)
+        for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            for candidate in [cmd, noEnter] {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: shellPath)
+                proc.arguments = ["-n", "-c", candidate]
+                try proc.run()
+                proc.waitUntilExit()
+                XCTAssertEqual(proc.terminationStatus, 0, "\(shellPath) -n failed on sendKeysCommand")
+            }
+        }
+        #endif
     }
 
-    func testSendSpecialKeyCommand() {
+    func testSendSpecialKeyCommand() throws {
         let ctrlC = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: "work", key: "C-c")
-        XCTAssertTrue(ctrlC.contains("tmux send-keys -t '=work' 'C-c'"))
+        XCTAssertFalse(ctrlC.contains("\n"))
+        XCTAssertFalse(ctrlC.contains("\r"))
+        XCTAssertTrue(ctrlC.hasPrefix("sh -c '"))
+        XCTAssertTrue(ctrlC.contains("tmux has-session -t \"$target\""))
+        XCTAssertTrue(ctrlC.contains("tmux -S \"$sock\" has-session -t \"$target\""))
+        XCTAssertTrue(ctrlC.contains("tmux send-keys -t \"$target\" \"$key\""))
+        XCTAssertTrue(ctrlC.contains("tmux -S \"$sock\" send-keys -t \"$target\" \"$key\""))
+        XCTAssertTrue(ctrlC.hasSuffix(" _ '=work' 'C-c'"))
 
         let esc = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: "work", key: "Escape\n;rm")
-        XCTAssertTrue(esc.contains("tmux send-keys -t '=work' 'Escape;rm'"))
+        XCTAssertTrue(esc.hasSuffix(" _ '=work' 'Escape;rm'"))
         XCTAssertFalse(esc.contains("\n"))
+
+        #if os(macOS)
+        for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            for candidate in [ctrlC, esc] {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: shellPath)
+                proc.arguments = ["-n", "-c", candidate]
+                try proc.run()
+                proc.waitUntilExit()
+                XCTAssertEqual(proc.terminationStatus, 0, "\(shellPath) -n failed on sendSpecialKeyCommand")
+            }
+        }
+        #endif
     }
 
     // MARK: - CachedAISession Backwards-Compatible Codable

@@ -235,33 +235,40 @@ final class AgentInboxTests: XCTestCase {
         let session = "termapp-ai-claude-repo"
 
         let approveCmd = TMuxSessionHelper.sendKeysCommand(sessionName: session, text: "y", pressEnter: true)
-        XCTAssertTrue(approveCmd.contains("tmux send-keys -t '=termapp-ai-claude-repo' -l -- 'y'"))
-        XCTAssertTrue(approveCmd.hasSuffix("&& tmux send-keys -t '=termapp-ai-claude-repo' Enter"))
+        XCTAssertTrue(approveCmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(approveCmd.contains("tmux send-keys -t \"$target\" -l -- \"$text\" && tmux send-keys -t \"$target\" Enter"))
+        XCTAssertTrue(approveCmd.contains("tmux -S \"$sock\" send-keys -t \"$target\" -l -- \"$text\" && tmux -S \"$sock\" send-keys -t \"$target\" Enter"))
+        XCTAssertTrue(approveCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'y'"))
 
         let denyCmd = TMuxSessionHelper.sendKeysCommand(sessionName: session, text: "n", pressEnter: true)
-        XCTAssertTrue(denyCmd.contains("tmux send-keys -t '=termapp-ai-claude-repo' -l -- 'n'"))
-        XCTAssertTrue(denyCmd.hasSuffix("&& tmux send-keys -t '=termapp-ai-claude-repo' Enter"))
+        XCTAssertTrue(denyCmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(denyCmd.contains("tmux send-keys -t \"$target\" -l -- \"$text\" && tmux send-keys -t \"$target\" Enter"))
+        XCTAssertTrue(denyCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'n'"))
 
         // Reply containing single quotes, double quotes, variables, semicolons, and newlines.
         let trickyReply = "Let's check \"status\" & $USER;\nline 2"
         let replyCmd = TMuxSessionHelper.sendKeysCommand(sessionName: session, text: trickyReply, pressEnter: true)
-        XCTAssertTrue(replyCmd.contains("-l -- 'Let'\\''s check \"status\" & $USER;\nline 2'"))
-        XCTAssertTrue(replyCmd.hasSuffix("&& tmux send-keys -t '=termapp-ai-claude-repo' Enter"))
+        XCTAssertTrue(replyCmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(replyCmd.contains("-l -- \"$text\""))
+        XCTAssertTrue(replyCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'Let'\\''s check \"status\" & $USER;\nline 2'"))
 
         // Without pressEnter, no trailing Enter dispatch.
         let noEnterCmd = TMuxSessionHelper.sendKeysCommand(sessionName: session, text: "draft", pressEnter: false)
-        XCTAssertTrue(noEnterCmd.hasSuffix("-l -- 'draft'"))
+        XCTAssertTrue(noEnterCmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(noEnterCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'draft'"))
         XCTAssertFalse(noEnterCmd.contains("Enter"))
 
         // Special key commands quote target and strip control newlines from key names.
         let escCmd = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: session, key: "Escape")
-        XCTAssertTrue(escCmd.hasSuffix("tmux send-keys -t '=termapp-ai-claude-repo' 'Escape'"))
+        XCTAssertTrue(escCmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(escCmd.contains("tmux -S \"$sock\" send-keys -t \"$target\" \"$key\""))
+        XCTAssertTrue(escCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'Escape'"))
 
         let ctrlCCmd = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: session, key: "C-c\n")
-        XCTAssertTrue(ctrlCCmd.hasSuffix("tmux send-keys -t '=termapp-ai-claude-repo' 'C-c'"))
+        XCTAssertTrue(ctrlCCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'C-c'"))
 
         let btabCmd = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: "s'1\n", key: "BTab")
-        XCTAssertTrue(btabCmd.contains("-t '=s'\\''1' 'BTab'"))
+        XCTAssertTrue(btabCmd.hasSuffix(" _ '=s'\\''1' 'BTab'"))
     }
 
     // MARK: - Deduplicated Tab Badge Count

@@ -1033,9 +1033,10 @@ struct AgentsDashboardView: View {
                 TMuxSessionHelper.killSessionCommand(sessionName: item.session.sessionName),
                 on: target
             )
-            guard result.exitCode == 0 else {
-                let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                let stdout = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stdout = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let combinedOutput = [stderr, stdout].filter { !$0.isEmpty }.joined(separator: "\n")
+            if result.exitCode != 0 && !TMuxSessionHelper.isSessionAlreadyGoneError(combinedOutput) {
                 let detail = !stderr.isEmpty
                     ? stderr
                     : (!stdout.isEmpty ? stdout : "Failed to kill session (exit code \(result.exitCode)).")
