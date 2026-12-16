@@ -93,6 +93,7 @@ struct AITerminalControlsOverlay: View {
                 hasDraft: hasDraft,
                 isConnected: isConnected,
                 canPreview: canUseSSH,
+                isTmuxBacked: live.isTmuxBacked,
                 theme: theme,
                 onSendText: { sequence in
                     sendRaw(sequence)
@@ -120,6 +121,15 @@ struct AITerminalControlsOverlay: View {
                     } else {
                         expandComposer()
                     }
+                },
+                onNextPane: {
+                    selectNextTmuxPane()
+                },
+                onSplitRight: {
+                    splitTmuxPane(horizontal: true)
+                },
+                onSplitDown: {
+                    splitTmuxPane(horizontal: false)
                 }
             )
         }
@@ -241,6 +251,37 @@ struct AITerminalControlsOverlay: View {
         live.sendQuickAction(Array(sequence.utf8))
     }
 
+    private func selectNextTmuxPane() {
+        guard isConnected, live.isTmuxBacked else { return }
+        AppHaptics.impact(.light)
+        if let sshConnection = live.session as? SSHConnection,
+           let sessionName = live.aiAgentContext?.sessionName,
+           !sessionName.isEmpty {
+            let command = TMuxSessionHelper.selectNextPaneCommand(sessionName: sessionName)
+            Task {
+                _ = try? await sshConnection.exec(command, timeout: .seconds(5))
+            }
+        } else {
+            live.sendQuickAction(Array("\u{02}o".utf8))
+        }
+    }
+
+    private func splitTmuxPane(horizontal: Bool) {
+        guard isConnected, live.isTmuxBacked else { return }
+        AppHaptics.impact(.light)
+        if let sshConnection = live.session as? SSHConnection,
+           let sessionName = live.aiAgentContext?.sessionName,
+           !sessionName.isEmpty {
+            let command = TMuxSessionHelper.splitPaneCommand(sessionName: sessionName, horizontal: horizontal)
+            Task {
+                _ = try? await sshConnection.exec(command, timeout: .seconds(5))
+            }
+        } else {
+            let sequence = horizontal ? "\u{02}%" : "\u{02}\""
+            live.sendQuickAction(Array(sequence.utf8))
+        }
+    }
+
     private func sendBracketedPrompt(submit: Bool) {
         guard isConnected else { return }
         let payload = TMuxSessionHelper.bracketedPastePayload(for: live.aiPromptDraft, submit: submit)
@@ -310,11 +351,15 @@ struct AIQuickActionBar: View {
     let hasDraft: Bool
     let isConnected: Bool
     let canPreview: Bool
+    var isTmuxBacked: Bool = false
     let theme: TerminalTheme
     let onSendText: (String) -> Void
     let onOpenGitDiff: () -> Void
     let onOpenPreview: () -> Void
     let onToggleComposer: () -> Void
+    var onNextPane: (() -> Void)? = nil
+    var onSplitRight: (() -> Void)? = nil
+    var onSplitDown: (() -> Void)? = nil
 
     private var palette: ProDesign.Palette {
         ProDesign.Palette(theme: theme)
@@ -414,6 +459,19 @@ struct AIQuickActionBar: View {
                         ) {
                             onOpenPreview()
                         }
+
+                        if isTmuxBacked {
+                            actionChip(
+                                title: "Next Pane",
+                                systemImage: "rectangle.split.2x1",
+                                tint: nil,
+                                accessibilityLabel: "Switch to next tmux pane"
+                            ) {
+                                onNextPane?()
+                            }
+
+                            splitPaneMenuChip
+                        }
                     }
                     .padding(.leading, 10)
                     .padding(.trailing, 18)
@@ -468,17 +526,54 @@ struct AIQuickActionBar: View {
                     .font(.caption.weight(.semibold))
                 Text(title)
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .foregroundStyle(fgColor)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(chipFill, in: Capsule())
             .overlay(Capsule().strokeBorder(chipStroke, lineWidth: 0.75))
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)
         .accessibilityLabel(accessibilityLabel)
+    }
+
+    private var splitPaneMenuChip: some View {
+        Menu {
+            Button {
+                onSplitRight?()
+            } label: {
+                Label("Split Right", systemImage: "rectangle.split.2x1")
+            }
+
+            Button {
+                onSplitDown?()
+            } label: {
+                Label("Split Down", systemImage: "rectangle.split.1x2")
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "rectangle.split.2x1.fill")
+                    .font(.caption.weight(.semibold))
+                Text("Split")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(theme.foregroundColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(palette.cardFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 0.75))
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .disabled(!isConnected)
+        .opacity(isConnected ? 1 : 0.45)
+        .accessibilityLabel("Split tmux pane")
     }
 
     private var composeButton: some View {
@@ -496,6 +591,8 @@ struct AIQuickActionBar: View {
                 }
                 Text("Compose")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .foregroundStyle(isComposerExpanded ? expandedComposeForeground : accentTint)
             .padding(.horizontal, 11)
@@ -511,6 +608,7 @@ struct AIQuickActionBar: View {
                     .strokeBorder(accentTint.opacity(0.65), lineWidth: 0.9)
             )
             .contentShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(isComposerExpanded ? "Collapse Prompt Composer" : "Open Prompt Composer")

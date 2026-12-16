@@ -208,6 +208,25 @@ final class AgentNotificationManager {
         }
     }
 
+    /// Fires a local notification/haptic for an actionable inbox transition detected during background polling.
+    func notifyInboxTransition(_ transition: AgentInboxTransition) {
+        let item = transition.item
+        let state: AgentActivityState
+        switch transition.kind {
+        case .becameBlocked:
+            state = .waitingForApproval(prompt: item.blockedPrompt ?? item.effectivePreviewLines.last)
+        case .becameDone:
+            state = .completed
+        }
+        notifyIfNeeded(
+            sessionTitle: item.displayTitle,
+            agentName: item.agentName,
+            state: state,
+            isActiveVisibleTab: false,
+            sessionID: item.liveSessionID
+        )
+    }
+
     /// Records a tapped notification's session ID for deferred focus (e.g. while locked or launching)
     /// and notifies any mounted `SessionTabsView`.
     func handleNotificationTap(sessionID: UUID) {

@@ -234,6 +234,7 @@ final class AgentInboxClassifierTests: XCTestCase {
         XCTAssertTrue(cmd.contains("command -v tmux >/dev/null 2>&1 || exit 0"))
         XCTAssertTrue(cmd.contains(TMuxSessionHelper.peekSessionBeginMarker))
         XCTAssertTrue(cmd.contains(TMuxSessionHelper.peekSessionEndMarker))
+        XCTAssertTrue(cmd.contains("#{window_panes}"))
         XCTAssertTrue(cmd.contains("capture-pane"))
         XCTAssertTrue(cmd.contains("-S -20"))
         XCTAssertTrue(cmd.contains("tmux -S \"$sock\" list-sessions -F"))
@@ -289,7 +290,163 @@ final class AgentInboxClassifierTests: XCTestCase {
         XCTAssertEqual(parsed[1].sessionName, "dev-shell")
         XCTAssertEqual(parsed[1].currentPath, "/tmp/dir with $pecial 'chars'")
         XCTAssertEqual(parsed[1].currentCommand, "zsh")
+        XCTAssertEqual(parsed[1].paneCount, 1)
         XCTAssertEqual(parsed[1].paneOutput, "user@host:/tmp$ echo \"hi; $HOME\"\nhi; /Users/dev")
+    }
+
+    func testParseListAndPeekOutputFourColumnPaneCountAndLegacyThreeColumn() {
+        let raw = """
+        \(TMuxSessionHelper.peekSessionBeginMarker)multi-pane\t/Users/dev/repo\tclaude\t3
+        Working on refactor...
+        \(TMuxSessionHelper.peekSessionEndMarker)
+        \(TMuxSessionHelper.peekSessionBeginMarker)clamped-pane\t/Users/dev/repo\tcodex\t0
+        Ready
+        \(TMuxSessionHelper.peekSessionEndMarker)
+        \(TMuxSessionHelper.peekSessionBeginMarker)legacy-three-col\t/Users/dev/legacy\tzsh
+        $
+        \(TMuxSessionHelper.peekSessionEndMarker)
+        """
+
+        let parsed = TMuxSessionHelper.parseListAndPeekOutput(raw)
+        XCTAssertEqual(parsed.count, 3)
+
+        XCTAssertEqual(parsed[0].sessionName, "multi-pane")
+        XCTAssertEqual(parsed[0].currentPath, "/Users/dev/repo")
+        XCTAssertEqual(parsed[0].currentCommand, "claude")
+        XCTAssertEqual(parsed[0].paneCount, 3)
+
+        XCTAssertEqual(parsed[1].sessionName, "clamped-pane")
+        XCTAssertEqual(parsed[1].paneCount, 1)
+
+        XCTAssertEqual(parsed[2].sessionName, "legacy-three-col")
+        XCTAssertEqual(parsed[2].currentCommand, "zsh")
+        XCTAssertEqual(parsed[2].paneCount, 1)
+    }
+
+    func testParseListSessionsOptionalPaneCountAndRemoteAISessionCodable() throws {
+        XCTAssertTrue(TMuxSessionHelper.listSessionsCommand().contains("#{window_panes}"))
+
+        let output = """
+        termapp-ai-claude-multi\t1\t2\t1700000000\t1700000100\t/Users/dev/multi\tclaude\t4
+        termapp-ai-codex-legacy\t0\t1\t1700000000\t1700000100\t/Users/dev/legacy\tcodex
+        TERMAPP_PANES_BEGIN
+        """
+        let sessions = TMuxSessionHelper.parseSessions(from: output, onlyTermAppManaged: false)
+        XCTAssertEqual(sessions.count, 2)
+        XCTAssertEqual(sessions[0].paneCount, 4)
+        XCTAssertEqual(sessions[1].paneCount, 1)
+
+        // Legacy JSON without `paneCount` decodes cleanly to `1`.
+        let legacyJSON = """
+        {
+            "id": "termapp-ai-claude-old",
+            "sessionName": "termapp-ai-claude-old",
+            "agentSlug": "claude",
+            "projectSlug": "old",
+            "isAttached": false,
+            "windowCount": 1
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(TMuxSessionHelper.RemoteAISession.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.paneCount, 1)
+
+        // Round-trip preserves `paneCount`.
+        let encoded = try JSONEncoder().encode(sessions[0])
+        let decoded = try JSONDecoder().decode(TMuxSessionHelper.RemoteAISession.self, from: encoded)
+        XCTAssertEqual(decoded.paneCount, 4)
+    }
+
+    // MARK: - TMuxSessionHelper Multi-Pane Commands
+
+    func testSplitPaneCommandHorizontalVerticalAndSocketProbing() throws {
+        let horiz = TMuxSessionHelper.splitPaneCommand(sessionName: "my'session", horizontal: true)
+        XCTAssertFalse(horiz.contains("\n"))
+        XCTAssertFalse(horiz.contains("\r"))
+        XCTAssertTrue(horiz.hasPrefix("sh -c '"))
+        XCTAssertTrue(horiz.contains("tmux has-session -t \"$target\""))
+        XCTAssertTrue(horiz.contains("tmux split-window -h -t \"$target\""))
+        XCTAssertTrue(horiz.contains("tmux -S \"$sock\" has-session -t \"$target\""))
+        XCTAssertTrue(horiz.contains("tmux -S \"$sock\" split-window -h -t \"$target\""))
+        XCTAssertTrue(horiz.contains("${TMPDIR:-/tmp}"))
+        XCTAssertTrue(horiz.contains("DARWIN_USER_TEMP_DIR"))
+        XCTAssertTrue(horiz.hasSuffix(" _ '=my'\\''session'"))
+
+        let vert = TMuxSessionHelper.splitPaneCommand(sessionName: "work-1", horizontal: false)
+        XCTAssertTrue(vert.hasPrefix("sh -c '"))
+        XCTAssertTrue(vert.contains("tmux split-window -v -t \"$target\""))
+        XCTAssertTrue(vert.contains("tmux -S \"$sock\" split-window -v -t \"$target\""))
+        XCTAssertTrue(vert.hasSuffix(" _ '=work-1'"))
+
+        #if os(macOS)
+        for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            for candidate in [horiz, vert] {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: shellPath)
+                proc.arguments = ["-n", "-c", candidate]
+                try proc.run()
+                proc.waitUntilExit()
+                XCTAssertEqual(proc.terminationStatus, 0, "\(shellPath) -n failed on splitPaneCommand")
+            }
+        }
+        #endif
+    }
+
+    func testSelectNextPaneCommandAndSocketProbing() throws {
+        let cmd = TMuxSessionHelper.selectNextPaneCommand(sessionName: "agent's $(box)")
+        XCTAssertFalse(cmd.contains("\n"))
+        XCTAssertFalse(cmd.contains("\r"))
+        XCTAssertTrue(cmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(cmd.contains("tmux has-session -t \"$target\""))
+        XCTAssertTrue(cmd.contains("tmux select-pane -t \"${target}:.+\""))
+        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" has-session -t \"$target\""))
+        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" select-pane -t \"${target}:.+\""))
+        XCTAssertTrue(cmd.contains("${TMPDIR:-/tmp}"))
+        XCTAssertTrue(cmd.contains("DARWIN_USER_TEMP_DIR"))
+        XCTAssertTrue(cmd.hasSuffix(" _ '=agent'\\''s $(box)'"))
+
+        #if os(macOS)
+        for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: shellPath)
+            proc.arguments = ["-n", "-c", cmd]
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0, "\(shellPath) -n failed on selectNextPaneCommand")
+        }
+        #endif
+    }
+
+    func testMultiPaneCommandsQuoteSpecialCharactersSpacesAndStripControlNewlines() throws {
+        let trickySession = "my workspace's \"dev\" $(id) `uname`; echo hi\r\n"
+        let expectedSuffix = " _ '=my workspace'\\''s \"dev\" $(id) `uname`; echo hi'"
+
+        let horiz = TMuxSessionHelper.splitPaneCommand(sessionName: trickySession, horizontal: true)
+        let vert = TMuxSessionHelper.splitPaneCommand(sessionName: trickySession, horizontal: false)
+        let nextPane = TMuxSessionHelper.selectNextPaneCommand(sessionName: trickySession)
+
+        for candidate in [horiz, vert, nextPane] {
+            XCTAssertTrue(candidate.hasPrefix("sh -c '"))
+            XCTAssertFalse(candidate.contains("\n"))
+            XCTAssertFalse(candidate.contains("\r"))
+            XCTAssertTrue(candidate.hasSuffix(expectedSuffix), "Unexpected suffix in: \(candidate)")
+        }
+
+        XCTAssertTrue(horiz.contains("split-window -h -t \"$target\""))
+        XCTAssertTrue(vert.contains("split-window -v -t \"$target\""))
+        XCTAssertTrue(nextPane.contains("select-pane -t \"${target}:.+\""))
+
+        #if os(macOS)
+        for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            for candidate in [horiz, vert, nextPane] {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: shellPath)
+                proc.arguments = ["-n", "-c", candidate]
+                try proc.run()
+                proc.waitUntilExit()
+                XCTAssertEqual(proc.terminationStatus, 0, "\(shellPath) -n failed on tricky multi-pane command")
+            }
+        }
+        #endif
     }
 
     func testParseListAndPeekOutputEmpty() {

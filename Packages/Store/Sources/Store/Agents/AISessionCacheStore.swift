@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Persisted snapshot of an active or last-known remote `tmux` AI session for instant display and reattach.
@@ -15,6 +16,8 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
     public var wasOpenInApp: Bool
     public var lastInboxStatus: AgentInboxStatus? = nil
     public var previewSnippet: String? = nil
+    public var acknowledgedAt: Date? = nil
+    public var lastPreviewHash: String? = nil
 
     /// `true` for TermApp-managed sessions or any `tmux` session running a recognized AI CLI.
     public var isAISession: Bool {
@@ -33,7 +36,9 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
         lastSeenAt: Date = Date(),
         wasOpenInApp: Bool = false,
         lastInboxStatus: AgentInboxStatus? = nil,
-        previewSnippet: String? = nil
+        previewSnippet: String? = nil,
+        acknowledgedAt: Date? = nil,
+        lastPreviewHash: String? = nil
     ) {
         self.hostID = hostID
         self.hostLabel = hostLabel
@@ -47,6 +52,8 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
         self.wasOpenInApp = wasOpenInApp
         self.lastInboxStatus = lastInboxStatus
         self.previewSnippet = previewSnippet
+        self.acknowledgedAt = acknowledgedAt
+        self.lastPreviewHash = lastPreviewHash
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -62,6 +69,8 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
         case wasOpenInApp
         case lastInboxStatus
         case previewSnippet
+        case acknowledgedAt
+        case lastPreviewHash
     }
 
     public init(from decoder: Decoder) throws {
@@ -79,6 +88,8 @@ public struct CachedAISession: Identifiable, Codable, Sendable, Hashable {
         wasOpenInApp = try container.decodeIfPresent(Bool.self, forKey: .wasOpenInApp) ?? false
         lastInboxStatus = try container.decodeIfPresent(AgentInboxStatus.self, forKey: .lastInboxStatus)
         previewSnippet = try container.decodeIfPresent(String.self, forKey: .previewSnippet)
+        acknowledgedAt = try container.decodeIfPresent(Date.self, forKey: .acknowledgedAt)
+        lastPreviewHash = try container.decodeIfPresent(String.self, forKey: .lastPreviewHash)
     }
 }
 
@@ -108,7 +119,41 @@ public enum AISessionCacheStore {
         saveState(state, defaults: defaults)
     }
 
-    /// Replaces cached entries for `hostID`, preserving `wasOpenInApp = true` for sessions still present on the server.
+    /// Returns a deterministic, cross-launch SHA-256 hex digest for a normalized preview snippet.
+    ///
+    /// Returns `nil` when `snippet` is `nil` or contains only whitespace/newlines.
+    public static func previewHash(for snippet: String?) -> String? {
+        guard let snippet else { return nil }
+        let normalized = snippet
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Marks the cached session matching `(hostID, sessionName)` as acknowledged with the given preview snippet hash.
+    public static func markAcknowledged(
+        hostID: UUID,
+        sessionName: String,
+        previewSnippet: String?,
+        at: Date = Date(),
+        defaults: UserDefaults = .standard
+    ) {
+        var state = loadState(defaults: defaults)
+        var changed = false
+        let hash = previewHash(for: previewSnippet)
+        for index in state.sessions.indices
+            where state.sessions[index].hostID == hostID && state.sessions[index].sessionName == sessionName {
+            state.sessions[index].acknowledgedAt = at
+            state.sessions[index].lastPreviewHash = hash
+            changed = true
+        }
+        guard changed else { return }
+        saveState(state, defaults: defaults)
+    }
+
+    /// Replaces cached entries for `hostID`, preserving `wasOpenInApp = true` and prior read-state for surviving sessions.
     public static func replaceRemoteSessions(
         for hostID: UUID,
         with sessions: [CachedAISession],
@@ -120,6 +165,10 @@ public enum AISessionCacheStore {
                 .filter { $0.hostID == hostID && $0.wasOpenInApp }
                 .map(\.sessionName)
         )
+        var previousReadState: [String: (acknowledgedAt: Date?, lastPreviewHash: String?)] = [:]
+        for existing in state.sessions where existing.hostID == hostID && existing.acknowledgedAt != nil {
+            previousReadState[existing.sessionName] = (existing.acknowledgedAt, existing.lastPreviewHash)
+        }
 
         var merged = state.sessions.filter { $0.hostID != hostID }
         var deduplicatedForHost: [String: CachedAISession] = [:]
@@ -130,10 +179,21 @@ public enum AISessionCacheStore {
             if previouslyOpenNames.contains(incoming.sessionName) {
                 updated.wasOpenInApp = true
             }
+            if updated.acknowledgedAt == nil, let preserved = previousReadState[incoming.sessionName] {
+                updated.acknowledgedAt = preserved.acknowledgedAt
+                if updated.lastPreviewHash == nil {
+                    updated.lastPreviewHash = preserved.lastPreviewHash
+                }
+            }
             if let existing = deduplicatedForHost[incoming.sessionName] {
                 let isOpen = existing.wasOpenInApp || updated.wasOpenInApp
                 var winner = updated.lastSeenAt >= existing.lastSeenAt ? updated : existing
                 winner.wasOpenInApp = isOpen
+                if winner.acknowledgedAt == nil {
+                    let other = updated.lastSeenAt >= existing.lastSeenAt ? existing : updated
+                    winner.acknowledgedAt = other.acknowledgedAt
+                    winner.lastPreviewHash = other.lastPreviewHash
+                }
                 deduplicatedForHost[incoming.sessionName] = winner
             } else {
                 deduplicatedForHost[incoming.sessionName] = updated

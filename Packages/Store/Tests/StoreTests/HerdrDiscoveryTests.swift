@@ -4,15 +4,46 @@ import XCTest
 final class HerdrDiscoveryTests: XCTestCase {
     // MARK: - Discovery Command Safety
 
-    func testDiscoveryCommandIncludesStandardPATHAndNoOpGuards() {
+    func testDiscoveryCommandIncludesStandardPATHAndNoOpGuards() throws {
         let cmd = HerdrDiscoveryHelper.discoveryCommand()
 
+        XCTAssertTrue(cmd.hasPrefix("sh -c '"))
+        XCTAssertTrue(cmd.hasSuffix("'"))
+        XCTAssertEqual(cmd.filter { $0 == "'" }.count, 2)
         XCTAssertTrue(cmd.contains("$HOME/.local/bin"))
         XCTAssertTrue(cmd.contains("$HOME/.cargo/bin"))
         XCTAssertTrue(cmd.contains("/opt/homebrew/bin"))
         XCTAssertTrue(cmd.contains("/usr/local/bin"))
+        XCTAssertTrue(cmd.contains("/opt/local/bin"))
+        XCTAssertTrue(cmd.contains("/home/linuxbrew/.linuxbrew/bin"))
         XCTAssertTrue(cmd.contains("command -v herdr >/dev/null 2>&1 || exit 0"))
         XCTAssertTrue(cmd.contains("herdr status --json 2>/dev/null || herdr list --json 2>/dev/null || true"))
+
+        #if os(macOS)
+        for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            let syntaxProc = Process()
+            syntaxProc.executableURL = URL(fileURLWithPath: shellPath)
+            syntaxProc.arguments = ["-n", "-c", cmd]
+            try syntaxProc.run()
+            syntaxProc.waitUntilExit()
+            XCTAssertEqual(syntaxProc.terminationStatus, 0, "\(shellPath) -n failed on discoveryCommand()")
+        }
+
+        // Verify fast exit 0 with empty output when `herdr` is absent.
+        let runProc = Process()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        runProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        runProc.arguments = ["-c", cmd]
+        runProc.environment = ["PATH": "/usr/bin:/bin", "HOME": "/nonexistent-herdr-home"]
+        runProc.standardOutput = stdoutPipe
+        runProc.standardError = stderrPipe
+        try runProc.run()
+        runProc.waitUntilExit()
+        XCTAssertEqual(runProc.terminationStatus, 0)
+        XCTAssertTrue(stdoutPipe.fileHandleForReading.readDataToEndOfFile().isEmpty)
+        XCTAssertTrue(stderrPipe.fileHandleForReading.readDataToEndOfFile().isEmpty)
+        #endif
     }
 
     // MARK: - Empty, Non-JSON & Malformed Output
@@ -240,5 +271,152 @@ final class HerdrDiscoveryTests: XCTestCase {
         let decoded = try JSONDecoder().decode(HerdrDiscoveredSession.self, from: data)
         XCTAssertEqual(decoded, original)
         XCTAssertEqual(Set([original, decoded]).count, 1)
+    }
+
+    // MARK: - Live Enrichment Matching
+
+    func testMatchEnrichmentByExactNameCaseInsensitive() {
+        let tmuxSession = TMuxSessionHelper.RemoteAISession(
+            sessionName: "AmberTTY-iOS",
+            agentSlug: "claude",
+            projectSlug: "ambertty",
+            isAttached: false,
+            windowCount: 1,
+            currentPath: "/Users/dev/other"
+        )
+        let herdrSessions: [HerdrSession] = [
+            HerdrSession(
+                id: "ws-other",
+                workspaceName: "backend",
+                agentName: "claude",
+                currentPath: "/Users/dev/other",
+                state: .working
+            ),
+            HerdrSession(
+                id: "pane-42",
+                workspaceName: "ambertty-ios",
+                agentName: "claude",
+                currentPath: "/Users/dev/ambertty",
+                state: .blocked
+            ),
+        ]
+
+        // Exact session/workspace name match must take precedence over path+agent match.
+        let enrichment = HerdrDiscoveryHelper.matchEnrichment(for: tmuxSession, herdrSessions: herdrSessions)
+        XCTAssertEqual(
+            enrichment,
+            HerdrEnrichment(
+                workspaceName: "ambertty-ios",
+                status: .blocked,
+                agentName: "claude",
+                path: "/Users/dev/ambertty"
+            )
+        )
+
+        // Exact match against `herdr.id` (case-insensitive) also works.
+        let idSession = TMuxSessionHelper.RemoteAISession(
+            sessionName: "PANE-42",
+            agentSlug: "",
+            projectSlug: "",
+            isAttached: false,
+            windowCount: 1
+        )
+        let byID = HerdrDiscoveryHelper.matchEnrichment(for: idSession, herdrSessions: herdrSessions)
+        XCTAssertEqual(byID?.workspaceName, "ambertty-ios")
+        XCTAssertEqual(byID?.status, .blocked)
+    }
+
+    func testMatchEnrichmentByNormalizedPathAndAgentSlug() {
+        let tmuxSession = TMuxSessionHelper.RemoteAISession(
+            sessionName: "termapp-ai-claude-ambertty",
+            agentSlug: "claude",
+            projectSlug: "ambertty",
+            isAttached: true,
+            windowCount: 1,
+            currentPath: "/Users/dev//ambertty/"
+        )
+        let herdrSessions: [HerdrSession] = [
+            HerdrSession(
+                id: "ws-codex",
+                workspaceName: "codex-ambertty",
+                agentName: "codex",
+                currentPath: "/Users/dev/ambertty",
+                state: .working
+            ),
+            HerdrSession(
+                id: "ws-claude",
+                workspaceName: "ambertty-workspace",
+                agentName: "/opt/homebrew/bin/Claude",
+                currentPath: "/Users/dev/ambertty/.",
+                state: .done
+            ),
+        ]
+
+        let enrichment = HerdrDiscoveryHelper.matchEnrichment(for: tmuxSession, herdrSessions: herdrSessions)
+        XCTAssertEqual(
+            enrichment,
+            HerdrEnrichment(
+                workspaceName: "ambertty-workspace",
+                status: .done,
+                agentName: "/opt/homebrew/bin/Claude",
+                path: "/Users/dev/ambertty/."
+            )
+        )
+
+        // Falls back to `detectedCommand` when `agentSlug` is empty.
+        let unmanagedSession = TMuxSessionHelper.RemoteAISession(
+            sessionName: "custom-dev",
+            agentSlug: "",
+            projectSlug: "custom-dev",
+            isAttached: false,
+            windowCount: 1,
+            currentPath: "/Users/dev/ambertty",
+            isTermAppManaged: false,
+            detectedCommand: "codex"
+        )
+        let fallbackMatch = HerdrDiscoveryHelper.matchEnrichment(for: unmanagedSession, herdrSessions: herdrSessions)
+        XCTAssertEqual(fallbackMatch?.workspaceName, "codex-ambertty")
+        XCTAssertEqual(fallbackMatch?.status, .working)
+    }
+
+    func testMatchEnrichmentReturnsNilWhenUnmatchedOrEmpty() {
+        let tmuxSession = TMuxSessionHelper.RemoteAISession(
+            sessionName: "termapp-ai-claude-app",
+            agentSlug: "claude",
+            projectSlug: "app",
+            isAttached: false,
+            windowCount: 1,
+            currentPath: "/Users/dev/app"
+        )
+
+        XCTAssertNil(HerdrDiscoveryHelper.matchEnrichment(for: tmuxSession, herdrSessions: []))
+
+        let nonMatching: [HerdrSession] = [
+            HerdrSession(
+                id: "ws-1",
+                workspaceName: "other",
+                agentName: "claude",
+                currentPath: "/Users/dev/different",
+                state: .working
+            ),
+            HerdrSession(
+                id: "ws-2",
+                workspaceName: "same-path-different-agent",
+                agentName: "aider",
+                currentPath: "/Users/dev/app",
+                state: .idle
+            ),
+        ]
+        XCTAssertNil(HerdrDiscoveryHelper.matchEnrichment(for: tmuxSession, herdrSessions: nonMatching))
+
+        let pathlessSession = TMuxSessionHelper.RemoteAISession(
+            sessionName: "no-path-session",
+            agentSlug: "claude",
+            projectSlug: "",
+            isAttached: false,
+            windowCount: 1,
+            currentPath: nil
+        )
+        XCTAssertNil(HerdrDiscoveryHelper.matchEnrichment(for: pathlessSession, herdrSessions: nonMatching))
     }
 }

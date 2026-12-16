@@ -14,6 +14,9 @@ struct AgentsDashboardView: View {
         var inboxStatus: AgentInboxStatus = .idle
         var previewLines: [String] = []
         var blockedPrompt: String? = nil
+        var acknowledgedAt: Date? = nil
+        var lastPreviewHash: String? = nil
+        var workspaceNameOverride: String? = nil
 
         var id: String { "\(hostID.uuidString)::\(session.sessionName)" }
     }
@@ -21,6 +24,13 @@ struct AgentsDashboardView: View {
     private struct ScanTaskID: Equatable {
         let hostIDs: [UUID]
         let isProUnlocked: Bool
+    }
+
+    private struct AutoPollTaskID: Equatable {
+        let isProUnlocked: Bool
+        let autoRefreshEnabled: Bool
+        let scenePhase: ScenePhase
+        let hostCount: Int
     }
 
     private struct LaunchSheetTarget: Identifiable {
@@ -65,6 +75,8 @@ struct AgentsDashboardView: View {
         let sessions: [TMuxSessionHelper.RemoteAISession]
         let status: HostScanStatus
         var peeksBySessionName: [String: AgentPanePeekResult] = [:]
+        var herdrDetected: Bool? = nil
+        var herdrEnrichmentsBySessionName: [String: HerdrEnrichment] = [:]
 
         var id: UUID { hostID }
     }
@@ -76,15 +88,24 @@ struct AgentsDashboardView: View {
     @Environment(\.launchAIAgent) private var launchAIAgent
     @Environment(\.runTerminalCommand) private var runTerminalCommand
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
+    @AppStorage("agents.inbox.groupingMode") private var groupingModeRaw: String = AgentInboxGroupingMode.byPriority.rawValue
+    @AppStorage("agents.inbox.autoRefreshEnabled") private var autoRefreshEnabled: Bool = true
     @Query(sort: \Host.label) private var hosts: [Host]
 
     @State private var remoteSessions: [DiscoveredSession] = []
     @State private var scanOutcomes: [HostScanOutcome] = []
     @State private var isScanning = false
+    @State private var isBackgroundPolling = false
     @State private var hasScannedOnce = false
     @State private var scanGeneration = 0
     @State private var selectedFilter: AgentInboxFilter = .all
+    @State private var collapsedWorkspaces: Set<String> = []
+    @State private var previousInboxSnapshot: [AgentInboxItem] = []
+    @State private var hasInitializedTransitionBaseline = false
+    @State private var hostHasHerdr: [UUID: Bool] = [:]
+    @State private var localReadState: [String: (acknowledgedAt: Date, lastPreviewHash: String?)] = [:]
     @State private var dispatchingActions: [String: AgentInboxQuickAction] = [:]
     @State private var replyTarget: AgentInboxItem?
     @State private var killingSession: DiscoveredSession?
@@ -94,6 +115,22 @@ struct AgentsDashboardView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var doneBlue: Color {
+        palette.isDark
+            ? Color(red: 0x0A / 255.0, green: 0x84 / 255.0, blue: 0xFF / 255.0)
+            : Color(red: 0x00 / 255.0, green: 0x66 / 255.0, blue: 0xCC / 255.0)
+    }
+
+    private var groupingMode: AgentInboxGroupingMode {
+        AgentInboxGroupingMode(rawValue: groupingModeRaw) ?? .byPriority
+    }
+
+    private var groupingModeBinding: Binding<AgentInboxGroupingMode> {
+        Binding(
+            get: { AgentInboxGroupingMode(rawValue: groupingModeRaw) ?? .byPriority },
+            set: { groupingModeRaw = $0.rawValue }
+        )
+    }
 
     private var liveSessions: [LiveSession] {
         sessionManager.sessions
@@ -136,7 +173,7 @@ struct AgentsDashboardView: View {
                 }
                 return remoteMatch?.hostLabel ?? live.title
             }()
-            let status = AgentInboxReducer.inboxStatus(for: live.agentActivityState)
+            let rawStatus = AgentInboxReducer.inboxStatus(for: live.agentActivityState)
             let liveBlockedPrompt: String? = {
                 if case .waitingForApproval(let prompt) = live.agentActivityState {
                     return prompt
@@ -152,6 +189,16 @@ struct AgentsDashboardView: View {
                 }
                 return []
             }()
+            let readOverride = localReadState[key]
+            let ackAt = readOverride?.acknowledgedAt ?? remoteMatch?.acknowledgedAt
+            let lastHash = readOverride != nil ? readOverride?.lastPreviewHash : remoteMatch?.lastPreviewHash
+            let snippet = Self.previewSnippet(from: previewLines)
+            let effectiveStatus = AgentInboxReducer.effectiveStatus(
+                rawStatus: rawStatus,
+                acknowledgedAt: ackAt,
+                previewSnippet: snippet,
+                lastPreviewHash: lastHash
+            )
 
             items.append(
                 AgentInboxItem(
@@ -165,18 +212,32 @@ struct AgentsDashboardView: View {
                     agentColorToken: ctx.agent.colorToken,
                     projectSlug: TMuxSessionHelper.projectSlug(from: ctx.workingDirectory),
                     currentPath: ctx.workingDirectory,
-                    status: status,
+                    status: effectiveStatus,
                     previewLines: previewLines,
                     blockedPrompt: liveBlockedPrompt ?? remoteMatch?.blockedPrompt,
                     lastActivityAt: remoteMatch?.session.lastActivityAt,
                     source: .live(sessionID: live.id),
-                    isConnected: live.connectionStatus == .connected
+                    isConnected: live.connectionStatus == .connected,
+                    acknowledgedAt: ackAt,
+                    lastPreviewHash: lastHash,
+                    workspaceNameOverride: remoteMatch?.workspaceNameOverride,
+                    paneCount: remoteMatch?.session.paneCount ?? 1
                 )
             )
         }
 
         for remote in aiSessions {
             let descriptor = AgentVisuals.agentDescriptor(forSlug: remote.session.agentSlug)
+            let readOverride = localReadState[remote.id]
+            let ackAt = readOverride?.acknowledgedAt ?? remote.acknowledgedAt
+            let lastHash = readOverride != nil ? readOverride?.lastPreviewHash : remote.lastPreviewHash
+            let snippet = Self.previewSnippet(from: remote.previewLines)
+            let effectiveStatus = AgentInboxReducer.effectiveStatus(
+                rawStatus: remote.inboxStatus,
+                acknowledgedAt: ackAt,
+                previewSnippet: snippet,
+                lastPreviewHash: lastHash
+            )
             items.append(
                 AgentInboxItem(
                     id: remote.id,
@@ -189,12 +250,16 @@ struct AgentsDashboardView: View {
                     agentColorToken: descriptor.colorToken,
                     projectSlug: remote.session.projectSlug,
                     currentPath: remote.session.currentPath,
-                    status: remote.inboxStatus,
+                    status: effectiveStatus,
                     previewLines: remote.previewLines,
                     blockedPrompt: remote.blockedPrompt,
                     lastActivityAt: remote.session.lastActivityAt ?? remote.session.createdAt,
                     source: .remote(isCached: remote.isCached),
-                    isConnected: !remote.isCached
+                    isConnected: !remote.isCached,
+                    acknowledgedAt: ackAt,
+                    lastPreviewHash: lastHash,
+                    workspaceNameOverride: remote.workspaceNameOverride,
+                    paneCount: remote.session.paneCount
                 )
             )
         }
@@ -208,6 +273,10 @@ struct AgentsDashboardView: View {
 
     private var inboxSections: [AgentInboxSection] {
         AgentInboxReducer.groupedSections(from: filteredInboxItems)
+    }
+
+    private var workspaceGroups: [AgentWorkspaceGroup] {
+        AgentInboxReducer.groupedWorkspaces(from: filteredInboxItems)
     }
 
     private func isAlreadyOpen(_ item: DiscoveredSession) -> Bool {
@@ -240,17 +309,21 @@ struct AgentsDashboardView: View {
         .navigationTitle("Agents")
         .toolbar {
             if proStore.isProUnlocked {
-                if isScanning {
-                    ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .topBarLeading) {
+                    if isScanning {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.mini)
                             Text("Syncing…")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Syncing remote tmux sessions")
+                    } else if !hosts.isEmpty {
+                        autoRefreshToolbarMenu
                     }
                 }
 
@@ -329,23 +402,119 @@ struct AgentsDashboardView: View {
         .task(id: ScanTaskID(hostIDs: hosts.map(\.id), isProUnlocked: proStore.isProUnlocked)) {
             guard proStore.isProUnlocked else { return }
             loadCachedSessionsIfNeeded()
+            AgentNotificationManager.shared.requestAuthorizationIfNeeded()
             await scanAllHosts()
+        }
+        .task(id: AutoPollTaskID(
+            isProUnlocked: proStore.isProUnlocked,
+            autoRefreshEnabled: autoRefreshEnabled,
+            scenePhase: scenePhase,
+            hostCount: hosts.count
+        )) {
+            guard proStore.isProUnlocked,
+                  autoRefreshEnabled,
+                  scenePhase == .active,
+                  hosts.count > 0 else { return }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(15))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      scenePhase == .active,
+                      autoRefreshEnabled,
+                      proStore.isProUnlocked else { return }
+                guard !isScanning, !isBackgroundPolling, dispatchingActions.isEmpty else { continue }
+                await scanAllHosts(silent: true)
+            }
         }
     }
 
+    private var autoRefreshToolbarMenu: some View {
+        let isLive = autoRefreshEnabled && scenePhase == .active
+        return Menu {
+            Section(autoRefreshEnabled ? "Auto-Refresh: Every 15s" : "Auto-Refresh: Paused") {
+                Button {
+                    AppHaptics.impact(.light)
+                    autoRefreshEnabled.toggle()
+                } label: {
+                    Label(
+                        autoRefreshEnabled ? "Pause Auto-Refresh" : "Resume Auto-Refresh (15s)",
+                        systemImage: autoRefreshEnabled ? "pause.circle" : "play.circle"
+                    )
+                }
+
+                Button {
+                    AppHaptics.impact(.light)
+                    Task { await scanAllHosts() }
+                } label: {
+                    Label("Refresh Now", systemImage: "arrow.clockwise")
+                }
+                .disabled(isScanning)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if isLive {
+                    ProStatusLED(color: palette.healthy, size: 6, glow: true)
+                    Text("15s")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(palette.neutral)
+                    Text("Paused")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(palette.inputFill, in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .accessibilityLabel(autoRefreshEnabled ? "Auto-Refresh: 15s" : "Auto-Refresh: Paused")
+    }
+
     private var dashboardList: some View {
-        List {
-            ForEach(inboxSections) { section in
-                Section {
-                    ForEach(section.items) { item in
-                        inboxCardRow(item)
+        let hasDisplayedInboxItems = groupingMode == .byPriority
+            ? !inboxSections.isEmpty
+            : !workspaceGroups.isEmpty
+
+        return List {
+            switch groupingMode {
+            case .byPriority:
+                ForEach(inboxSections) { section in
+                    Section {
+                        ForEach(section.items) { item in
+                            inboxCardRow(item)
+                        }
+                    } header: {
+                        inboxSectionHeader(section)
                     }
-                } header: {
-                    inboxSectionHeader(section)
+                }
+
+            case .byWorkspace:
+                ForEach(workspaceGroups) { group in
+                    let isCollapsed = collapsedWorkspaces.contains(group.id)
+                    Section {
+                        if !isCollapsed {
+                            ForEach(group.items) { item in
+                                inboxCardRow(item)
+                            }
+                        }
+                    } header: {
+                        workspaceSectionHeader(group, isCollapsed: isCollapsed)
+                    }
                 }
             }
 
-            if !allInboxItems.isEmpty && inboxSections.isEmpty {
+            if !allInboxItems.isEmpty && !hasDisplayedInboxItems {
                 Section {
                     VStack(spacing: 10) {
                         Text("No \(selectedFilter.title.lowercased()) agents right now.")
@@ -406,15 +575,29 @@ struct AgentsDashboardView: View {
         .listStyle(.insetGrouped)
         .safeAreaInset(edge: .top, spacing: 0) {
             if !allInboxItems.isEmpty {
-                AgentInboxFilterBar(
-                    selectedFilter: $selectedFilter,
-                    totalCount: allInboxItems.count,
-                    blockedCount: AgentInboxReducer.count(of: .blocked, in: allInboxItems),
-                    workingCount: AgentInboxReducer.count(of: .working, in: allInboxItems),
-                    doneCount: AgentInboxReducer.count(of: .done, in: allInboxItems),
-                    idleCount: AgentInboxReducer.count(of: .idle, in: allInboxItems),
-                    theme: theme
-                )
+                VStack(spacing: 0) {
+                    Picker("Group By", selection: groupingModeBinding) {
+                        ForEach(AgentInboxGroupingMode.allCases) { mode in
+                            Text(mode.title)
+                                .tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                    .background(.bar)
+
+                    AgentInboxFilterBar(
+                        selectedFilter: $selectedFilter,
+                        totalCount: allInboxItems.count,
+                        blockedCount: AgentInboxReducer.count(of: .blocked, in: allInboxItems),
+                        workingCount: AgentInboxReducer.count(of: .working, in: allInboxItems),
+                        doneCount: AgentInboxReducer.count(of: .done, in: allInboxItems),
+                        idleCount: AgentInboxReducer.count(of: .idle, in: allInboxItems),
+                        theme: theme
+                    )
+                }
             }
         }
         .refreshable {
@@ -467,6 +650,93 @@ struct AgentsDashboardView: View {
         }
     }
 
+    private func workspaceSectionHeader(_ group: AgentWorkspaceGroup, isCollapsed: Bool) -> some View {
+        let folderTint: Color = {
+            if group.blockedCount > 0 { return palette.proBrandAmber }
+            if group.workingCount > 0 { return palette.healthy }
+            if group.doneCount > 0 { return doneBlue }
+            return palette.neutral
+        }()
+
+        return Button {
+            AppHaptics.impact(.light)
+            withAnimation(.easeInOut(duration: 0.18)) {
+                if isCollapsed {
+                    collapsedWorkspaces.remove(group.id)
+                } else {
+                    collapsedWorkspaces.insert(group.id)
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 12)
+                    .accessibilityHidden(true)
+
+                Image(systemName: "folder.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(folderTint)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(group.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let subtitle = group.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 4) {
+                    if group.blockedCount > 0 {
+                        workspaceStatusPill("\(group.blockedCount) Blocked", tint: palette.proBrandAmber)
+                    }
+                    if group.workingCount > 0 {
+                        workspaceStatusPill("\(group.workingCount) Working", tint: palette.healthy)
+                    }
+                    if group.doneCount > 0 {
+                        workspaceStatusPill("\(group.doneCount) Done", tint: doneBlue)
+                    }
+                    if group.blockedCount == 0 && group.workingCount == 0 && group.doneCount == 0 && group.idleCount > 0 {
+                        workspaceStatusPill("\(group.idleCount) Idle", tint: palette.neutral)
+                    }
+                }
+            }
+            .textCase(nil)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(group.title) workspace, \(group.items.count) sessions, \(isCollapsed ? "collapsed" : "expanded")")
+    }
+
+    private func workspaceStatusPill(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(palette.pillFill(for: tint), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(tint.opacity(0.35), lineWidth: 0.75)
+            )
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
     private func inboxCardRow(_ item: AgentInboxItem) -> some View {
         let remoteMatch = aiSessions.first { $0.id == item.id }
 
@@ -485,6 +755,9 @@ struct AgentsDashboardView: View {
             },
             onOpen: {
                 openInboxItem(item, forceNewTab: false)
+            },
+            onMarkRead: {
+                markInboxItemRead(item)
             }
         )
         .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -494,6 +767,11 @@ struct AgentsDashboardView: View {
             Button(item.isLive ? "Open" : (item.isCached ? "Reattach" : "Attach"), systemImage: "terminal") {
                 AppHaptics.impact(.light)
                 openInboxItem(item, forceNewTab: !item.isLive)
+            }
+            if item.status == .done {
+                Button("Mark Read", systemImage: "checkmark.circle") {
+                    markInboxItemRead(item)
+                }
             }
             if let remoteMatch {
                 if remoteMatch.isCached {
@@ -532,10 +810,54 @@ struct AgentsDashboardView: View {
                 Label(item.isLive ? "Open" : (item.isCached ? "Reattach" : "Attach"), systemImage: "terminal")
             }
             .tint(palette.healthy)
+
+            if item.status == .done {
+                Button {
+                    markInboxItemRead(item)
+                } label: {
+                    Label("Mark Read", systemImage: "checkmark.circle")
+                }
+                .tint(doneBlue)
+            }
+        }
+    }
+
+    private func markInboxItemRead(_ item: AgentInboxItem, haptic: Bool = true) {
+        let snippet = Self.previewSnippet(from: item.previewLines)
+        let hash = AISessionCacheStore.previewHash(for: snippet)
+        let now = Date()
+
+        localReadState[item.id] = (acknowledgedAt: now, lastPreviewHash: hash)
+        AISessionCacheStore.markAcknowledged(
+            hostID: item.hostID,
+            sessionName: item.sessionName,
+            previewSnippet: snippet,
+            at: now,
+            defaults: sessionManager.cacheDefaults
+        )
+
+        if let index = remoteSessions.firstIndex(where: { $0.id == item.id }) {
+            remoteSessions[index].acknowledgedAt = now
+            remoteSessions[index].lastPreviewHash = hash
+            remoteSessions[index].inboxStatus = AgentInboxReducer.effectiveStatus(
+                rawStatus: remoteSessions[index].inboxStatus,
+                acknowledgedAt: now,
+                previewSnippet: Self.previewSnippet(from: remoteSessions[index].previewLines),
+                lastPreviewHash: hash
+            )
+            remoteSessions = Self.sortedSessions(remoteSessions)
+        }
+
+        sessionManager.noteCacheChanged()
+        if haptic {
+            AppHaptics.impact(.light)
         }
     }
 
     private func openInboxItem(_ item: AgentInboxItem, forceNewTab: Bool) {
+        if item.status == .done {
+            markInboxItemRead(item, haptic: false)
+        }
         if let liveID = item.liveSessionID {
             openSessionTab(liveID)
             return
@@ -1074,7 +1396,10 @@ struct AgentsDashboardView: View {
         )
     }
 
-    private func scanAllHosts() async {
+    private func scanAllHosts(silent: Bool = false) async {
+        if silent && (isScanning || isBackgroundPolling) {
+            return
+        }
         scanGeneration += 1
         let generation = scanGeneration
         let targets = hosts.map { AgentHostTarget(host: $0, sessionManager: sessionManager, allHosts: hosts) }
@@ -1084,9 +1409,17 @@ struct AgentsDashboardView: View {
             remoteSessions = []
             scanOutcomes = []
             isScanning = false
+            isBackgroundPolling = false
             hasScannedOnce = true
+            previousInboxSnapshot = []
+            hasInitializedTransitionBaseline = false
             return
         }
+
+        if !silent {
+            hostHasHerdr = [:]
+        }
+        let herdrProbeMap = hostHasHerdr
 
         let targetHostIDs = Set(targets.map(\.id))
         remoteSessions.removeAll { !targetHostIDs.contains($0.hostID) }
@@ -1095,10 +1428,18 @@ struct AgentsDashboardView: View {
             loadCachedSessionsIfNeeded()
         }
 
-        isScanning = true
+        if silent {
+            isBackgroundPolling = true
+        } else {
+            isScanning = true
+        }
         defer {
             if generation == scanGeneration {
-                isScanning = false
+                if silent {
+                    isBackgroundPolling = false
+                } else {
+                    isScanning = false
+                }
             }
         }
 
@@ -1107,8 +1448,9 @@ struct AgentsDashboardView: View {
             var iterator = targets.makeIterator()
             for _ in 0..<min(maxConcurrentScans, targets.count) {
                 if let target = iterator.next() {
+                    let probeHerdr = herdrProbeMap[target.id] != false
                     group.addTask {
-                        await Self.scanHost(target, knownCommands: knownCommands)
+                        await Self.scanHost(target, knownCommands: knownCommands, probeHerdr: probeHerdr)
                     }
                 }
             }
@@ -1120,8 +1462,9 @@ struct AgentsDashboardView: View {
                 }
                 applyStreamingOutcome(outcome)
                 if !Task.isCancelled, generation == scanGeneration, let nextTarget = iterator.next() {
+                    let probeHerdr = herdrProbeMap[nextTarget.id] != false
                     group.addTask {
-                        await Self.scanHost(nextTarget, knownCommands: knownCommands)
+                        await Self.scanHost(nextTarget, knownCommands: knownCommands, probeHerdr: probeHerdr)
                     }
                 }
             }
@@ -1129,17 +1472,39 @@ struct AgentsDashboardView: View {
 
         guard !Task.isCancelled, generation == scanGeneration else { return }
         hasScannedOnce = true
+        evaluateAndNotifyTransitions()
+    }
+
+    private func evaluateAndNotifyTransitions() {
+        let currentItems = allInboxItems
+        if hasInitializedTransitionBaseline {
+            let transitions = AgentInboxTransitionDetector.detectTransitions(
+                previous: previousInboxSnapshot,
+                current: currentItems
+            )
+            for transition in transitions {
+                AgentNotificationManager.shared.notifyInboxTransition(transition)
+            }
+        } else {
+            hasInitializedTransitionBaseline = true
+        }
+        previousInboxSnapshot = currentItems
     }
 
     private func rescanHost(id hostID: UUID) async {
         guard let host = hosts.first(where: { $0.id == hostID }) else { return }
         let target = AgentHostTarget(host: host, sessionManager: sessionManager, allHosts: hosts)
-        let outcome = await Self.scanHost(target, knownCommands: Self.buildKnownCommands())
+        let probeHerdr = hostHasHerdr[hostID] != false
+        let outcome = await Self.scanHost(target, knownCommands: Self.buildKnownCommands(), probeHerdr: probeHerdr)
         guard !Task.isCancelled else { return }
         applyStreamingOutcome(outcome)
     }
 
     private func applyStreamingOutcome(_ outcome: HostScanOutcome) {
+        if let detected = outcome.herdrDetected {
+            hostHasHerdr[outcome.hostID] = detected
+        }
+
         let hostSessions = Self.applyScanOutcomes(
             [outcome],
             cacheDefaults: sessionManager.cacheDefaults
@@ -1161,6 +1526,14 @@ struct AgentsDashboardView: View {
         )
     }
 
+    static func previewSnippet(from lines: [String]) -> String? {
+        let joined = lines
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        return joined.isEmpty ? nil : joined
+    }
+
     static func applyScanOutcomes(
         _ outcomes: [HostScanOutcome],
         cacheDefaults: UserDefaults,
@@ -1175,11 +1548,20 @@ struct AgentsDashboardView: View {
         for outcome in outcomes {
             switch outcome.status {
             case .ok:
+                let existingReadBySession: [String: (acknowledgedAt: Date?, lastPreviewHash: String?)] = Dictionary(
+                    (cachedByHost[outcome.hostID] ?? []).map {
+                        ($0.sessionName, ($0.acknowledgedAt, $0.lastPreviewHash))
+                    },
+                    uniquingKeysWith: { first, _ in first }
+                )
+
                 let discoveredCached = outcome.sessions
                     .filter(\.isAISession)
                     .map { session in
                         let peek = outcome.peeksBySessionName[session.sessionName]
+                        let enrichment = outcome.herdrEnrichmentsBySessionName[session.sessionName]
                         let snippet = peek.flatMap { $0.previewSnippet.isEmpty ? nil : $0.previewSnippet }
+                        let rawStatus = enrichment?.status ?? peek?.status
                         return CachedAISession(
                             hostID: outcome.hostID,
                             hostLabel: outcome.hostLabel,
@@ -1191,7 +1573,7 @@ struct AgentsDashboardView: View {
                             detectedCommand: session.detectedCommand,
                             lastSeenAt: session.lastActivityAt ?? session.createdAt ?? now,
                             wasOpenInApp: false,
-                            lastInboxStatus: peek?.status,
+                            lastInboxStatus: rawStatus,
                             previewSnippet: snippet
                         )
                     }
@@ -1202,15 +1584,30 @@ struct AgentsDashboardView: View {
                 )
                 for session in outcome.sessions {
                     let peek = outcome.peeksBySessionName[session.sessionName]
+                    let enrichment = outcome.herdrEnrichmentsBySessionName[session.sessionName]
+                    let previewLines = peek?.previewLines ?? []
+                    let snippet = peek.flatMap { $0.previewSnippet.isEmpty ? nil : $0.previewSnippet }
+                        ?? previewSnippet(from: previewLines)
+                    let readState = existingReadBySession[session.sessionName]
+                    let rawStatus = enrichment?.status ?? peek?.status ?? .idle
+                    let effectiveStatus = AgentInboxReducer.effectiveStatus(
+                        rawStatus: rawStatus,
+                        acknowledgedAt: readState?.acknowledgedAt,
+                        previewSnippet: snippet,
+                        lastPreviewHash: readState?.lastPreviewHash
+                    )
                     discovered.append(
                         DiscoveredSession(
                             hostID: outcome.hostID,
                             hostLabel: outcome.hostLabel,
                             session: session,
                             isCached: false,
-                            inboxStatus: peek?.status ?? .idle,
-                            previewLines: peek?.previewLines ?? [],
-                            blockedPrompt: peek?.blockedPrompt
+                            inboxStatus: effectiveStatus,
+                            previewLines: previewLines,
+                            blockedPrompt: peek?.blockedPrompt,
+                            acknowledgedAt: readState?.acknowledgedAt,
+                            lastPreviewHash: readState?.lastPreviewHash,
+                            workspaceNameOverride: enrichment?.workspaceName
                         )
                     )
                 }
@@ -1257,7 +1654,13 @@ struct AgentsDashboardView: View {
             .split(whereSeparator: \.isNewline)
             .map { String($0).trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty } ?? []
-        let status = entry.lastInboxStatus ?? .idle
+        let rawStatus = entry.lastInboxStatus ?? .idle
+        let status = AgentInboxReducer.effectiveStatus(
+            rawStatus: rawStatus,
+            acknowledgedAt: entry.acknowledgedAt,
+            previewSnippet: entry.previewSnippet,
+            lastPreviewHash: entry.lastPreviewHash
+        )
         return DiscoveredSession(
             hostID: entry.hostID,
             hostLabel: resolvedLabel,
@@ -1265,7 +1668,9 @@ struct AgentsDashboardView: View {
             isCached: true,
             inboxStatus: status,
             previewLines: previewLines,
-            blockedPrompt: status == .blocked ? previewLines.last : nil
+            blockedPrompt: status == .blocked ? previewLines.last : nil,
+            acknowledgedAt: entry.acknowledgedAt,
+            lastPreviewHash: entry.lastPreviewHash
         )
     }
 
@@ -1306,7 +1711,8 @@ struct AgentsDashboardView: View {
 
     private nonisolated static func scanHost(
         _ target: AgentHostTarget,
-        knownCommands: [String: String]
+        knownCommands: [String: String],
+        probeHerdr: Bool = true
     ) async -> HostScanOutcome {
         do {
             let peekResult = try await AgentAuthHelper.exec(
@@ -1314,21 +1720,27 @@ struct AgentsDashboardView: View {
                 on: target,
                 timeout: .seconds(8)
             )
+            var baseOutcome: HostScanOutcome
             if let peekOutcome = evaluatePeekScanResult(
                 peekResult,
                 target: target,
                 knownCommands: knownCommands
             ) {
-                return peekOutcome
+                baseOutcome = peekOutcome
+            } else {
+                // Fall back to `listSessionsCommand()` to distinguish 0 sessions vs tmuxMissing vs alternate sockets.
+                let listResult = try await AgentAuthHelper.exec(
+                    TMuxSessionHelper.listSessionsCommand(),
+                    on: target,
+                    timeout: .seconds(8)
+                )
+                baseOutcome = evaluateScanResult(listResult, target: target, knownCommands: knownCommands)
             }
 
-            // Fall back to `listSessionsCommand()` to distinguish 0 sessions vs tmuxMissing vs alternate sockets.
-            let listResult = try await AgentAuthHelper.exec(
-                TMuxSessionHelper.listSessionsCommand(),
-                on: target,
-                timeout: .seconds(8)
-            )
-            return evaluateScanResult(listResult, target: target, knownCommands: knownCommands)
+            if probeHerdr, case .ok = baseOutcome.status, !baseOutcome.sessions.isEmpty {
+                await enrichOutcomeWithHerdr(&baseOutcome, on: target)
+            }
+            return baseOutcome
         } catch let error as AgentRemoteError where error.isAuthOrTrustIssue {
             return HostScanOutcome(
                 hostID: target.id,
@@ -1423,7 +1835,8 @@ struct AgentsDashboardView: View {
                     lastActivityAt: Date(),
                     currentPath: resolvedPath,
                     isTermAppManaged: isManaged,
-                    detectedCommand: normalizedCmd
+                    detectedCommand: normalizedCmd,
+                    paneCount: entry.paneCount
                 )
             )
         }
@@ -1435,6 +1848,36 @@ struct AgentsDashboardView: View {
             status: .ok(sessionCount: sessions.count),
             peeksBySessionName: peeksByName
         )
+    }
+
+    private nonisolated static func enrichOutcomeWithHerdr(
+        _ outcome: inout HostScanOutcome,
+        on target: AgentHostTarget
+    ) async {
+        do {
+            let result = try await AgentAuthHelper.exec(
+                HerdrDiscoveryHelper.discoveryCommand(),
+                on: target,
+                timeout: .seconds(4)
+            )
+            let herdrSessions = HerdrDiscoveryHelper.parseDiscoveryOutput(result.stdout)
+            if herdrSessions.isEmpty {
+                if result.exitCode == 0 {
+                    outcome.herdrDetected = false
+                }
+                return
+            }
+            outcome.herdrDetected = true
+            var enrichments: [String: HerdrEnrichment] = [:]
+            for session in outcome.sessions {
+                if let match = HerdrDiscoveryHelper.matchEnrichment(for: session, herdrSessions: herdrSessions) {
+                    enrichments[session.sessionName] = match
+                }
+            }
+            outcome.herdrEnrichmentsBySessionName = enrichments
+        } catch {
+            // Optional enrichment must never fail or stall a tmux-only host scan.
+        }
     }
 
     private nonisolated static func buildNormalizedCommandLookup(

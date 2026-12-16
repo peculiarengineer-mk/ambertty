@@ -26,6 +26,7 @@ public enum TMuxSessionHelper {
         public var currentPath: String?
         public var isTermAppManaged: Bool = true
         public var detectedCommand: String? = nil
+        public var paneCount: Int = 1
 
         /// `true` for TermApp-managed sessions or any `tmux` session running a recognized AI CLI.
         public var isAISession: Bool {
@@ -42,7 +43,8 @@ public enum TMuxSessionHelper {
             lastActivityAt: Date? = nil,
             currentPath: String? = nil,
             isTermAppManaged: Bool = true,
-            detectedCommand: String? = nil
+            detectedCommand: String? = nil,
+            paneCount: Int = 1
         ) {
             self.id = sessionName
             self.sessionName = sessionName
@@ -55,6 +57,7 @@ public enum TMuxSessionHelper {
             self.currentPath = currentPath
             self.isTermAppManaged = isTermAppManaged
             self.detectedCommand = detectedCommand
+            self.paneCount = max(1, paneCount)
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -69,6 +72,7 @@ public enum TMuxSessionHelper {
             case currentPath
             case isTermAppManaged
             case detectedCommand
+            case paneCount
         }
 
         public init(from decoder: Decoder) throws {
@@ -86,6 +90,7 @@ public enum TMuxSessionHelper {
             self.isTermAppManaged = try container.decodeIfPresent(Bool.self, forKey: .isTermAppManaged)
                 ?? sessionName.hasPrefix(TMuxSessionHelper.sessionPrefix)
             self.detectedCommand = try container.decodeIfPresent(String.self, forKey: .detectedCommand)
+            self.paneCount = max(1, try container.decodeIfPresent(Int.self, forKey: .paneCount) ?? 1)
         }
     }
 
@@ -146,17 +151,20 @@ public enum TMuxSessionHelper {
         public let currentPath: String
         public let currentCommand: String
         public let paneOutput: String
+        public let paneCount: Int
 
         public init(
             sessionName: String,
             currentPath: String,
             currentCommand: String,
-            paneOutput: String
+            paneOutput: String,
+            paneCount: Int = 1
         ) {
             self.sessionName = sessionName
             self.currentPath = currentPath
             self.currentCommand = currentCommand
             self.paneOutput = paneOutput
+            self.paneCount = max(1, paneCount)
         }
     }
 
@@ -483,7 +491,7 @@ public enum TMuxSessionHelper {
             "export PATH=\"\(scanPATH)\"",
             "command -v tmux >/dev/null 2>&1 || exit 0",
             "_tab=$(printf \"\\t\")",
-            "_fmt=\"#{session_name}${_tab}#{pane_current_path}${_tab}#{pane_current_command}\"",
+            "_fmt=\"#{session_name}${_tab}#{pane_current_path}${_tab}#{pane_current_command}${_tab}#{window_panes}\"",
             "_out=$(tmux list-sessions -F \"$_fmt\" 2>/dev/null || true)",
             "if [ -n \"$_out\" ]; then \(defaultLoop)",
             "else \(probe); fi",
@@ -542,6 +550,41 @@ public enum TMuxSessionHelper {
         return "sh -c \(shellQuote(inner)) _ \(quotedSession) \(quotedKey)"
     }
 
+    /// Builds a shell-agnostic POSIX command (`sh -c '...'`) that splits the active window of `sessionName`
+    /// horizontally (`-h`) or vertically (`-v`), probing alternate `tmux-$uid/*` sockets if needed.
+    public static func splitPaneCommand(sessionName: String, horizontal: Bool = true) -> String {
+        let quotedSession = quotedSessionTarget(sessionName)
+        let splitFlag = horizontal ? "-h" : "-v"
+        let probe = socketProbeLoop(
+            sockBody: "if tmux -S \"$sock\" has-session -t \"$target\" 2>/dev/null; then tmux -S \"$sock\" split-window \(splitFlag) -t \"$target\"; exit $?; fi"
+        )
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "target=\"$1\"",
+            "if tmux has-session -t \"$target\" 2>/dev/null; then tmux split-window \(splitFlag) -t \"$target\"; exit $?; fi",
+            probe,
+            "tmux split-window \(splitFlag) -t \"$target\"",
+        ].joined(separator: "; ")
+        return "sh -c \(shellQuote(inner)) _ \(quotedSession)"
+    }
+
+    /// Builds a shell-agnostic POSIX command (`sh -c '...'`) that cycles focus to the next pane (`:.+`)
+    /// in the active window of `sessionName`, probing alternate `tmux-$uid/*` sockets if needed.
+    public static func selectNextPaneCommand(sessionName: String) -> String {
+        let quotedSession = quotedSessionTarget(sessionName)
+        let probe = socketProbeLoop(
+            sockBody: "if tmux -S \"$sock\" has-session -t \"$target\" 2>/dev/null; then tmux -S \"$sock\" select-pane -t \"${target}:.+\"; exit $?; fi"
+        )
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "target=\"$1\"",
+            "if tmux has-session -t \"$target\" 2>/dev/null; then tmux select-pane -t \"${target}:.+\"; exit $?; fi",
+            probe,
+            "tmux select-pane -t \"${target}:.+\"",
+        ].joined(separator: "; ")
+        return "sh -c \(shellQuote(inner)) _ \(quotedSession)"
+    }
+
     /// Builds a shell-agnostic command (`sh -c '...'`) to list `tmux` sessions and pane commands in tab-delimited format.
     ///
     /// Queries the default `tmux` socket first and, if no sessions are returned, probes sockets under `/tmp/tmux-$(id -u)/*`,
@@ -553,7 +596,7 @@ public enum TMuxSessionHelper {
     }
 
     static func listSessionsCommand(searchPath: String) -> String {
-        let sessionFormat = "#{session_name}\\t#{session_attached}\\t#{session_windows}\\t#{session_created}\\t#{session_activity}\\t#{pane_current_path}\\t#{pane_current_command}"
+        let sessionFormat = "#{session_name}\\t#{session_attached}\\t#{session_windows}\\t#{session_created}\\t#{session_activity}\\t#{pane_current_path}\\t#{pane_current_command}\\t#{window_panes}"
         let paneFormat = "#{session_name}\\t#{pane_current_command}\\t#{pane_current_path}"
         let sockBody = [
             "s=$(tmux -S \"$sock\" list-sessions -F \"$sf\" 2>/dev/null || true)",
@@ -670,6 +713,9 @@ public enum TMuxSessionHelper {
             let lastActivityAt = fields.count > 4 ? parseTimestamp(fields[4]) : nil
             var currentPath = fields.count > 5 ? nonEmptyTrimmed(fields[5]) : nil
             let activeCommand = fields.count > 6 ? nonEmptyTrimmed(fields[6]) : nil
+            let paneCount = fields.count > 7
+                ? max(1, nonEmptyTrimmed(fields[7]).flatMap { Int($0) } ?? 1)
+                : 1
             let sessionPanes = panesBySession[name] ?? []
 
             let aiMatch = detectAIAgent(
@@ -717,7 +763,8 @@ public enum TMuxSessionHelper {
                     lastActivityAt: lastActivityAt,
                     currentPath: currentPath,
                     isTermAppManaged: isManaged,
-                    detectedCommand: detectedCommand
+                    detectedCommand: detectedCommand,
+                    paneCount: paneCount
                 )
             )
         }
@@ -731,6 +778,7 @@ public enum TMuxSessionHelper {
         var activeName: String?
         var activePath = ""
         var activeCommand = ""
+        var activePaneCount = 1
         var paneLines: [String] = []
 
         func flushCurrent() {
@@ -740,12 +788,14 @@ public enum TMuxSessionHelper {
                     sessionName: name,
                     currentPath: activePath,
                     currentCommand: activeCommand,
-                    paneOutput: paneLines.joined(separator: "\n")
+                    paneOutput: paneLines.joined(separator: "\n"),
+                    paneCount: activePaneCount
                 )
             )
             activeName = nil
             activePath = ""
             activeCommand = ""
+            activePaneCount = 1
             paneLines = []
         }
 
@@ -763,7 +813,14 @@ public enum TMuxSessionHelper {
                 guard !name.isEmpty else { continue }
                 activeName = name
                 activePath = fields.count > 1 ? fields[1] : ""
-                activeCommand = fields.count > 2 ? fields[2...].joined(separator: "\t") : ""
+                if fields.count >= 4 {
+                    activeCommand = fields[2]
+                    let parsedCount = Int(fields[3].trimmingCharacters(in: .whitespaces)) ?? 1
+                    activePaneCount = max(1, parsedCount)
+                } else {
+                    activeCommand = fields.count > 2 ? fields[2] : ""
+                    activePaneCount = 1
+                }
                 paneLines = []
                 continue
             }

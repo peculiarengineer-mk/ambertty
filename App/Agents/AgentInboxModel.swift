@@ -1,6 +1,21 @@
 import Foundation
 import Store
 
+/// Grouping mode for the Agent Inbox list.
+enum AgentInboxGroupingMode: String, CaseIterable, Identifiable, Sendable {
+    case byPriority
+    case byWorkspace
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .byPriority: "Priority"
+        case .byWorkspace: "Workspaces"
+        }
+    }
+}
+
 /// Filter options for the priority-sorted Agent Inbox chip bar.
 enum AgentInboxFilter: String, CaseIterable, Identifiable, Sendable {
     case all
@@ -63,6 +78,54 @@ struct AgentInboxItem: Identifiable, Equatable, Hashable, Sendable {
     let lastActivityAt: Date?
     let source: AgentInboxSource
     let isConnected: Bool
+    let acknowledgedAt: Date?
+    let lastPreviewHash: String?
+    let workspaceNameOverride: String?
+    let paneCount: Int
+
+    init(
+        id: String,
+        hostID: UUID,
+        hostLabel: String,
+        sessionName: String,
+        agentSlug: String,
+        agentName: String,
+        agentSymbol: String,
+        agentColorToken: String,
+        projectSlug: String,
+        currentPath: String?,
+        status: AgentInboxStatus,
+        previewLines: [String],
+        blockedPrompt: String?,
+        lastActivityAt: Date?,
+        source: AgentInboxSource,
+        isConnected: Bool,
+        acknowledgedAt: Date? = nil,
+        lastPreviewHash: String? = nil,
+        workspaceNameOverride: String? = nil,
+        paneCount: Int = 1
+    ) {
+        self.id = id
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+        self.sessionName = sessionName
+        self.agentSlug = agentSlug
+        self.agentName = agentName
+        self.agentSymbol = agentSymbol
+        self.agentColorToken = agentColorToken
+        self.projectSlug = projectSlug
+        self.currentPath = currentPath
+        self.status = status
+        self.previewLines = previewLines
+        self.blockedPrompt = blockedPrompt
+        self.lastActivityAt = lastActivityAt
+        self.source = source
+        self.isConnected = isConnected
+        self.acknowledgedAt = acknowledgedAt
+        self.lastPreviewHash = lastPreviewHash
+        self.workspaceNameOverride = workspaceNameOverride
+        self.paneCount = paneCount
+    }
 
     var isLive: Bool {
         if case .live = source { return true }
@@ -123,6 +186,34 @@ struct AgentInboxSection: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Workspace-grouped container of Agent Inbox items with rolled-up status counts.
+struct AgentWorkspaceGroup: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let items: [AgentInboxItem]
+
+    var blockedCount: Int {
+        items.reduce(into: 0) { if $1.status == .blocked { $0 += 1 } }
+    }
+
+    var workingCount: Int {
+        items.reduce(into: 0) { if $1.status == .working { $0 += 1 } }
+    }
+
+    var doneCount: Int {
+        items.reduce(into: 0) { if $1.status == .done { $0 += 1 } }
+    }
+
+    var idleCount: Int {
+        items.reduce(into: 0) { if $1.status == .idle { $0 += 1 } }
+    }
+
+    var highestPriorityStatus: AgentInboxStatus {
+        items.min(by: { $0.status.sortPriority < $1.status.sortPriority })?.status ?? .idle
+    }
+}
+
 /// Pure, testable inbox state transformations, grouping, filtering, and badge counting.
 enum AgentInboxReducer {
     /// Canonical deduplication key for matching a live session with a remote/cached `tmux` session.
@@ -158,6 +249,76 @@ enum AgentInboxReducer {
         return items.filter { $0.status == targetStatus }
     }
 
+    /// Computes the effective display status after applying read-state acknowledgment.
+    ///
+    /// Only demotes `.done` → `.idle` when `acknowledgedAt != nil` and the current preview
+    /// snippet's deterministic hash still matches `lastPreviewHash`. `.blocked` and `.working`
+    /// are never suppressed by acknowledgment.
+    static func effectiveStatus(
+        rawStatus: AgentInboxStatus,
+        acknowledgedAt: Date?,
+        previewSnippet: String?,
+        lastPreviewHash: String?
+    ) -> AgentInboxStatus {
+        guard rawStatus == .done, acknowledgedAt != nil else {
+            return rawStatus
+        }
+        if AISessionCacheStore.previewHash(for: previewSnippet) == lastPreviewHash {
+            return .idle
+        }
+        return .done
+    }
+
+    /// Groups items by normalized workspace key, sorting items within each workspace by urgency
+    /// and sorting workspaces by urgency, rolled-up counts, and title.
+    static func groupedWorkspaces(from items: [AgentInboxItem]) -> [AgentWorkspaceGroup] {
+        guard !items.isEmpty else { return [] }
+
+        var buckets: [String: (displayTitle: String, items: [AgentInboxItem])] = [:]
+        for item in items {
+            let displayTitle = resolvedWorkspaceTitle(for: item)
+            let key = displayTitle.lowercased()
+            if var existing = buckets[key] {
+                existing.items.append(item)
+                buckets[key] = existing
+            } else {
+                buckets[key] = (displayTitle: displayTitle, items: [item])
+            }
+        }
+
+        let groups: [AgentWorkspaceGroup] = buckets.map { key, bucket in
+            let sortedItems = bucket.items.sorted(by: compareItemsByUrgencyAndActivity)
+            let title = sortedItems.first.map(resolvedWorkspaceTitle(for:)) ?? bucket.displayTitle
+            let subtitle = resolvedWorkspaceSubtitle(for: sortedItems, title: title)
+            return AgentWorkspaceGroup(
+                id: key,
+                title: title,
+                subtitle: subtitle,
+                items: sortedItems
+            )
+        }
+
+        return groups.sorted { lhs, rhs in
+            if lhs.highestPriorityStatus.sortPriority != rhs.highestPriorityStatus.sortPriority {
+                return lhs.highestPriorityStatus.sortPriority < rhs.highestPriorityStatus.sortPriority
+            }
+            if lhs.blockedCount != rhs.blockedCount {
+                return lhs.blockedCount > rhs.blockedCount
+            }
+            if lhs.workingCount != rhs.workingCount {
+                return lhs.workingCount > rhs.workingCount
+            }
+            if lhs.doneCount != rhs.doneCount {
+                return lhs.doneCount > rhs.doneCount
+            }
+            let titleOrder = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+            if titleOrder != .orderedSame {
+                return titleOrder == .orderedAscending
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
     /// Groups items into priority-ordered, non-empty sections (`Needs Attention`, `Working`, `Done`, `Idle`).
     static func groupedSections(from items: [AgentInboxItem]) -> [AgentInboxSection] {
         let grouped = Dictionary(grouping: items, by: \.status)
@@ -165,26 +326,94 @@ enum AgentInboxReducer {
 
         return orderedStatuses.compactMap { status in
             guard let bucket = grouped[status], !bucket.isEmpty else { return nil }
-            let sorted = bucket.sorted { lhs, rhs in
-                if lhs.isLive != rhs.isLive {
-                    return lhs.isLive && !rhs.isLive
-                }
-                if lhs.isCached != rhs.isCached {
-                    return !lhs.isCached && rhs.isCached
-                }
-                let lhsDate = lhs.lastActivityAt ?? .distantPast
-                let rhsDate = rhs.lastActivityAt ?? .distantPast
-                if lhsDate != rhsDate {
-                    return lhsDate > rhsDate
-                }
-                let hostOrder = lhs.hostLabel.localizedCaseInsensitiveCompare(rhs.hostLabel)
-                if hostOrder != .orderedSame {
-                    return hostOrder == .orderedAscending
-                }
-                return lhs.sessionName.localizedCaseInsensitiveCompare(rhs.sessionName) == .orderedAscending
-            }
+            let sorted = bucket.sorted(by: compareItemsWithinStatus)
             return AgentInboxSection(status: status, items: sorted)
         }
+    }
+
+    private static func compareItemsByUrgencyAndActivity(_ lhs: AgentInboxItem, _ rhs: AgentInboxItem) -> Bool {
+        if lhs.status.sortPriority != rhs.status.sortPriority {
+            return lhs.status.sortPriority < rhs.status.sortPriority
+        }
+        return compareItemsWithinStatus(lhs, rhs)
+    }
+
+    private static func compareItemsWithinStatus(_ lhs: AgentInboxItem, _ rhs: AgentInboxItem) -> Bool {
+        if lhs.isLive != rhs.isLive {
+            return lhs.isLive && !rhs.isLive
+        }
+        if lhs.isCached != rhs.isCached {
+            return !lhs.isCached && rhs.isCached
+        }
+        let lhsDate = lhs.lastActivityAt ?? .distantPast
+        let rhsDate = rhs.lastActivityAt ?? .distantPast
+        if lhsDate != rhsDate {
+            return lhsDate > rhsDate
+        }
+        let hostOrder = lhs.hostLabel.localizedCaseInsensitiveCompare(rhs.hostLabel)
+        if hostOrder != .orderedSame {
+            return hostOrder == .orderedAscending
+        }
+        return lhs.sessionName.localizedCaseInsensitiveCompare(rhs.sessionName) == .orderedAscending
+    }
+
+    private static func resolvedWorkspaceTitle(for item: AgentInboxItem) -> String {
+        if let override = item.workspaceNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
+        }
+        if let basename = pathBasename(from: item.currentPath) {
+            return basename
+        }
+        let trimmedProject = item.projectSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedProject.isEmpty {
+            return trimmedProject
+        }
+        let trimmedHost = item.hostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedHost.isEmpty {
+            return trimmedHost
+        }
+        return "Workspace"
+    }
+
+    private static func pathBasename(from rawPath: String?) -> String? {
+        guard let rawPath else { return nil }
+        var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard trimmed != "/" && trimmed != "~" else { return nil }
+        let lastComponent = trimmed.split(separator: "/").last.map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let lastComponent, !lastComponent.isEmpty, lastComponent != "~", lastComponent != "/" else {
+            return nil
+        }
+        return lastComponent
+    }
+
+    private static func resolvedWorkspaceSubtitle(for sortedItems: [AgentInboxItem], title: String) -> String? {
+        var seenHostKeys: Set<String> = []
+        var uniqueHosts: [String] = []
+        for item in sortedItems {
+            let trimmed = item.hostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seenHostKeys.insert(key).inserted {
+                uniqueHosts.append(trimmed)
+            }
+        }
+        if uniqueHosts.count > 1 {
+            return uniqueHosts.joined(separator: ", ")
+        }
+        if let singleHost = uniqueHosts.first, singleHost.lowercased() != title.lowercased() {
+            return singleHost
+        }
+        if let representativePath = sortedItems.compactMap({ $0.currentPath?.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty && $0.lowercased() != title.lowercased() }) {
+            return representativePath
+        }
+        return nil
     }
 
     /// Counts items matching a specific status.
@@ -230,5 +459,72 @@ enum AgentInboxReducer {
         }
 
         return blockedKeys.count
+    }
+}
+
+/// Actionable status transition detected between consecutive Agent Inbox snapshots.
+enum AgentInboxTransitionKind: String, Sendable, Equatable {
+    case becameBlocked
+    case becameDone
+}
+
+/// Represents a single anti-spam notification candidate emitted by `AgentInboxTransitionDetector`.
+struct AgentInboxTransition: Sendable, Equatable {
+    let item: AgentInboxItem
+    let kind: AgentInboxTransitionKind
+}
+
+/// Pure, anti-spam transition detector comparing consecutive inbox snapshots.
+enum AgentInboxTransitionDetector {
+    /// Stable cross-scan identity key for an inbox item.
+    static func stableKey(for item: AgentInboxItem) -> String {
+        "\(item.hostID.uuidString)|\(item.sessionName)"
+    }
+
+    /// Detects actionable transitions between `previous` and `current` snapshots.
+    ///
+    /// - Never emits transitions on the initial cold scan (`previous.isEmpty`).
+    /// - Emits `.becameBlocked` when an existing session transitions from non-`.blocked` → `.blocked`,
+    ///   or when a newly discovered session arrives already `.blocked` after a non-empty prior scan.
+    /// - Emits `.becameDone` ONLY when an existing session transitions from `.working` or `.blocked` → `.done`.
+    static func detectTransitions(
+        previous: [AgentInboxItem],
+        current: [AgentInboxItem]
+    ) -> [AgentInboxTransition] {
+        guard !previous.isEmpty else { return [] }
+
+        var previousByKey: [String: AgentInboxItem] = [:]
+        previousByKey.reserveCapacity(previous.count)
+        for item in previous {
+            let key = stableKey(for: item)
+            if let existing = previousByKey[key] {
+                if item.status.sortPriority < existing.status.sortPriority {
+                    previousByKey[key] = item
+                }
+            } else {
+                previousByKey[key] = item
+            }
+        }
+
+        var seenCurrentKeys: Set<String> = []
+        seenCurrentKeys.reserveCapacity(current.count)
+        var transitions: [AgentInboxTransition] = []
+
+        for item in current {
+            let key = stableKey(for: item)
+            guard seenCurrentKeys.insert(key).inserted else { continue }
+
+            if let prev = previousByKey[key] {
+                if prev.status != .blocked && item.status == .blocked {
+                    transitions.append(AgentInboxTransition(item: item, kind: .becameBlocked))
+                } else if (prev.status == .working || prev.status == .blocked) && item.status == .done {
+                    transitions.append(AgentInboxTransition(item: item, kind: .becameDone))
+                }
+            } else if item.status == .blocked {
+                transitions.append(AgentInboxTransition(item: item, kind: .becameBlocked))
+            }
+        }
+
+        return transitions
     }
 }

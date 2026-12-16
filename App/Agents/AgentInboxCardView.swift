@@ -11,6 +11,7 @@ struct AgentInboxCardView: View {
     let onDeny: () -> Void
     let onReply: () -> Void
     let onOpen: () -> Void
+    var onMarkRead: (() -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -28,6 +29,12 @@ struct AgentInboxCardView: View {
 
     private var isDispatching: Bool {
         activeAction != nil
+    }
+
+    private var doneBlue: Color {
+        palette.isDark
+            ? Color(red: 0x0A / 255.0, green: 0x84 / 255.0, blue: 0xFF / 255.0)
+            : Color(red: 0x00 / 255.0, green: 0x66 / 255.0, blue: 0xCC / 255.0)
     }
 
     private var statusColor: Color {
@@ -114,22 +121,30 @@ struct AgentInboxCardView: View {
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                     .truncationMode(.tail)
 
-                HStack(spacing: 6) {
-                    hostBadgePill
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        hostBadgePill
 
-                    if item.isLive {
-                        liveBadgePill
-                    } else if item.isCached {
-                        cachedBadgePill
-                    }
+                        if item.isLive {
+                            liveBadgePill
+                        } else if item.isCached {
+                            cachedBadgePill
+                        }
 
-                    if let date = item.lastActivityAt {
-                        Text(AgentVisuals.relativeActivityString(from: date))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if item.paneCount > 1 {
+                            paneCountBadgePill
+                        }
+
+                        if let date = item.lastActivityAt {
+                            Text(AgentVisuals.relativeActivityString(from: date))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
 
             Spacer(minLength: 6)
@@ -175,6 +190,23 @@ struct AgentInboxCardView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(palette.pillFill(for: palette.neutral), in: Capsule())
+    }
+
+    private var paneCountBadgePill: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "rectangle.split.2x1")
+                .font(.caption2)
+                .accessibilityHidden(true)
+            Text("\(item.paneCount) panes")
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(palette.inputFill, in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var statusPill: some View {
@@ -249,6 +281,9 @@ struct AgentInboxCardView: View {
                     approveButton
                     denyButton
                     replyButton
+                }
+                if item.status == .done, onMarkRead != nil {
+                    markReadButton
                 }
                 openButton
             }
@@ -354,6 +389,35 @@ struct AgentInboxCardView: View {
         .disabled(isDispatching)
         .opacity(isDispatching && activeAction != .reply ? 0.45 : 1)
         .accessibilityLabel("Reply to \(item.displayTitle)")
+    }
+
+    private var markReadButton: some View {
+        Button {
+            AppHaptics.impact(.light)
+            onMarkRead?()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle")
+                    .font(.caption.weight(.semibold))
+                Text("Mark Read")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(doneBlue)
+            .padding(.horizontal, 12)
+            .frame(minHeight: ProDesign.Layout.minTapTarget)
+            .background(palette.pillFill(for: doneBlue), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(doneBlue.opacity(0.36), lineWidth: 0.75)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDispatching)
+        .opacity(isDispatching ? 0.45 : 1)
+        .accessibilityLabel("Mark \(item.displayTitle) as read")
     }
 
     private var openButton: some View {
