@@ -1,36 +1,44 @@
 import SwiftUI
 import TermUI
+import UIKit
 
 /// Three-page Apple Pro Dark welcome tour shown on first launch and replayable from Settings.
 struct WelcomeSheetView: View {
-    private struct WelcomeHighlight: Identifiable {
+    enum HighlightTint: Sendable, Equatable {
+        case amber
+        case green
+        case cyan
+        case mint
+        case purple
+        case blue
+    }
+
+    struct WelcomeHighlight: Identifiable, Sendable, Equatable {
         let id: String
         let symbolName: String
-        let tint: Color
+        let tint: HighlightTint
         let title: String
         let detail: String
     }
 
-    private struct WelcomePage: Identifiable {
+    struct WelcomePage: Identifiable, Sendable, Equatable {
         let id: Int
         let eyebrow: String
         let heroSymbol: String
-        let heroTint: Color
+        let heroTint: HighlightTint
         let title: String
         let subtitle: String
         let highlights: [WelcomeHighlight]
     }
 
-    private static let appleProAmber = TerminalTheme.appleProDark.accentColor
-
-    private static let pages: [WelcomePage] = [
+    nonisolated static let pages: [WelcomePage] = [
         WelcomePage(
             id: 0,
             eyebrow: "Security First",
             heroSymbol: "lock.shield.fill",
             heroTint: .green,
             title: "Post-Quantum SSH & Hardware Keys",
-            subtitle: "Modern cryptography and hardware-backed identity, with every credential kept strictly on your device.",
+            subtitle: "Modern cryptography and hardware-backed identity across iPhone, iPad & Mac — with every credential kept under your control.",
             highlights: [
                 WelcomeHighlight(
                     id: "pq-kex",
@@ -42,23 +50,23 @@ struct WelcomeSheetView: View {
                 WelcomeHighlight(
                     id: "hardware-keys",
                     symbolName: "cpu",
-                    tint: appleProAmber,
+                    tint: .amber,
                     title: "Secure Enclave P-256 & Ed25519",
-                    detail: "Generate hardware-bound Secure Enclave keys or import and manage Ed25519 identities."
+                    detail: "Generate hardware-bound Secure Enclave keys or sync Ed25519 identities across iPhone, iPad & Mac via iCloud Keychain."
                 ),
                 WelcomeHighlight(
                     id: "faceid-lock",
                     symbolName: "faceid",
                     tint: .cyan,
                     title: "Face ID Lock & Privacy Veil",
-                    detail: "Lock the app with Face ID or passcode and blur active terminals in the App Switcher."
+                    detail: "Lock the app with Face ID, Touch ID, or passcode and blur active terminals in the App Switcher."
                 ),
                 WelcomeHighlight(
                     id: "zero-telemetry",
                     symbolName: "eye.slash.fill",
                     tint: .mint,
                     title: "Zero Telemetry",
-                    detail: "No analytics SDKs, no tracking, and local Keychain secrets stay on your device."
+                    detail: "No analytics SDKs, no tracking servers, and local Keychain secrets never leave your Apple devices."
                 ),
             ]
         ),
@@ -66,75 +74,75 @@ struct WelcomeSheetView: View {
             id: 1,
             eyebrow: "AI Agent Cockpit",
             heroSymbol: "sparkles",
-            heroTint: appleProAmber,
-            title: "Mobile AI Agent Cockpit",
-            subtitle: "Launch, guide, and inspect remote coding agents without losing context when switching apps.",
+            heroTint: .amber,
+            title: "Parallel AI Agent Cockpit",
+            subtitle: "Spawn parallel coding agents in isolated Git worktrees, dictate prompts by voice, and ship GitHub PRs from anywhere.",
             highlights: [
                 WelcomeHighlight(
-                    id: "tmux-agents",
-                    symbolName: "terminal.fill",
-                    tint: appleProAmber,
-                    title: "Persistent tmux Sessions",
-                    detail: "Run Claude Code, Antigravity (agy), and Codex in tmux so sessions survive disconnects."
+                    id: "worktree-agents",
+                    symbolName: "arrow.triangle.branch",
+                    tint: .amber,
+                    title: "Git Worktree Parallel Agents",
+                    detail: "Run Claude Code, Antigravity (agy), and Codex in persistent tmux sessions and isolated Git worktrees."
                 ),
                 WelcomeHighlight(
-                    id: "prompt-composer",
-                    symbolName: "photo.badge.plus",
+                    id: "voice-questions",
+                    symbolName: "waveform.and.mic",
                     tint: .purple,
-                    title: "Prompt Composer & Photo Attach",
-                    detail: "Draft multi-line prompts comfortably and upload screenshots straight to your workspace."
+                    title: "Voice Dictation & Interactive Questions",
+                    detail: "Dictate prompts hands-free, attach screenshots, and answer multi-choice agent questions in one tap."
                 ),
                 WelcomeHighlight(
-                    id: "git-diff",
-                    symbolName: "doc.text.magnifyingglass",
+                    id: "github-pr-diffs",
+                    symbolName: "arrow.triangle.pull",
                     tint: .blue,
-                    title: "Mobile Git Diff Inspector",
-                    detail: "Inspect changed files and unified diffs, discard edits, or commit from your phone."
+                    title: "1-Tap GitHub PR Creation & Diffs",
+                    detail: "Inspect unified Git diffs and workspace artifacts, commit changes, and open GitHub PRs with a single tap."
                 ),
                 WelcomeHighlight(
                     id: "dev-preview",
                     symbolName: "safari.fill",
                     tint: .green,
-                    title: "1-Tap Dev Server Preview",
-                    detail: "Detect listening ports, tunnel automatically over -L, and preview live builds in-app."
+                    title: "1-Tap Dev Previews & Live Alerts",
+                    detail: "Auto-tunnel listening ports over -L for live previews and get notified when an agent needs input."
                 ),
             ]
         ),
         WelcomePage(
             id: 2,
-            eyebrow: "Cloud Infrastructure",
-            heroSymbol: "cloud.fill",
+            eyebrow: "Desktop & Cloud",
+            heroSymbol: "display",
             heroTint: .cyan,
-            title: "Cloud Infrastructure in Your Pocket",
-            subtitle: "Control servers, DNS, Zero Trust Tunnels, and remote files directly from iPhone or iPad.",
+            title: "VNC Desktop, SFTP & Cloud",
+            subtitle: "Control remote desktops, transfer files, forward ports, and manage cloud servers seamlessly across iPhone, iPad & Mac.",
             highlights: [
                 WelcomeHighlight(
-                    id: "digitalocean",
-                    symbolName: "server.rack",
+                    id: "vnc-desktop",
+                    symbolName: "display",
+                    tint: .amber,
+                    title: "VNC Remote Desktop",
+                    detail: "Connect directly or over SSH tunnels with automatic display matching and precision trackpad gestures."
+                ),
+                WelcomeHighlight(
+                    id: "cloud-infra",
+                    symbolName: "cloud.fill",
                     tint: .cyan,
-                    title: "DigitalOcean Droplets",
-                    detail: "Create Droplets, run power actions, push local SSH keys, and connect in one tap."
+                    title: "DigitalOcean & Cloudflare",
+                    detail: "Provision Droplets, push SSH keys, edit Cloudflare DNS records, and inspect Zero Trust Tunnels."
                 ),
                 WelcomeHighlight(
-                    id: "cloudflare",
-                    symbolName: "network",
-                    tint: appleProAmber,
-                    title: "Cloudflare DNS & Zero Trust",
-                    detail: "Browse zones, edit DNS records, and inspect Cloudflare Zero Trust Tunnel status."
-                ),
-                WelcomeHighlight(
-                    id: "sftp",
+                    id: "sftp-tunnels",
                     symbolName: "folder.fill",
                     tint: .blue,
-                    title: "SFTP File Browser",
-                    detail: "Navigate remote directories, preview code and logs, and upload or download files."
+                    title: "SFTP Streaming & Local -L Tunnels",
+                    detail: "Stream large SFTP transfers, preview code and logs, and auto-start localhost port forwards."
                 ),
                 WelcomeHighlight(
-                    id: "port-forwards",
-                    symbolName: "arrow.left.arrow.right",
+                    id: "universal-apple",
+                    symbolName: "laptopcomputer.and.iphone",
                     tint: .green,
-                    title: "Local -L Port Forwarding",
-                    detail: "Create localhost SSH tunnels with auto-start rules and instant Safari preview."
+                    title: "Universal on iPhone, iPad & Mac",
+                    detail: "Adaptive multi-pane workspaces, hardware keyboard shortcuts, and iCloud sync across your Apple devices."
                 ),
             ]
         ),
@@ -151,16 +159,23 @@ struct WelcomeSheetView: View {
     private var isLastPage: Bool { currentPage >= Self.pages.count - 1 }
     private var isCompactHeight: Bool { verticalSizeClass == .compact }
 
-    private func resolvedTint(_ rawTint: Color) -> Color {
-        rawTint == Self.appleProAmber ? palette.proBrandAmber : rawTint
+    private func resolvedTint(_ rawTint: HighlightTint) -> Color {
+        switch rawTint {
+        case .amber: palette.proBrandAmber
+        case .green: palette.healthy
+        case .cyan: .cyan
+        case .mint: .mint
+        case .purple: .purple
+        case .blue: .blue
+        }
     }
 
     private var cardFill: Color {
-        theme.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
     }
 
     private var cardStroke: Color {
-        theme.isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.10)
+        palette.borderSubtle
     }
 
     var body: some View {
@@ -173,12 +188,11 @@ struct WelcomeSheetView: View {
                         .tag(page.id)
                 }
             }
-            .tabViewStyle(.page(indexDisplayMode: .always))
-            .indexViewStyle(.page(backgroundDisplayMode: theme.isDark ? .automatic : .always))
+            .tabViewStyle(.page(indexDisplayMode: .never))
 
             bottomBar
         }
-        .background(theme.backgroundColor.ignoresSafeArea())
+        .background(palette.surfaceCanvas.ignoresSafeArea())
         .onChange(of: currentPage) { _, _ in
             AppHaptics.impact(.light)
         }
@@ -262,7 +276,7 @@ struct WelcomeSheetView: View {
             .frame(maxWidth: 480)
             .padding(.horizontal, 20)
             .padding(.top, 4)
-            .padding(.bottom, 42)
+            .padding(.bottom, 16)
             .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
@@ -292,8 +306,28 @@ struct WelcomeSheetView: View {
         }
     }
 
+    private var pageIndicator: some View {
+        HStack(spacing: 8) {
+            ForEach(Self.pages) { page in
+                let isSelected = page.id == currentPage
+                Capsule()
+                    .fill(
+                        isSelected
+                            ? palette.proBrandAmber
+                            : theme.secondaryForegroundColor.opacity(theme.isDark ? 0.35 : 0.28)
+                    )
+                    .frame(width: isSelected ? 20 : 8, height: 8)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: currentPage)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Page \(currentPage + 1) of \(Self.pages.count)")
+    }
+
     private var bottomBar: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 14) {
+            pageIndicator
+
             Button {
                 if isLastPage {
                     AppHaptics.notify(.success)
@@ -312,11 +346,11 @@ struct WelcomeSheetView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .tint(palette.proBrandAmber)
-            .frame(maxWidth: 480)
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .padding(.bottom, 16)
-            .frame(maxWidth: .infinity)
         }
+        .frame(maxWidth: 480)
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+        .padding(.bottom, 16)
+        .frame(maxWidth: .infinity)
     }
 }

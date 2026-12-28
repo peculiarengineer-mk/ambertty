@@ -1,6 +1,7 @@
 import SwiftUI
 import Store
 import TermUI
+import UIKit
 
 /// Drawer / management list for reusable terminal `CommandSnippet`s.
 struct SnippetDrawerView: View {
@@ -13,6 +14,10 @@ struct SnippetDrawerView: View {
     @State private var editing: CommandSnippet?
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     init(onRun: ((CommandSnippet) -> Void)? = nil) {
         self.onRun = onRun
@@ -36,36 +41,44 @@ struct SnippetDrawerView: View {
 
     private var snippetList: some View {
         List {
-            ForEach(snippets) { snippet in
-                snippetRow(for: snippet)
-                    .contextMenu {
-                        if let onRun {
-                            Button("Run", systemImage: "bolt.fill") {
-                                runSnippet(snippet, handler: onRun)
+            if !snippets.isEmpty {
+                Section {
+                    ForEach(snippets) { snippet in
+                        snippetRow(for: snippet)
+                            .contextMenu {
+                                if let onRun {
+                                    Button("Run", systemImage: "bolt.fill") {
+                                        runSnippet(snippet, handler: onRun)
+                                    }
+                                }
+                                Button("Edit", systemImage: "pencil") {
+                                    editing = snippet
+                                }
+                                Button("Delete", systemImage: "trash", role: .destructive) {
+                                    deleteSnippet(snippet)
+                                }
                             }
-                        }
-                        Button("Edit", systemImage: "pencil") {
-                            editing = snippet
-                        }
-                        Button("Delete", systemImage: "trash", role: .destructive) {
-                            deleteSnippet(snippet)
-                        }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    deleteSnippet(snippet)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                Button {
+                                    editing = snippet
+                                } label: {
+                                    Label("Edit", systemImage: "pencil")
+                                }
+                                .tint(.blue)
+                            }
                     }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) {
-                            deleteSnippet(snippet)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                        Button {
-                            editing = snippet
-                        } label: {
-                            Label("Edit", systemImage: "pencil")
-                        }
-                        .tint(.blue)
-                    }
+                }
+                .listRowBackground(listRowFill)
             }
         }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .overlay {
             if snippets.isEmpty {
                 ContentUnavailableView {
@@ -98,6 +111,8 @@ struct SnippetDrawerView: View {
                 snippets.append(saved)
                 SnippetStore.save(snippets)
             }
+            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            .tint(palette.accent)
         }
         .sheet(item: $editing) { existing in
             SnippetEditorView(snippet: existing) { saved in
@@ -106,6 +121,8 @@ struct SnippetDrawerView: View {
                     SnippetStore.save(snippets)
                 }
             }
+            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            .tint(palette.accent)
         }
     }
 
@@ -179,9 +196,16 @@ private struct SnippetEditorView: View {
     let onSave: (CommandSnippet) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @State private var name: String
     @State private var command: String
     @State private var appendNewline: Bool
+
+    private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     init(snippet: CommandSnippet?, onSave: @escaping (CommandSnippet) -> Void) {
         self.snippet = snippet
@@ -205,6 +229,7 @@ private struct SnippetEditorView: View {
                 Section("Details") {
                     TextField("Name", text: $name)
                 }
+                .listRowBackground(listRowFill)
 
                 Section("Command") {
                     TextField("Command", text: $command, axis: .vertical)
@@ -215,7 +240,10 @@ private struct SnippetEditorView: View {
 
                     Toggle("Send Return (↵)", isOn: $appendNewline)
                 }
+                .listRowBackground(listRowFill)
             }
+            .scrollContentBackground(.hidden)
+            .background(palette.surfaceCanvas)
             .navigationTitle(snippet == nil ? "New Snippet" : "Edit Snippet")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

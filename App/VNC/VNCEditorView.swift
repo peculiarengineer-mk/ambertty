@@ -18,9 +18,11 @@ struct VNCEditorView: View {
     var onDeleted: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @Query(sort: \Host.label) private var hosts: [Host]
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
+    @State private var bonjourBrowser = BonjourServiceBrowser(kind: .vnc)
     @State private var label: String = ""
     @State private var mode: ConnectionMode = .direct
     @State private var sshTunnelHostID: UUID?
@@ -84,6 +86,10 @@ struct VNCEditorView: View {
 
     var body: some View {
         Form {
+            if connection == nil {
+                localNetworkSection
+            }
+
             Section("Desktop") {
                 TextField("Label (e.g. Mac Mini Desktop)", text: $label)
                     .focused($focusedField, equals: .label)
@@ -228,6 +234,9 @@ struct VNCEditorView: View {
         .onAppear {
             loadInitialStateIfNeeded()
         }
+        .onDisappear {
+            bonjourBrowser.stop()
+        }
         .alert(
             "Error",
             isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
@@ -254,6 +263,146 @@ struct VNCEditorView: View {
     }
 
     // MARK: - Helpers
+
+    @ViewBuilder
+    private var localNetworkSection: some View {
+        Section {
+            if bonjourBrowser.status == .idle
+                || (bonjourBrowser.status == .stopped && bonjourBrowser.discoveredHosts.isEmpty) {
+                Button {
+                    AppHaptics.impact(.light)
+                    bonjourBrowser.start()
+                } label: {
+                    Label("Discover Nearby VNC Desktops", systemImage: "dot.radiowaves.left.and.right")
+                }
+            } else {
+                if bonjourBrowser.isScanning {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(
+                            bonjourBrowser.discoveredHosts.isEmpty
+                                ? "Scanning local network for VNC desktops…"
+                                : "Scanning local network…"
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Stop") {
+                            AppHaptics.impact(.light)
+                            bonjourBrowser.stop()
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .buttonStyle(.borderless)
+                    }
+                } else if bonjourBrowser.status == .permissionDenied {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(
+                            "Local Network access is turned off for AmberTTY.",
+                            systemImage: "wifi.exclamationmark"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(url)
+                            }
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                } else if case .failed(let message) = bonjourBrowser.status {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button("Scan Local Network") {
+                            AppHaptics.impact(.light)
+                            bonjourBrowser.start()
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                }
+
+                ForEach(bonjourBrowser.discoveredHosts) { discovered in
+                    let isSelected = mode == .direct
+                        && trimmedHost.caseInsensitiveCompare(discovered.suggestedHostname) == .orderedSame
+                        && parsedPort == discovered.port
+                    Button {
+                        applyDiscoveredDesktop(discovered)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ProSquircleIcon(
+                                symbolName: "display",
+                                tint: isSelected ? palette.healthy : palette.proBrandAmber,
+                                size: .compact,
+                                theme: theme
+                            )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(discovered.serviceName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(discovered.endpointSummary)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(palette.healthy)
+                            } else {
+                                Text("Fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.proBrandAmber)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if bonjourBrowser.status == .stopped && !bonjourBrowser.discoveredHosts.isEmpty {
+                    Button {
+                        AppHaptics.impact(.light)
+                        bonjourBrowser.start()
+                    } label: {
+                        Label("Scan Local Network", systemImage: "arrow.clockwise")
+                            .font(.subheadline)
+                    }
+                }
+            }
+        } header: {
+            Text("Local Network")
+        } footer: {
+            if bonjourBrowser.status == .idle {
+                Text("Finds Macs with Screen Sharing and VNC desktops (_rfb._tcp) on your local network.")
+            }
+        }
+    }
+
+    nonisolated static func prefilledFields(
+        from discovered: DiscoveredLANHost
+    ) -> (label: String, hostname: String, port: String) {
+        (
+            label: discovered.serviceName,
+            hostname: discovered.suggestedHostname,
+            port: String(discovered.port)
+        )
+    }
+
+    private func applyDiscoveredDesktop(_ discovered: DiscoveredLANHost) {
+        let fields = Self.prefilledFields(from: discovered)
+        mode = .direct
+        label = fields.label
+        hostname = fields.hostname
+        port = fields.port
+        AppHaptics.impact(.light)
+        if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            focusedField = .username
+        }
+    }
 
     private func hostDisplayName(_ host: Host) -> String {
         let trimmed = host.label.trimmingCharacters(in: .whitespacesAndNewlines)

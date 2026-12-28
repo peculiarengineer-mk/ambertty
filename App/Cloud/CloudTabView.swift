@@ -34,6 +34,7 @@ struct CloudTabView: View {
                 proPromptView
             }
         }
+        .background(palette.surfaceCanvas)
         .navigationTitle("Cloud")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -74,6 +75,7 @@ struct CloudTabView: View {
                 CloudflareView(onOpenTokenSettings: { showingTokensSheet = true })
             }
         }
+        .background(palette.surfaceCanvas)
     }
 
     private var regularSplitLayout: some View {
@@ -86,7 +88,9 @@ struct CloudTabView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Divider()
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(width: 0.5)
 
             VStack(spacing: 0) {
                 providerPaneHeader(
@@ -95,12 +99,14 @@ struct CloudTabView: View {
                     tint: .orange,
                     isConnected: authState.hasCloudflareToken
                 )
-                Divider()
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(height: 0.5)
                 CloudflareView(onOpenTokenSettings: { showingTokensSheet = true })
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(palette.surfaceCanvas)
     }
 
     private func providerPaneHeader(
@@ -130,7 +136,14 @@ struct CloudTabView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.bar)
+        .frame(minHeight: 52)
+        .background {
+            if palette.isDark {
+                palette.surfaceCanvas
+            } else {
+                Rectangle().fill(.bar)
+            }
+        }
     }
 
     private var providerPickerBar: some View {
@@ -147,9 +160,17 @@ struct CloudTabView: View {
                 AppHaptics.impact(.light)
             }
 
-            Divider()
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(height: 0.5)
         }
-        .background(.bar)
+        .background {
+            if palette.isDark {
+                palette.surfaceCanvas
+            } else {
+                Rectangle().fill(.bar)
+            }
+        }
     }
 
     private var proPromptView: some View {

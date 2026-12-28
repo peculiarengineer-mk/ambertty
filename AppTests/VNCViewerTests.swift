@@ -489,4 +489,101 @@ final class VNCViewerTests: XCTestCase {
         await session.disconnect()
         XCTAssertEqual(session.state, .idle)
     }
+
+    // MARK: - VNCDisplayScaleMode, Display Rect, Maximum Zoom & Scroll Mapper
+
+    func testDisplayRectFitFillAndNativeModes() {
+        let bounds = CGSize(width: 400, height: 400)
+        let imageSize = CGSize(width: 1000, height: 500)
+
+        // .fit: exact aspect ratio fitted inside bounds -> (0, 100, 400, 200)
+        let fitRect = VNCCoordinateMapper.displayRect(for: imageSize, in: bounds, mode: .fit, screenScale: 2.0)
+        XCTAssertEqual(fitRect, CGRect(x: 0, y: 100, width: 400, height: 200))
+
+        // .fill: aspect-fill edge-to-edge centered -> scale = max(0.4, 0.8) = 0.8 -> (-200, 0, 800, 400)
+        let fillRect = VNCCoordinateMapper.displayRect(for: imageSize, in: bounds, mode: .fill, screenScale: 2.0)
+        XCTAssertEqual(fillRect.origin.x, -200, accuracy: 0.001)
+        XCTAssertEqual(fillRect.origin.y, 0, accuracy: 0.001)
+        XCTAssertEqual(fillRect.width, 800, accuracy: 0.001)
+        XCTAssertEqual(fillRect.height, 400, accuracy: 0.001)
+
+        // .native: 1:1 native remote pixels (imageSize / screenScale) centered -> 500x250 at (-50, 75)
+        let nativeRect = VNCCoordinateMapper.displayRect(for: imageSize, in: bounds, mode: .native, screenScale: 2.0)
+        XCTAssertEqual(nativeRect.origin.x, -50, accuracy: 0.001)
+        XCTAssertEqual(nativeRect.origin.y, 75, accuracy: 0.001)
+        XCTAssertEqual(nativeRect.width, 500, accuracy: 0.001)
+        XCTAssertEqual(nativeRect.height, 250, accuracy: 0.001)
+
+        // Zero-size guards return .zero safely.
+        XCTAssertEqual(VNCCoordinateMapper.displayRect(for: .zero, in: bounds, mode: .fill, screenScale: 2.0), .zero)
+        XCTAssertEqual(VNCCoordinateMapper.displayRect(for: imageSize, in: .zero, mode: .native, screenScale: 2.0), .zero)
+    }
+
+    func testMaximumZoomScaleSupportsRetinaAnd4KDisplays() {
+        // Small desktop on large viewport: minimum zoom floor is 5.0.
+        let smallMax = VNCCoordinateMapper.maximumZoomScale(
+            for: CGSize(width: 1280, height: 720),
+            in: CGSize(width: 1024, height: 768),
+            screenScale: 2.0
+        )
+        XCTAssertEqual(smallMax, 5.0, accuracy: 0.001)
+
+        // 4K display (3840x2160) on iPhone portrait (393x852 @ 3x):
+        // nativeWidth = 1280, fitWidth = 393, nativePixelScale = 3.25699..., * 2.5 = 8.14249...
+        let fourKMax = VNCCoordinateMapper.maximumZoomScale(
+            for: CGSize(width: 3840, height: 2160),
+            in: CGSize(width: 393, height: 852),
+            screenScale: 3.0
+        )
+        XCTAssertGreaterThan(fourKMax, 8.0)
+        XCTAssertEqual(fourKMax, (3840.0 / 3.0 / 393.0) * 2.5, accuracy: 0.01)
+
+        // Zero-size fallback returns 5.0.
+        XCTAssertEqual(VNCCoordinateMapper.maximumZoomScale(for: .zero, in: CGSize(width: 400, height: 400), screenScale: 2.0), 5.0)
+    }
+
+    func testScrollMapperVerticalAndHorizontalSteps() {
+        // Vertical up (positive Y -> mask 8) and down (negative Y -> mask 16).
+        let up = VNCScrollMapper.scrollSteps(accumulatedX: 0, accumulatedY: 50, stepThreshold: 24)
+        XCTAssertEqual(up.buttonMasks, [8, 8])
+        XCTAssertEqual(up.remainingX, 0, accuracy: 0.001)
+        XCTAssertEqual(up.remainingY, 2, accuracy: 0.001)
+
+        let down = VNCScrollMapper.scrollSteps(accumulatedX: 0, accumulatedY: -30, stepThreshold: 24)
+        XCTAssertEqual(down.buttonMasks, [16])
+        XCTAssertEqual(down.remainingY, -6, accuracy: 0.001)
+
+        // Horizontal left (positive X -> mask 32) and right (negative X -> mask 64).
+        let left = VNCScrollMapper.scrollSteps(accumulatedX: 24, accumulatedY: 0, stepThreshold: 24)
+        XCTAssertEqual(left.buttonMasks, [32])
+        XCTAssertEqual(left.remainingX, 0, accuracy: 0.001)
+
+        let right = VNCScrollMapper.scrollSteps(accumulatedX: -75, accumulatedY: 0, stepThreshold: 24)
+        XCTAssertEqual(right.buttonMasks, [64, 64, 64])
+        XCTAssertEqual(right.remainingX, -3, accuracy: 0.001)
+
+        // Diagonal pan emits both vertical and horizontal steps cleanly.
+        let diagonal = VNCScrollMapper.scrollSteps(accumulatedX: 28, accumulatedY: -26, stepThreshold: 24)
+        XCTAssertEqual(diagonal.buttonMasks, [16, 32])
+        XCTAssertEqual(diagonal.remainingX, 4, accuracy: 0.001)
+        XCTAssertEqual(diagonal.remainingY, -2, accuracy: 0.001)
+
+        // Sub-threshold movement preserves accumulator without emitting ticks.
+        let sub = VNCScrollMapper.scrollSteps(accumulatedX: 10, accumulatedY: -15, stepThreshold: 24)
+        XCTAssertTrue(sub.buttonMasks.isEmpty)
+        XCTAssertEqual(sub.remainingX, 10, accuracy: 0.001)
+        XCTAssertEqual(sub.remainingY, -15, accuracy: 0.001)
+    }
+
+    func testTrackpadVelocityGainAndScaleModeMetadata() {
+        XCTAssertEqual(VNCTrackpadMapper.velocityGain(for: 0), 0.75, accuracy: 0.001)
+        XCTAssertEqual(VNCTrackpadMapper.velocityGain(for: 100), 0.75, accuracy: 0.001)
+        XCTAssertGreaterThan(VNCTrackpadMapper.velocityGain(for: 400), 1.0)
+        XCTAssertEqual(VNCTrackpadMapper.velocityGain(for: 2000), 2.0, accuracy: 0.001)
+
+        XCTAssertEqual(VNCDisplayScaleMode.allCases, [.fit, .fill, .native])
+        XCTAssertEqual(VNCDisplayScaleMode.fit.title, "Match Machine")
+        XCTAssertEqual(VNCDisplayScaleMode.fill.title, "Fill Screen")
+        XCTAssertEqual(VNCDisplayScaleMode.native.title, "1:1 Native")
+    }
 }

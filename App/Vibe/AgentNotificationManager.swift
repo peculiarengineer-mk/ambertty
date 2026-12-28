@@ -7,6 +7,19 @@ import Store
 
 extension Notification.Name {
     static let termFocusAgentSession = Notification.Name("TermAppFocusAgentSession")
+    static let termAgentNotificationAction = Notification.Name("TermAppAgentNotificationAction")
+}
+
+/// Interactive action triggered directly from an iOS/macOS local notification banner.
+struct AgentNotificationAction: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case approve
+        case reply(String)
+    }
+
+    let hostID: UUID
+    let sessionName: String
+    let kind: Kind
 }
 
 /// Dedicated non-isolated delegate proxy so UserNotifications callbacks on background queues
@@ -29,7 +42,23 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let rawID = response.notification.request.content.userInfo[AgentNotificationManager.sessionIDKey] as? String
+        let userInfo = response.notification.request.content.userInfo
+        let userText = (response as? UNTextInputNotificationResponse)?.userText
+        if let action = AgentNotificationManager.parseAction(
+            actionIdentifier: response.actionIdentifier,
+            userInfo: userInfo,
+            userText: userText
+        ) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    AgentNotificationManager.shared.handleNotificationAction(action)
+                }
+            }
+            completionHandler()
+            return
+        }
+
+        let rawID = userInfo[AgentNotificationManager.sessionIDKey] as? String
         if let rawID, let sessionID = UUID(uuidString: rawID) {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -53,12 +82,21 @@ final class AgentNotificationManager {
         let body: String
         let isActiveVisibleTab: Bool
         let sessionID: UUID?
+        let hostID: UUID?
+        let sessionName: String?
+        let categoryIdentifier: String?
     }
 
     static let shared = AgentNotificationManager()
     static let notificationsEnabledKey = "agents.notificationsEnabled"
     nonisolated static let requestIdentifierPrefix = "termapp.agent."
     nonisolated static let sessionIDKey = "sessionID"
+    nonisolated static let hostIDKey = "hostID"
+    nonisolated static let sessionNameKey = "sessionName"
+    nonisolated static let actionPayloadKey = "agentNotificationAction"
+    nonisolated static let needsInputCategoryIdentifier = "AGENT_NEEDS_INPUT"
+    nonisolated static let approveActionIdentifier = "AGENT_APPROVE_ACTION"
+    nonisolated static let quickReplyActionIdentifier = "AGENT_QUICK_REPLY_ACTION"
     private static let logger = Logger(subsystem: "com.peculiarengineer.termapp", category: "notifications")
 
     private let delegateProxy = NotificationCenterDelegateProxy()
@@ -68,6 +106,7 @@ final class AgentNotificationManager {
     private var isDelegateConfigured = false
     private var isRequestingAuthorization = false
     private(set) var pendingFocusSessionID: UUID?
+    private(set) var pendingNotificationActions: [AgentNotificationAction] = []
 
     var isEnabled: Bool {
         defaults.object(forKey: Self.notificationsEnabledKey) as? Bool ?? true
@@ -83,10 +122,68 @@ final class AgentNotificationManager {
         self.deliveryHandler = deliveryHandler
     }
 
+    nonisolated static func makeNeedsInputCategory() -> UNNotificationCategory {
+        let approveAction = UNNotificationAction(
+            identifier: approveActionIdentifier,
+            title: "Approve",
+            options: []
+        )
+        let quickReplyAction = UNTextInputNotificationAction(
+            identifier: quickReplyActionIdentifier,
+            title: "Reply",
+            options: [],
+            textInputButtonTitle: "Send",
+            textInputPlaceholder: "Message agent…"
+        )
+        return UNNotificationCategory(
+            identifier: needsInputCategoryIdentifier,
+            actions: [approveAction, quickReplyAction],
+            intentIdentifiers: [],
+            options: []
+        )
+    }
+
+    nonisolated static func parseAction(
+        actionIdentifier: String,
+        userInfo: [AnyHashable: Any],
+        userText: String? = nil
+    ) -> AgentNotificationAction? {
+        let resolvedHostID: UUID? = {
+            if let uuid = userInfo[hostIDKey] as? UUID {
+                return uuid
+            }
+            if let raw = userInfo[hostIDKey] as? String {
+                return UUID(uuidString: raw)
+            }
+            return nil
+        }()
+
+        guard let hostID = resolvedHostID,
+              let rawSessionName = userInfo[sessionNameKey] as? String else {
+            return nil
+        }
+
+        let sessionName = rawSessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sessionName.isEmpty else { return nil }
+
+        switch actionIdentifier {
+        case approveActionIdentifier:
+            return AgentNotificationAction(hostID: hostID, sessionName: sessionName, kind: .approve)
+        case quickReplyActionIdentifier:
+            let trimmedReply = (userText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedReply.isEmpty else { return nil }
+            return AgentNotificationAction(hostID: hostID, sessionName: sessionName, kind: .reply(trimmedReply))
+        default:
+            return nil
+        }
+    }
+
     func configureDelegate() {
         guard !isDelegateConfigured else { return }
         isDelegateConfigured = true
-        UNUserNotificationCenter.current().delegate = delegateProxy
+        let center = UNUserNotificationCenter.current()
+        center.delegate = delegateProxy
+        center.setNotificationCategories([Self.makeNeedsInputCategory()])
     }
 
     /// Requests local notification authorization once if `notificationsEnabled` is on and permission is undetermined.
@@ -114,12 +211,14 @@ final class AgentNotificationManager {
         agentName: String,
         state: AgentActivityState,
         isActiveVisibleTab: Bool,
-        sessionID: UUID? = nil
+        sessionID: UUID? = nil,
+        hostID: UUID? = nil,
+        sessionName: String? = nil
     ) {
         guard isEnabled else { return }
 
         let resolvedAgent = agentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "AI Agent" : agentName
-        let payload: (title: String, subtitle: String?, body: String, haptic: UINotificationFeedbackGenerator.FeedbackType, suffix: String)?
+        let payload: (title: String, subtitle: String?, body: String, haptic: UINotificationFeedbackGenerator.FeedbackType, suffix: String, categoryIdentifier: String?)?
 
         switch state {
         case .waitingForApproval(let prompt):
@@ -130,7 +229,8 @@ final class AgentNotificationManager {
                 subtitle: sessionTitle == resolvedAgent ? nil : sessionTitle,
                 body: body,
                 haptic: .warning,
-                suffix: "waiting"
+                suffix: "waiting",
+                categoryIdentifier: Self.needsInputCategoryIdentifier
             )
         case .completed:
             payload = (
@@ -138,7 +238,8 @@ final class AgentNotificationManager {
                 subtitle: sessionTitle == resolvedAgent ? nil : sessionTitle,
                 body: "Ready for your next prompt.",
                 haptic: .success,
-                suffix: "completed"
+                suffix: "completed",
+                categoryIdentifier: nil
             )
         case .idle, .running:
             payload = nil
@@ -156,7 +257,10 @@ final class AgentNotificationManager {
                     subtitle: payload.subtitle,
                     body: payload.body,
                     isActiveVisibleTab: isActiveVisibleTab,
-                    sessionID: sessionID
+                    sessionID: sessionID,
+                    hostID: hostID,
+                    sessionName: sessionName,
+                    categoryIdentifier: payload.categoryIdentifier
                 )
             )
             return
@@ -171,9 +275,11 @@ final class AgentNotificationManager {
         }
 
         configureDelegate()
-        let idToken = sessionID?.uuidString ?? UUID().uuidString
+        let idToken = sessionID?.uuidString ?? sessionName ?? UUID().uuidString
         let requestID = "\(Self.requestIdentifierPrefix)\(idToken).\(payload.suffix)"
         let sessionIDString = sessionID?.uuidString
+        let hostIDString = hostID?.uuidString
+        let resolvedSessionName = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task { @MainActor [weak self] in
             let center = UNUserNotificationCenter.current()
@@ -193,9 +299,25 @@ final class AgentNotificationManager {
             }
             content.body = payload.body
             content.sound = .default
+            if let categoryIdentifier = payload.categoryIdentifier {
+                content.categoryIdentifier = categoryIdentifier
+            }
+            var userInfo: [String: Any] = [:]
             if let sessionIDString {
-                content.userInfo = [Self.sessionIDKey: sessionIDString]
+                userInfo[Self.sessionIDKey] = sessionIDString
                 content.threadIdentifier = sessionIDString
+            }
+            if let hostIDString {
+                userInfo[Self.hostIDKey] = hostIDString
+            }
+            if let resolvedSessionName, !resolvedSessionName.isEmpty {
+                userInfo[Self.sessionNameKey] = resolvedSessionName
+                if content.threadIdentifier.isEmpty {
+                    content.threadIdentifier = "\(hostIDString ?? "host")::\(resolvedSessionName)"
+                }
+            }
+            if !userInfo.isEmpty {
+                content.userInfo = userInfo
             }
 
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.2, repeats: false)
@@ -223,8 +345,26 @@ final class AgentNotificationManager {
             agentName: item.agentName,
             state: state,
             isActiveVisibleTab: false,
-            sessionID: item.liveSessionID
+            sessionID: item.liveSessionID,
+            hostID: item.hostID,
+            sessionName: item.sessionName
         )
+    }
+
+    /// Records and broadcasts an interactive notification action (Approve / Quick-Reply) from a banner.
+    func handleNotificationAction(_ action: AgentNotificationAction) {
+        pendingNotificationActions.append(action)
+        notificationCenter.post(
+            name: .termAgentNotificationAction,
+            object: nil,
+            userInfo: [Self.actionPayloadKey: action]
+        )
+    }
+
+    /// Returns and clears any queued notification actions not yet processed by `AgentsDashboardView`.
+    func consumePendingNotificationActions() -> [AgentNotificationAction] {
+        defer { pendingNotificationActions.removeAll() }
+        return pendingNotificationActions
     }
 
     /// Records a tapped notification's session ID for deferred focus (e.g. while locked or launching)

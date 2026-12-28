@@ -1,0 +1,2676 @@
+import SSHKit
+import Store
+import SwiftData
+import SwiftUI
+import TermUI
+import UIKit
+
+/// Unified Artifacts inspector for Diffs, Markdown Plans/Docs, Modified Files, and Dev Server Previews.
+///
+/// Works over one-shot SSH exec (`AgentAuthHelper`) so it operates on any AI agent — including detached
+/// tmux sessions without an open `LiveSession` — and adapts cleanly to both iOS sheet presentation
+/// (`isEmbeddedInspector == false`) and macOS docked right-inspector presentation (`isEmbeddedInspector == true`).
+struct AgentArtifactsView: View {
+    private struct PreviewSheetTarget: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    private struct PendingDiscardTarget: Identifiable {
+        var id: String { path }
+        let path: String
+        let isUntracked: Bool
+    }
+
+    private struct DiffDisplaySection: Identifiable {
+        let id: Int
+        let hunkLine: GitDiffLine?
+        let normalizedHunkHeader: String?
+        let lines: [GitDiffLine]
+    }
+
+    let host: Host
+    let workingDirectory: String
+    var isEmbeddedInspector: Bool = false
+    var initialTab: AgentArtifactTab = .diffs
+    var focusFilePath: String? = nil
+    var targetAgentItemID: String? = nil
+    var onSendDraftPrompt: ((String) -> Void)? = nil
+    var onOpenPreviewURL: ((URL) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(SessionManager.self) private var sessionManager
+    @Query private var allHosts: [Host]
+    @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
+
+    @State private var model: AgentArtifactsModel
+    @State private var expandedDiffPaths: Set<String> = []
+    @State private var focusedDiffScrollTarget: String?
+    @State private var didInitialLoad = false
+    @State private var copiedBanner: String?
+    @State private var copyResetTask: Task<Void, Never>?
+
+    // Plan / Rules editor state
+    @State private var isEditingPlan = false
+    @State private var planDraftContent = ""
+    @State private var showPlanSavedBadge = false
+    @State private var planSavedResetTask: Task<Void, Never>?
+
+    // Commit sheet state
+    @State private var showingCommitSheet = false
+    @State private var commitMessage = ""
+    @State private var pushAfterCommit = false
+
+    // Discard confirmation state
+    @State private var pendingDiscardTarget: PendingDiscardTarget?
+
+    // Inline diff comment composer state
+    @State private var diffCommentTarget: ArtifactDiffCommentTarget?
+    @State private var diffCommentText = ""
+    @FocusState private var isDiffCommentFocused: Bool
+
+    // Linked Git worktree cleanup confirmation state
+    @State private var confirmingRemoveWorktree = false
+
+    // Create PR sheet state
+    @State private var showingCreatePRSheet = false
+    @State private var prTitle = ""
+    @State private var prBody = ""
+    @State private var prIsDraft = false
+
+    // Preview tunnel state
+    @State private var previewTarget: PreviewSheetTarget?
+    @State private var forwardingPort: Int?
+    @State private var ownedForwardIDs: Set<UUID> = []
+    @State private var previewActionError: String?
+
+    init(
+        host: Host,
+        workingDirectory: String,
+        isEmbeddedInspector: Bool = false,
+        initialTab: AgentArtifactTab = .diffs,
+        focusFilePath: String? = nil,
+        targetAgentItemID: String? = nil,
+        onSendDraftPrompt: ((String) -> Void)? = nil,
+        onOpenPreviewURL: ((URL) -> Void)? = nil
+    ) {
+        self.host = host
+        self.workingDirectory = workingDirectory
+        self.isEmbeddedInspector = isEmbeddedInspector
+        self.initialTab = initialTab
+        self.focusFilePath = focusFilePath
+        self.targetAgentItemID = targetAgentItemID
+        self.onSendDraftPrompt = onSendDraftPrompt
+        self.onOpenPreviewURL = onOpenPreviewURL
+        let initialModel = AgentArtifactsModel(workingDirectory: workingDirectory)
+        initialModel.selectedTab = initialTab
+        _model = State(initialValue: initialModel)
+    }
+
+    private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var p3: P3PhosphorPalette { P3PhosphorPalette(isDark: palette.isDark) }
+
+    /// Smoked Carbon (`#0C0E11`) for dark mode inspector/sheet chrome.
+    private var surfaceBackground: Color {
+        p3.smokedCarbon
+    }
+
+    /// Machined Graphite (`#13161B`) for dark mode cards.
+    private var cardSurface: Color {
+        p3.machinedGraphite
+    }
+
+    /// Recessed Well (`#090B0E`) for unified diffs and code blocks.
+    private var recessedWellSurface: Color {
+        p3.recessedWell
+    }
+
+    private var activeSSHConnection: SSHConnection? {
+        sessionManager.connectedSession(for: host.id)?.session as? SSHConnection
+    }
+
+    private var hostTarget: AgentHostTarget {
+        AgentHostTarget(host: host, sessionManager: sessionManager, allHosts: allHosts)
+    }
+
+    var body: some View {
+        Group {
+            if isEmbeddedInspector {
+                embeddedInspectorContainer
+            } else {
+                sheetContainer
+            }
+        }
+        .task(id: "\(host.id.uuidString)::\(workingDirectory)") {
+            let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved = trimmed.isEmpty ? "~" : trimmed
+            if model.workingDirectory != resolved || !didInitialLoad {
+                model.workingDirectory = resolved
+                model.selectedPlan = nil
+                model.selectedFile = nil
+                model.selectedFileImageData = nil
+                model.selectedFileImage = nil
+                isEditingPlan = false
+                planDraftContent = ""
+                showPlanSavedBadge = false
+                didInitialLoad = true
+                await refreshAll()
+                if let focusFilePath {
+                    await applyFocusFilePath(focusFilePath)
+                }
+            }
+        }
+        .onChange(of: focusFilePath) { _, newValue in
+            guard didInitialLoad, !model.isAnyLoading, let newValue else { return }
+            Task { await applyFocusFilePath(newValue) }
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            planSavedResetTask?.cancel()
+            planSavedResetTask = nil
+            let idsToStop = ownedForwardIDs
+            ownedForwardIDs.removeAll()
+            if !idsToStop.isEmpty, let connection = activeSSHConnection {
+                Task {
+                    for id in idsToStop {
+                        await connection.stopLocalForward(id: id)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showingCommitSheet) {
+            commitSheet
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(theme.accentColor)
+        }
+        .sheet(isPresented: $showingCreatePRSheet) {
+            createPRSheet
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(theme.accentColor)
+        }
+        .sheet(item: $previewTarget) { target in
+            InAppSafariView(url: target.url, theme: theme)
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .ignoresSafeArea()
+        }
+        .confirmationDialog(
+            pendingDiscardTarget?.isUntracked == true ? "Delete Untracked File?" : "Discard File Changes?",
+            isPresented: Binding(
+                get: { pendingDiscardTarget != nil },
+                set: { if !$0 { pendingDiscardTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingDiscardTarget {
+                Button(target.isUntracked ? "Delete File" : "Discard Changes", role: .destructive) {
+                    let discardTarget = target
+                    pendingDiscardTarget = nil
+                    Task {
+                        let ok = await model.discardFile(
+                            path: discardTarget.path,
+                            isUntracked: discardTarget.isUntracked,
+                            using: hostTarget
+                        )
+                        if ok {
+                            AppHaptics.notify(.success)
+                            expandedDiffPaths.remove(discardTarget.path)
+                            if diffCommentTarget?.filePath == discardTarget.path {
+                                isDiffCommentFocused = false
+                                diffCommentTarget = nil
+                                diffCommentText = ""
+                            }
+                        }
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDiscardTarget = nil
+            }
+        } message: {
+            if let target = pendingDiscardTarget {
+                Text(
+                    target.isUntracked
+                        ? "This permanently removes untracked file \(target.path)."
+                        : "This reverts all unstaged changes in \(target.path) back to HEAD."
+                )
+            }
+        }
+        .alert(
+            "Discard Error",
+            isPresented: Binding(get: { model.discardError != nil }, set: { if !$0 { model.discardError = nil } })
+        ) {
+            Button("OK") {}
+        } message: {
+            Text(model.discardError ?? "")
+        }
+        .alert(
+            "Preview Error",
+            isPresented: Binding(get: { previewActionError != nil }, set: { if !$0 { previewActionError = nil } })
+        ) {
+            Button("OK") {}
+        } message: {
+            Text(previewActionError ?? "")
+        }
+        .confirmationDialog(
+            hasUncommittedChangesForWorktreeRemoval
+                ? "Remove Worktree with Uncommitted Changes?"
+                : "Remove Linked Git Worktree?",
+            isPresented: $confirmingRemoveWorktree,
+            titleVisibility: .visible
+        ) {
+            Button(
+                hasUncommittedChangesForWorktreeRemoval ? "Force Remove Worktree" : "Remove Worktree",
+                role: .destructive
+            ) {
+                let forceRemoval = hasUncommittedChangesForWorktreeRemoval
+                Task {
+                    let ok = await model.removeWorktree(force: forceRemoval, using: hostTarget)
+                    if ok {
+                        AppHaptics.notify(.success)
+                        expandedDiffPaths.removeAll()
+                        diffCommentTarget = nil
+                        diffCommentText = ""
+                        showCopyBanner("Removed worktree")
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let uncommittedCount = model.gitSnapshot?.files.count ?? 0
+            let wtPath = resolvedWorktreeDisplayPath
+            if uncommittedCount > 0 {
+                Text(
+                    "Warning: \(wtPath) has \(uncommittedCount) uncommitted \(uncommittedCount == 1 ? "file" : "files"). Force-removing this worktree permanently discards uncommitted changes."
+                )
+            } else if let mainRepo = model.mainRepositoryPath, !mainRepo.isEmpty {
+                Text("Removes linked worktree \(wtPath) from \(mainRepo).")
+            } else {
+                Text("Removes linked worktree \(wtPath).")
+            }
+        }
+        .alert(
+            "Worktree Error",
+            isPresented: Binding(
+                get: { model.removeWorktreeError != nil },
+                set: { if !$0 { model.removeWorktreeError = nil } }
+            )
+        ) {
+            Button("OK") {}
+        } message: {
+            Text(model.removeWorktreeError ?? "")
+        }
+    }
+
+    // MARK: - Top-Level Presentation Containers
+
+    private var sheetContainer: some View {
+        NavigationStack {
+            artifactsContent
+                .background(surfaceBackground.ignoresSafeArea())
+                .navigationTitle("Artifacts")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                    ToolbarItem(placement: .principal) {
+                        VStack(spacing: 1) {
+                            Text("Artifacts")
+                                .font(.headline)
+                            Text(model.workingDirectory)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        refreshButton
+                    }
+                }
+        }
+    }
+
+    private var embeddedInspectorContainer: some View {
+        VStack(spacing: 0) {
+            // Docked panel header matching #131620 elevated obsidian surface
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Artifacts")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(model.workingDirectory)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
+
+                Spacer(minLength: 8)
+
+                refreshButton
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(surfaceBackground)
+
+            Divider()
+                .overlay(palette.hairline)
+
+            artifactsContent
+                .background(surfaceBackground)
+        }
+    }
+
+    private var refreshButton: some View {
+        Button {
+            AppHaptics.impact(.light)
+            Task { await refreshAll() }
+        } label: {
+            if model.isAnyLoading {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: "arrow.clockwise")
+                    .font(.subheadline.weight(.semibold))
+            }
+        }
+        .disabled(model.isAnyLoading || model.isCommitting)
+        .accessibilityLabel("Refresh Artifacts")
+    }
+
+    // MARK: - Main Content & Segmented Picker
+
+    private var artifactsContent: some View {
+        VStack(spacing: 0) {
+            segmentedTabBar
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+            Divider()
+                .overlay(palette.hairline)
+
+            Group {
+                switch model.selectedTab {
+                case .diffs:
+                    diffsTabView
+                case .plans:
+                    plansTabView
+                case .files:
+                    filesTabView
+                case .preview:
+                    previewTabView
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .overlay(alignment: .top) {
+            if let copiedBanner {
+                Text(copiedBanner)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(palette.accent, in: Capsule())
+                    .padding(.top, 54)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: copiedBanner)
+    }
+
+    private var segmentedTabBar: some View {
+        HStack(spacing: 4) {
+            ForEach(AgentArtifactTab.allCases) { tab in
+                let isSelected = model.selectedTab == tab
+                let count = model.badgeCount(for: tab)
+
+                Button {
+                    AppHaptics.impact(.light)
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        model.selectedTab = tab
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(tab.title)
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+
+                        if count > 0 {
+                            Text("\(count)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(isSelected ? palette.proBrandAmberButtonInk : .secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    isSelected ? palette.accent : palette.cardFill,
+                                    in: Capsule()
+                                )
+                        }
+                    }
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .padding(.horizontal, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(isSelected ? (palette.isDark ? Color.white.opacity(0.11) : Color.white) : .clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(isSelected ? palette.borderSubtle : .clear, lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(tab.title), \(count) items")
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(palette.isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.06))
+        )
+    }
+
+    // MARK: - 1. Diffs Tab
+
+    private var diffsTabView: some View {
+        VStack(spacing: 0) {
+            if model.isLoadingDiffs && model.gitSnapshot == nil {
+                loadingPlaceholder("Inspecting Git diffs…")
+            } else if let error = model.diffsError, model.gitSnapshot == nil {
+                errorPlaceholder(title: "Could Not Load Diffs", message: error) {
+                    Task { await model.loadDiffs(using: hostTarget) }
+                }
+            } else if let snapshot = model.gitSnapshot {
+                if !snapshot.isGitRepo {
+                    emptyPlaceholder(
+                        symbol: "folder.badge.questionmark",
+                        title: "Not a Git Repository",
+                        message: "No Git repository found at \(model.workingDirectory)."
+                    )
+                } else if snapshot.files.isEmpty {
+                    if model.isLinkedWorktree {
+                        cleanTreeWorktreeStrip(snapshot)
+                    }
+
+                    emptyPlaceholder(
+                        symbol: "checkmark.circle",
+                        title: "Working Tree Clean",
+                        message: "No uncommitted changes on \(snapshot.branch.isEmpty ? "HEAD" : snapshot.branch)."
+                    )
+
+                    cleanTreePRBar(snapshot)
+                } else {
+                    let untrackedPaths = Set(snapshot.files.filter(\.isUntracked).map(\.path))
+                    let expandableDiffPathSet = Set(snapshot.diffs.map(\.path))
+                    ScrollViewReader { scrollProxy in
+                        ScrollView {
+                            LazyVStack(spacing: 12) {
+                                diffSummaryCard(snapshot)
+
+                                if snapshot.diffs.isEmpty {
+                                    ForEach(snapshot.files) { file in
+                                        changedFileOnlyRow(file)
+                                            .id(file.path)
+                                    }
+                                } else {
+                                    ForEach(snapshot.diffs) { fileDiff in
+                                        expandableDiffCard(
+                                            fileDiff,
+                                            isUntracked: untrackedPaths.contains(fileDiff.path)
+                                        )
+                                        .id(fileDiff.path)
+                                    }
+
+                                    let untrackedOnly = snapshot.files.filter { !expandableDiffPathSet.contains($0.path) }
+                                    if !untrackedOnly.isEmpty {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            Text("Untracked Files (\(untrackedOnly.count))")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 4)
+
+                                            ForEach(untrackedOnly) { file in
+                                                changedFileOnlyRow(file)
+                                                    .id(file.path)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(12)
+                        }
+                        .onChange(of: focusedDiffScrollTarget) { _, target in
+                            guard let target else { return }
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                scrollProxy.scrollTo(target, anchor: .top)
+                            }
+                            focusedDiffScrollTarget = nil
+                        }
+                    }
+                    .refreshable {
+                        await model.loadDiffs(using: hostTarget)
+                    }
+
+                    if let target = diffCommentTarget, !expandableDiffPathSet.contains(target.filePath) {
+                        diffCommentComposerBar(target)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    stickyCommitBar(snapshot)
+                }
+            } else {
+                emptyPlaceholder(
+                    symbol: "plus.forwardslash.minus",
+                    title: "No Diffs Loaded",
+                    message: "Tap Refresh to inspect Git changes."
+                )
+            }
+        }
+    }
+
+    private func diffSummaryCard(_ snapshot: GitRepoSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                branchPill(snapshot.branch)
+
+                if model.isLinkedWorktree {
+                    worktreeHeaderMenu
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    copyText(snapshot.rawDiff, feedback: "Copied diff")
+                } label: {
+                    Label("Copy Diff", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(palette.accent)
+                .disabled(snapshot.rawDiff.isEmpty)
+            }
+
+            HStack(spacing: 6) {
+                Text("\(snapshot.files.count) \(snapshot.files.count == 1 ? "file" : "files") changed")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                Text("·")
+                    .foregroundStyle(.secondary)
+
+                Text("+\(model.totalAdditions)")
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(p3.p31Mint)
+
+                Text("/")
+                    .foregroundStyle(.secondary)
+
+                Text("-\(model.totalDeletions)")
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(p3.avionicsVermilion)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    AppHaptics.impact(.light)
+                    model.toggleSelectAllDiffs()
+                } label: {
+                    Text(model.areAllDiffFilesSelected ? "Select None" : "Select All")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.areAllDiffFilesSelected ? "Deselect all changed files" : "Select all changed files")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+        )
+    }
+
+    private func expandableDiffCard(_ fileDiff: GitFileDiff, isUntracked: Bool) -> some View {
+        let isExpanded = expandedDiffPaths.contains(fileDiff.path)
+        let isSelected = model.selectedDiffPaths.contains(fileDiff.path)
+        let isDiscarding = model.isDiscardingFile == fileDiff.path
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    AppHaptics.impact(.light)
+                    model.toggleDiffSelection(for: fileDiff.path)
+                } label: {
+                    diffSelectionCheckbox(isSelected: isSelected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSelected ? "Deselect \(fileDiff.path)" : "Select \(fileDiff.path)")
+
+                Button {
+                    AppHaptics.impact(.light)
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isExpanded {
+                            expandedDiffPaths.remove(fileDiff.path)
+                            if diffCommentTarget?.filePath == fileDiff.path {
+                                isDiffCommentFocused = false
+                                diffCommentTarget = nil
+                            }
+                        } else {
+                            expandedDiffPaths.insert(fileDiff.path)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
+
+                        Text(fileDiff.path)
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        Spacer(minLength: 6)
+
+                        HStack(spacing: 5) {
+                            if fileDiff.additions > 0 {
+                                Text("+\(fileDiff.additions)")
+                                    .foregroundStyle(p3.p31Mint)
+                            }
+                            if fileDiff.deletions > 0 {
+                                Text("-\(fileDiff.deletions)")
+                                    .foregroundStyle(p3.avionicsVermilion)
+                            }
+                        }
+                        .font(.system(.caption2, design: .monospaced).weight(.bold))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    AppHaptics.impact(.light)
+                    openDiffCommentComposer(filePath: fileDiff.path, hunkHeader: nil)
+                } label: {
+                    Image(systemName: "text.bubble")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(
+                            diffCommentTarget?.filePath == fileDiff.path && diffCommentTarget?.hunkHeader == nil
+                                ? p3.p3Phosphor
+                                : p3.calmMutedText
+                        )
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Ask or comment on \(fileDiff.path)")
+
+                Button {
+                    AppHaptics.impact(.light)
+                    pendingDiscardTarget = PendingDiscardTarget(path: fileDiff.path, isUntracked: isUntracked)
+                } label: {
+                    if isDiscarding {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(p3.avionicsVermilion.opacity(0.85))
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isDiscardingFile != nil || model.isCommitting)
+                .accessibilityLabel("Discard changes in \(fileDiff.path)")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            if isExpanded {
+                Divider()
+                    .overlay(p3.hairlineBorder)
+
+                let sections = partitionDiffSections(for: fileDiff.lines)
+                let activeFileCommentTarget = diffCommentTarget?.filePath == fileDiff.path ? diffCommentTarget : nil
+                let matchedHunkSectionID: Int? = {
+                    guard let targetHunk = activeFileCommentTarget?.hunkHeader else { return nil }
+                    return sections.first(where: { $0.normalizedHunkHeader == targetHunk })?.id
+                }()
+
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                if let hunkLine = section.hunkLine {
+                                    let normalizedHunk = section.normalizedHunkHeader
+                                    HStack(spacing: 8) {
+                                        Text(hunkLine.text)
+                                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                            .foregroundStyle(diffLineForeground(for: .hunk))
+
+                                        Button {
+                                            AppHaptics.impact(.light)
+                                            openDiffCommentComposer(filePath: fileDiff.path, hunkHeader: hunkLine.text)
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "text.bubble")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                Text("Ask / Comment")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                            }
+                                            .foregroundStyle(
+                                                activeFileCommentTarget?.hunkHeader == normalizedHunk
+                                                    && normalizedHunk != nil
+                                                    ? p3.p3Phosphor
+                                                    : p3.calmMutedText
+                                            )
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(p3.machinedGraphite.opacity(0.9), in: Capsule())
+                                            .overlay(
+                                                Capsule()
+                                                    .strokeBorder(p3.subtleCardBorder, lineWidth: 0.75)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Ask or comment on hunk \(hunkLine.text) in \(fileDiff.path)")
+
+                                        Spacer(minLength: 0)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 2)
+                                    .background(diffLineBackground(for: .hunk))
+                                }
+
+                                ForEach(section.lines) { line in
+                                    let kind = AgentArtifactsHelper.classifyDiffLine(line.text)
+                                    Text(line.text.isEmpty ? " " : line.text)
+                                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                        .foregroundStyle(diffLineForeground(for: kind))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 1.5)
+                                        .background(diffLineBackground(for: kind))
+                                }
+                            }
+                            .padding(.top, index == 0 ? 6 : 2)
+                            .padding(.bottom, index == sections.count - 1 ? 6 : 2)
+                        }
+
+                        if let target = activeFileCommentTarget, matchedHunkSectionID == section.id {
+                            inlineDiffCommentCard(target)
+                                .padding(.horizontal, 10)
+                                .padding(.top, 4)
+                                .padding(.bottom, 8)
+                                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                        }
+                    }
+
+                    if let target = activeFileCommentTarget, matchedHunkSectionID == nil {
+                        inlineDiffCommentCard(target)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 4)
+                            .padding(.bottom, 10)
+                            .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    }
+                }
+                .background(recessedWellSurface)
+            }
+        }
+        .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+        )
+    }
+
+    private func changedFileOnlyRow(_ file: GitChangedFile) -> some View {
+        let isSelected = model.selectedDiffPaths.contains(file.path)
+        let isDiscarding = model.isDiscardingFile == file.path
+
+        return HStack(spacing: 10) {
+            Button {
+                AppHaptics.impact(.light)
+                model.toggleDiffSelection(for: file.path)
+            } label: {
+                diffSelectionCheckbox(isSelected: isSelected)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isSelected ? "Deselect \(file.path)" : "Select \(file.path)")
+
+            statusBadge(file.displayBadge)
+
+            Text(file.path)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer()
+
+            if file.isUntracked {
+                Text("New")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.healthy)
+            }
+
+            Button {
+                AppHaptics.impact(.light)
+                openDiffCommentComposer(filePath: file.path, hunkHeader: nil)
+            } label: {
+                Image(systemName: "text.bubble")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(
+                        diffCommentTarget?.filePath == file.path && diffCommentTarget?.hunkHeader == nil
+                            ? p3.p3Phosphor
+                            : p3.calmMutedText
+                    )
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Ask or comment on \(file.path)")
+
+            Button {
+                AppHaptics.impact(.light)
+                pendingDiscardTarget = PendingDiscardTarget(path: file.path, isUntracked: file.isUntracked)
+            } label: {
+                if isDiscarding {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(p3.avionicsVermilion.opacity(0.85))
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isDiscardingFile != nil || model.isCommitting)
+            .accessibilityLabel("Discard \(file.path)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+        )
+    }
+
+    private func diffSelectionCheckbox(isSelected: Bool) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                .fill(isSelected ? p3.machinedGraphite : Color.clear)
+                .frame(width: 17, height: 17)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? p3.p3Phosphor.opacity(0.45) : p3.hairlineBorder,
+                            lineWidth: 1
+                        )
+                )
+
+            if isSelected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(p3.p3Phosphor)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func stickyCommitBar(_ snapshot: GitRepoSnapshot) -> some View {
+        let total = snapshot.files.count
+        let selected = model.selectedDiffFileCount
+        let commitLabel: String
+        if selected == total {
+            commitLabel = "Commit \(total) \(total == 1 ? "File" : "Files")…"
+        } else {
+            commitLabel = "Commit \(selected) of \(total) Files…"
+        }
+
+        return VStack(spacing: 0) {
+            Divider()
+                .overlay(palette.hairline)
+
+            HStack(spacing: 10) {
+                Button {
+                    AppHaptics.impact(.light)
+                    model.commitError = nil
+                    showingCommitSheet = true
+                } label: {
+                    Label(commitLabel, systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .disabled(selected == 0 || model.isCommitting || model.isDiscardingFile != nil)
+
+                Button {
+                    AppHaptics.impact(.light)
+                    model.createPRError = nil
+                    model.createdPRURL = nil
+                    showingCreatePRSheet = true
+                } label: {
+                    Label("Create PR…", systemImage: "arrow.triangle.pull")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .tint(palette.accent)
+                .disabled(model.isCreatingPR)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(surfaceBackground)
+        }
+    }
+
+    private var hasUncommittedChangesForWorktreeRemoval: Bool {
+        !(model.gitSnapshot?.files.isEmpty ?? true)
+    }
+
+    private var resolvedWorktreeDisplayPath: String {
+        if let root = model.gitSnapshot?.repoRoot.trimmingCharacters(in: .whitespacesAndNewlines),
+           !root.isEmpty {
+            return root
+        }
+        return model.workingDirectory
+    }
+
+    private func branchPill(_ branch: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.caption2.weight(.semibold))
+            Text(branch.isEmpty ? "HEAD" : branch)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(palette.accent)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(palette.pillFill(for: palette.accent), in: Capsule())
+    }
+
+    private var worktreeHeaderMenu: some View {
+        let canCommitFromMenu = !(model.gitSnapshot?.files.isEmpty ?? true)
+            && model.selectedDiffFileCount > 0
+            && !model.isCommitting
+            && model.isDiscardingFile == nil
+
+        return Menu {
+            Button {
+                AppHaptics.impact(.light)
+                model.commitError = nil
+                showingCommitSheet = true
+            } label: {
+                Label("Commit…", systemImage: "checkmark.circle")
+            }
+            .disabled(!canCommitFromMenu)
+
+            Button {
+                AppHaptics.impact(.light)
+                model.createPRError = nil
+                model.createdPRURL = nil
+                showingCreatePRSheet = true
+            } label: {
+                Label("Create PR…", systemImage: "arrow.triangle.pull")
+            }
+            .disabled(model.isCreatingPR)
+
+            Divider()
+
+            Button(role: .destructive) {
+                AppHaptics.impact(.light)
+                confirmingRemoveWorktree = true
+            } label: {
+                Label("Remove Worktree…", systemImage: "trash")
+            }
+            .disabled(model.isRemovingWorktree || model.isCommitting)
+        } label: {
+            HStack(spacing: 5) {
+                if model.isRemovingWorktree {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "square.split.2x1")
+                        .font(.caption2.weight(.semibold))
+                }
+                Text("Worktree")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(p3.calmMutedText)
+            }
+            .foregroundStyle(p3.warmIvory)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(
+                palette.isDark
+                    ? Color(red: 0x1C / 255.0, green: 0x21 / 255.0, blue: 0x29 / 255.0)
+                    : Color.black.opacity(0.06),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
+        }
+        .accessibilityLabel("Git worktree options")
+    }
+
+    private func cleanTreeWorktreeStrip(_ snapshot: GitRepoSnapshot) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                branchPill(snapshot.branch)
+                worktreeHeaderMenu
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(cardSurface)
+
+            Divider()
+                .overlay(palette.hairline)
+        }
+    }
+
+    private func partitionDiffSections(for lines: [GitDiffLine]) -> [DiffDisplaySection] {
+        guard !lines.isEmpty else { return [] }
+        var sections: [DiffDisplaySection] = []
+        var currentHunkLine: GitDiffLine?
+        var currentLines: [GitDiffLine] = []
+        var currentStartID = lines[0].id
+
+        for line in lines {
+            let kind = AgentArtifactsHelper.classifyDiffLine(line.text)
+            if kind == .hunk {
+                if currentHunkLine != nil || !currentLines.isEmpty {
+                    sections.append(
+                        DiffDisplaySection(
+                            id: currentStartID,
+                            hunkLine: currentHunkLine,
+                            normalizedHunkHeader: AgentArtifactsHelper.compactHunkContext(currentHunkLine?.text),
+                            lines: currentLines
+                        )
+                    )
+                }
+                currentHunkLine = line
+                currentLines = []
+                currentStartID = line.id
+            } else {
+                currentLines.append(line)
+            }
+        }
+
+        if currentHunkLine != nil || !currentLines.isEmpty {
+            sections.append(
+                DiffDisplaySection(
+                    id: currentStartID,
+                    hunkLine: currentHunkLine,
+                    normalizedHunkHeader: AgentArtifactsHelper.compactHunkContext(currentHunkLine?.text),
+                    lines: currentLines
+                )
+            )
+        }
+
+        return sections
+    }
+
+    private func openDiffCommentComposer(filePath: String, hunkHeader: String?) {
+        let normalizedHunk = AgentArtifactsHelper.compactHunkContext(hunkHeader)
+        let target = ArtifactDiffCommentTarget(filePath: filePath, hunkHeader: normalizedHunk)
+        let hasExpandableCard = model.gitSnapshot?.diffs.contains(where: { $0.path == filePath }) == true
+        let wasCollapsedCard = hasExpandableCard && !expandedDiffPaths.contains(filePath)
+
+        withAnimation(.easeInOut(duration: 0.16)) {
+            if diffCommentTarget == target && !wasCollapsedCard {
+                isDiffCommentFocused = false
+                diffCommentTarget = nil
+            } else {
+                if hasExpandableCard {
+                    expandedDiffPaths.insert(filePath)
+                }
+                diffCommentTarget = target
+                DispatchQueue.main.async {
+                    isDiffCommentFocused = true
+                }
+            }
+        }
+    }
+
+    private func inlineDiffCommentCard(_ target: ArtifactDiffCommentTarget) -> some View {
+        let canSend = !diffCommentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let scopeSummary: String = {
+            if let hunk = target.hunkHeader, !hunk.isEmpty {
+                return "Regarding \(target.filePath) (\(hunk))"
+            }
+            return "Regarding \(target.filePath)"
+        }()
+        let inlineCardFill = palette.isDark
+            ? Color(red: 0x17 / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0)
+            : p3.machinedGraphite
+
+        return VStack(alignment: .leading, spacing: 9) {
+            Text(scopeSummary)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(p3.calmMutedText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            TextField(
+                "Ask or comment on this diff… (e.g. Handle the nil case here)",
+                text: $diffCommentText,
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .foregroundStyle(p3.warmIvory)
+            .tint(p3.p3Phosphor)
+            .lineLimit(2...5)
+            .textInputAutocapitalization(.sentences)
+            .focused($isDiffCommentFocused)
+
+            HStack(spacing: 12) {
+                Spacer(minLength: 0)
+
+                Button("Cancel") {
+                    AppHaptics.impact(.light)
+                    isDiffCommentFocused = false
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        diffCommentTarget = nil
+                        diffCommentText = ""
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(p3.calmMutedText)
+                .buttonStyle(.plain)
+
+                Button {
+                    submitDiffComment()
+                } label: {
+                    Text("Send to Agent ↵")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.proBrandAmberButtonInk)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            p3.p3Phosphor.opacity(canSend ? 1.0 : 0.42),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel("Send comment to agent")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            inlineCardFill,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(p3.p3Phosphor.opacity(0.48), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(palette.isDark ? 0.28 : 0.06), radius: 8, x: 0, y: 3)
+    }
+
+    private func submitDiffComment() {
+        guard let target = diffCommentTarget,
+              let prompt = AgentArtifactsHelper.formatDiffCommentPrompt(
+                  filePath: target.filePath,
+                  hunkContext: target.hunkHeader,
+                  comment: diffCommentText
+              )
+        else {
+            return
+        }
+
+        AppHaptics.impact(.medium)
+        isDiffCommentFocused = false
+        withAnimation(.easeInOut(duration: 0.16)) {
+            diffCommentTarget = nil
+            diffCommentText = ""
+        }
+
+        AgentArtifactsHelper.postDraftPromptNotification(
+            prompt: prompt,
+            itemID: targetAgentItemID
+        )
+        onSendDraftPrompt?(prompt)
+
+        if !isEmbeddedInspector {
+            dismiss()
+        } else {
+            showCopyBanner("Sent to composer")
+        }
+    }
+
+    private func diffCommentComposerBar(_ target: ArtifactDiffCommentTarget) -> some View {
+        let canSend = !diffCommentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(spacing: 0) {
+            Divider()
+                .overlay(p3.p3Phosphor.opacity(0.32))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.bubble.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(p3.p3Phosphor)
+
+                    Text(target.filePath)
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(p3.schematicBlue)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(p3.schematicBlue.opacity(palette.isDark ? 0.13 : 0.10), in: Capsule())
+
+                    if let hunk = target.hunkHeader {
+                        Text(hunk)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(p3.lavenderKeyword)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(p3.lavenderKeyword.opacity(palette.isDark ? 0.13 : 0.10), in: Capsule())
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        AppHaptics.impact(.light)
+                        isDiffCommentFocused = false
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            diffCommentTarget = nil
+                            diffCommentText = ""
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(p3.calmMutedText)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                palette.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.06),
+                                in: Circle()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close diff comment composer")
+                }
+
+                TextField(
+                    "Ask or comment on this diff… (e.g. Handle the nil case here)",
+                    text: $diffCommentText,
+                    axis: .vertical
+                )
+                .font(.subheadline)
+                .foregroundStyle(p3.warmIvory)
+                .lineLimit(2...5)
+                .textInputAutocapitalization(.sentences)
+                .focused($isDiffCommentFocused)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    recessedWellSurface,
+                    in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                        .strokeBorder(
+                            isDiffCommentFocused ? p3.p3Phosphor.opacity(0.65) : p3.subtleCardBorder,
+                            lineWidth: 1
+                        )
+                )
+
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+
+                    Button("Cancel") {
+                        AppHaptics.impact(.light)
+                        isDiffCommentFocused = false
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            diffCommentTarget = nil
+                            diffCommentText = ""
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(p3.calmMutedText)
+                    .buttonStyle(.plain)
+
+                    Button {
+                        submitDiffComment()
+                    } label: {
+                        Label("Send to Agent", systemImage: "paperplane.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(p3.p3Phosphor)
+                    .foregroundStyle(palette.proBrandAmberButtonInk)
+                    .disabled(!canSend)
+                }
+            }
+            .padding(12)
+            .background(cardSurface)
+        }
+    }
+
+    private func cleanTreePRBar(_ snapshot: GitRepoSnapshot) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+                .overlay(palette.hairline)
+
+            HStack(spacing: 10) {
+                Button {
+                    AppHaptics.impact(.light)
+                    model.createPRError = nil
+                    model.createdPRURL = nil
+                    showingCreatePRSheet = true
+                } label: {
+                    Label("Create PR from \(snapshot.branch.isEmpty ? "HEAD" : snapshot.branch)…", systemImage: "arrow.triangle.pull")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(palette.accent)
+                .disabled(model.isCreatingPR)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(surfaceBackground)
+        }
+    }
+
+    private var commitSheet: some View {
+        let trimmed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let totalCount = model.gitSnapshot?.files.count ?? 0
+        let selectedCount = model.selectedDiffFileCount
+        let branch = model.gitSnapshot?.branch.isEmpty == false ? (model.gitSnapshot?.branch ?? "HEAD") : "HEAD"
+        let scopeDescription: String
+        if selectedCount == totalCount {
+            scopeDescription = "Stages all \(totalCount) changed \(totalCount == 1 ? "file" : "files") on \(branch)."
+        } else {
+            scopeDescription = "Stages \(selectedCount) of \(totalCount) selected files on \(branch)."
+        }
+
+        return NavigationStack {
+            Form {
+                Section {
+                    TextField("Describe your changes…", text: $commitMessage, axis: .vertical)
+                        .lineLimit(3...6)
+                        .textInputAutocapitalization(.sentences)
+                } header: {
+                    Text("Commit Message")
+                } footer: {
+                    Text(scopeDescription)
+                }
+
+                Section {
+                    Toggle("Push after commit", isOn: $pushAfterCommit)
+                }
+
+                if let error = model.commitError {
+                    Section {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(palette.critical)
+                    }
+                }
+            }
+            .navigationTitle(pushAfterCommit ? "Commit & Push" : "Commit Changes")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showingCommitSheet = false }
+                        .disabled(model.isCommitting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task {
+                            let ok = await model.commitChanges(
+                                message: trimmed,
+                                push: pushAfterCommit,
+                                using: hostTarget
+                            )
+                            if ok {
+                                AppHaptics.notify(.success)
+                                commitMessage = ""
+                                showingCommitSheet = false
+                            }
+                        }
+                    } label: {
+                        if model.isCommitting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(pushAfterCommit ? "Commit & Push" : "Commit")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(trimmed.isEmpty || selectedCount == 0 || model.isCommitting)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private var createPRSheet: some View {
+        let trimmedTitle = prTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branch = model.gitSnapshot?.branch.isEmpty == false ? (model.gitSnapshot?.branch ?? "HEAD") : "HEAD"
+
+        return NavigationStack {
+            Form {
+                if let urlString = model.createdPRURL {
+                    Section {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("Pull Request Created", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(p3.p31Mint)
+
+                            Text(urlString)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+
+                            HStack(spacing: 10) {
+                                if let url = URL(string: urlString) {
+                                    Button {
+                                        openURL(url)
+                                    } label: {
+                                        Label("Open PR", systemImage: "safari")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .tint(palette.accent)
+                                }
+
+                                Button {
+                                    copyText(urlString, feedback: "Copied PR URL")
+                                } label: {
+                                    Label("Copy URL", systemImage: "doc.on.doc")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(palette.accent)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } header: {
+                        Text("GitHub PR")
+                    }
+                } else {
+                    Section {
+                        TextField("Pull request title…", text: $prTitle)
+                            .textInputAutocapitalization(.sentences)
+                            .disabled(model.isCreatingPR)
+
+                        TextField("Description (optional)…", text: $prBody, axis: .vertical)
+                            .lineLimit(4...8)
+                            .textInputAutocapitalization(.sentences)
+                            .disabled(model.isCreatingPR)
+                    } header: {
+                        Text("Pull Request Details")
+                    } footer: {
+                        Text("Runs gh pr create on branch \(branch).")
+                    }
+
+                    Section {
+                        Toggle("Create as Draft PR", isOn: $prIsDraft)
+                            .disabled(model.isCreatingPR)
+                    }
+                }
+
+                if let error = model.createPRError {
+                    Section {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(palette.critical)
+                    }
+                }
+            }
+            .navigationTitle("Create Pull Request")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.createdPRURL != nil ? "Done" : "Cancel") {
+                        if model.createdPRURL != nil {
+                            prTitle = ""
+                            prBody = ""
+                            prIsDraft = false
+                        }
+                        showingCreatePRSheet = false
+                    }
+                    .disabled(model.isCreatingPR)
+                }
+                if model.createdPRURL == nil {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button {
+                            Task {
+                                let url = await model.createPullRequest(
+                                    title: trimmedTitle,
+                                    body: prBody,
+                                    isDraft: prIsDraft,
+                                    using: hostTarget
+                                )
+                                if url != nil {
+                                    AppHaptics.notify(.success)
+                                }
+                            }
+                        } label: {
+                            if model.isCreatingPR {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text(prIsDraft ? "Create Draft" : "Create PR")
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .disabled(trimmedTitle.isEmpty || model.isCreatingPR)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: - 2. Plans Tab
+
+    private var plansTabView: some View {
+        Group {
+            if let selectedPlan = model.selectedPlan {
+                planDetailView(selectedPlan)
+            } else if model.isLoadingPlans && model.plans.isEmpty {
+                loadingPlaceholder("Finding Markdown plans & docs…")
+            } else if let error = model.plansError, model.plans.isEmpty {
+                errorPlaceholder(title: "Could Not Scan Plans", message: error) {
+                    Task { await model.loadPlans(using: hostTarget) }
+                }
+            } else if model.plans.isEmpty {
+                ContentUnavailableView {
+                    Label("No Markdown Plans Found", systemImage: "doc.richtext")
+                } description: {
+                    Text("Markdown files like CLAUDE.md, AGENTS.md, task.md, PLAN.md, or docs/*.md in \(model.workingDirectory) appear here.")
+                } actions: {
+                    createClaudeRulesButton(prominent: true)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        if !model.hasAgentRulesFile {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.badge.gearshape")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(p3.p3Phosphor)
+
+                                Text("No workspace rules file yet")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 4)
+
+                                createClaudeRulesButton(prominent: false)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                                    .strokeBorder(p3.p3Phosphor.opacity(0.28), lineWidth: 0.75)
+                            )
+                        }
+
+                        if let error = model.savePlanError {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(palette.critical)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                        }
+
+                        ForEach(model.plans) { plan in
+                            Button {
+                                AppHaptics.impact(.light)
+                                isEditingPlan = false
+                                showPlanSavedBadge = false
+                                Task { await model.openPlan(plan, using: hostTarget) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    AgentBadgeImageView(
+                                        assetName: (!plan.isAgentRulesFile && plan.isKeyPlan) ? "ArtifactIconPlan" : nil,
+                                        fallbackSymbol: plan.isAgentRulesFile
+                                            ? "doc.badge.gearshape.fill"
+                                            : (plan.isKeyPlan ? "doc.richtext.fill" : "doc.text"),
+                                        tint: (plan.isAgentRulesFile || plan.isKeyPlan) ? p3.p3Phosphor : p3.mutedSlate,
+                                        size: ProSquircleIcon.Size.compact.rawValue,
+                                        isDark: palette.isDark
+                                    )
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(plan.fileName)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+
+                                            if plan.isAgentRulesFile {
+                                                Text("Rules")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundStyle(p3.p3Phosphor)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(palette.pillFill(for: p3.p3Phosphor), in: Capsule())
+                                            } else if plan.isKeyPlan {
+                                                Text("Plan")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundStyle(palette.accent)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(palette.pillFill(for: palette.accent), in: Capsule())
+                                            }
+                                        }
+
+                                        HStack(spacing: 6) {
+                                            Text(plan.relativePath)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+
+                                            if !plan.formattedSize.isEmpty {
+                                                Text("· \(plan.formattedSize)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                                        .strokeBorder(
+                                            plan.isAgentRulesFile ? p3.p3Phosphor.opacity(0.32) : palette.borderSubtle,
+                                            lineWidth: 0.75
+                                        )
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(12)
+                }
+                .refreshable {
+                    await model.loadPlans(using: hostTarget)
+                }
+            }
+        }
+    }
+
+    private func createClaudeRulesButton(prominent: Bool) -> some View {
+        Button {
+            AppHaptics.impact(.light)
+            Task {
+                if let created = await model.createDefaultRulesFile(using: hostTarget) {
+                    AppHaptics.notify(.success)
+                    planDraftContent = model.selectedPlanContent ?? ""
+                    isEditingPlan = true
+                    showPlanSavedBadge = false
+                    _ = created
+                }
+            }
+        } label: {
+            if model.isCreatingRulesFile {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label("+ Create CLAUDE.md", systemImage: "plus")
+                    .labelStyle(.titleOnly)
+                    .font(.caption.weight(.semibold))
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(prominent ? .regular : .small)
+        .tint(p3.p3Phosphor)
+        .disabled(model.isCreatingRulesFile)
+        .accessibilityLabel("Create CLAUDE.md")
+    }
+
+    private func planDetailView(_ plan: ArtifactPlanDocument) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    AppHaptics.impact(.light)
+                    isEditingPlan = false
+                    planDraftContent = ""
+                    showPlanSavedBadge = false
+                    model.savePlanError = nil
+                    model.selectedPlan = nil
+                    model.selectedPlanContent = nil
+                    model.planContentError = nil
+                } label: {
+                    Label("Plans", systemImage: "chevron.left")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isSavingPlan)
+
+                Text(plan.relativePath)
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if showPlanSavedBadge {
+                    Label("Saved", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(p3.p31Mint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.pillFill(for: p3.p31Mint), in: Capsule())
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    AppHaptics.impact(.light)
+                    if isEditingPlan {
+                        isEditingPlan = false
+                    } else {
+                        planDraftContent = model.selectedPlanContent ?? ""
+                        model.savePlanError = nil
+                        isEditingPlan = true
+                    }
+                } label: {
+                    Label(isEditingPlan ? "Preview" : "Edit", systemImage: isEditingPlan ? "eye" : "pencil")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(p3.p3Phosphor)
+                .disabled(model.selectedPlanContent == nil || model.isLoadingPlanContent || model.isSavingPlan)
+
+                Button {
+                    if let content = isEditingPlan ? planDraftContent : model.selectedPlanContent {
+                        copyText(content, feedback: "Copied \(plan.fileName)")
+                    }
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(palette.accent)
+                .disabled(model.selectedPlanContent == nil)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .animation(.easeInOut(duration: 0.16), value: showPlanSavedBadge)
+
+            Divider()
+                .overlay(palette.hairline)
+
+            if model.isLoadingPlanContent {
+                loadingPlaceholder("Loading \(plan.fileName)…")
+            } else if let error = model.planContentError {
+                errorPlaceholder(title: "Could Not Read Document", message: error) {
+                    Task { await model.openPlan(plan, using: hostTarget) }
+                }
+            } else if isEditingPlan {
+                VStack(spacing: 0) {
+                    TextEditor(text: $planDraftContent)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(p3.warmIvory)
+                        .scrollContentBackground(.hidden)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(
+                            recessedWellSurface,
+                            in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                                .strokeBorder(p3.hairlineBorder, lineWidth: 0.75)
+                        )
+                        .padding(12)
+                        .disabled(model.isSavingPlan)
+
+                    if let saveError = model.savePlanError {
+                        Text(saveError)
+                            .font(.caption)
+                            .foregroundStyle(palette.critical)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
+                    }
+
+                    Divider()
+                        .overlay(palette.hairline)
+
+                    HStack(spacing: 10) {
+                        Button("Cancel") {
+                            AppHaptics.impact(.light)
+                            planDraftContent = model.selectedPlanContent ?? ""
+                            model.savePlanError = nil
+                            isEditingPlan = false
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.isSavingPlan)
+
+                        Spacer(minLength: 8)
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            let draftToSave = planDraftContent
+                            Task {
+                                let ok = await model.savePlan(plan, content: draftToSave, using: hostTarget)
+                                if ok {
+                                    AppHaptics.notify(.success)
+                                    isEditingPlan = false
+                                    showSavedBadgeBriefly()
+                                }
+                            }
+                        } label: {
+                            if model.isSavingPlan {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .frame(minWidth: 52)
+                            } else {
+                                Label("Save", systemImage: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(p3.p3Phosphor)
+                        .disabled(model.isSavingPlan)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(surfaceBackground)
+                }
+            } else if let content = model.selectedPlanContent {
+                ScrollView {
+                    ArtifactMarkdownRenderer(markdown: content, palette: palette, cardSurface: cardSurface)
+                        .padding(14)
+                }
+            }
+        }
+    }
+
+    // MARK: - 3. Files Tab
+
+    private var filesTabView: some View {
+        Group {
+            if let selectedFile = model.selectedFile {
+                fileDetailView(selectedFile)
+            } else if model.isLoadingFiles && model.files.isEmpty {
+                loadingPlaceholder("Listing recent files…")
+            } else if let error = model.filesError, model.files.isEmpty {
+                errorPlaceholder(title: "Could Not List Files", message: error) {
+                    Task { await model.loadFiles(using: hostTarget) }
+                }
+            } else if model.files.isEmpty {
+                emptyPlaceholder(
+                    symbol: "doc.text",
+                    title: "No Recent Files",
+                    message: "Recently modified files in \(model.workingDirectory) appear here."
+                )
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(model.files) { file in
+                            Button {
+                                AppHaptics.impact(.light)
+                                Task { await model.openFile(file, using: hostTarget) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    if let badge = file.gitStatusBadge {
+                                        statusBadge(badge)
+                                    } else if file.isImage {
+                                        imageIconBadge
+                                    } else {
+                                        Image(systemName: "doc.text")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 26)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            Text(file.fileName)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+
+                                            if file.isImage && file.gitStatusBadge != nil {
+                                                Image(systemName: "photo")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(palette.accent)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(palette.pillFill(for: palette.accent), in: Capsule())
+                                            }
+                                        }
+
+                                        Text(file.relativePath)
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+
+                                    Spacer(minLength: 6)
+
+                                    if !file.formattedSize.isEmpty {
+                                        Text(file.formattedSize)
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                                        .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(12)
+                }
+                .refreshable {
+                    await model.loadFiles(using: hostTarget)
+                }
+            }
+        }
+    }
+
+    private func fileDetailView(_ file: ArtifactModifiedFile) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    AppHaptics.impact(.light)
+                    model.selectedFile = nil
+                    model.selectedFileContent = nil
+                    model.selectedFileImageData = nil
+                    model.selectedFileImage = nil
+                    model.fileContentError = nil
+                } label: {
+                    Label("Files", systemImage: "chevron.left")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Text(file.relativePath)
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 4)
+
+                if file.isImage {
+                    Button {
+                        if let image = model.selectedFileImage {
+                            copyImage(image, feedback: "Copied image")
+                        }
+                    } label: {
+                        Label("Copy Image", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(palette.accent)
+                    .disabled(model.selectedFileImage == nil)
+                } else {
+                    Button {
+                        if let content = model.selectedFileContent {
+                            copyText(content, feedback: "Copied \(file.fileName)")
+                        }
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(palette.accent)
+                    .disabled(model.selectedFileContent == nil)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+                .overlay(palette.hairline)
+
+            if model.isLoadingFileContent {
+                loadingPlaceholder("Loading \(file.fileName)…")
+            } else if let error = model.fileContentError {
+                errorPlaceholder(title: file.isImage ? "Could Not Load Image" : "Could Not Read File", message: error) {
+                    Task { await model.openFile(file, using: hostTarget) }
+                }
+            } else if let image = model.selectedFileImage {
+                let pixelWidth = Int((image.size.width * image.scale).rounded())
+                let pixelHeight = Int((image.size.height * image.scale).rounded())
+                let byteCount = model.selectedFileImageData?.count ?? file.sizeBytes
+                let sizeLabel = AgentArtifactsHelper.formatByteCount(byteCount)
+
+                ScrollView {
+                    VStack(spacing: 12) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: 420)
+                            .padding(14)
+                            .background(
+                                recessedWellSurface,
+                                in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                                    .strokeBorder(p3.hairlineBorder, lineWidth: 0.75)
+                            )
+
+                        HStack(spacing: 8) {
+                            Label("\(pixelWidth) × \(pixelHeight) px", systemImage: "photo")
+                                .font(.system(.caption, design: .monospaced).weight(.medium))
+                                .foregroundStyle(.secondary)
+
+                            if !sizeLabel.isEmpty {
+                                Text("·")
+                                    .foregroundStyle(.tertiary)
+                                Text(sizeLabel)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                    .padding(12)
+                }
+            } else if let content = model.selectedFileContent {
+                let lines = content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("\(index + 1)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                                    .frame(minWidth: 28, alignment: .trailing)
+
+                                Text(line.isEmpty ? " " : String(line))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 10)
+                        }
+                    }
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+    }
+
+    // MARK: - 4. Preview Tab
+
+    private var previewTabView: some View {
+        Group {
+            if model.isLoadingPreview && model.devServers.isEmpty {
+                loadingPlaceholder("Scanning listening dev servers…")
+            } else if let error = model.previewError, model.devServers.isEmpty {
+                errorPlaceholder(title: "Could Not Scan Ports", message: error) {
+                    Task { await model.loadPreview(using: hostTarget) }
+                }
+            } else if model.devServers.isEmpty {
+                emptyPlaceholder(
+                    symbol: "safari",
+                    title: "No Active Dev Servers",
+                    message: "Listening local dev servers (e.g. Vite :5173, Next.js :3000, FastAPI :8000, preview :4173) auto-appear here when running on \(host.label.isEmpty ? host.hostname : host.label)."
+                )
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(model.devServers) { server in
+                            devServerCard(server)
+                        }
+                    }
+                    .padding(12)
+                }
+                .refreshable {
+                    await model.loadPreview(using: hostTarget)
+                }
+            }
+        }
+    }
+
+    private func devServerCard(_ server: DetectedDevServer) -> some View {
+        let accent = server.isLikelyDevServer ? palette.accent : palette.neutral
+        let isForwarding = forwardingPort == server.port
+
+        return HStack(spacing: 12) {
+            ProSquircleIcon(
+                symbolName: server.isLikelyDevServer ? "safari.fill" : "network",
+                tint: accent,
+                size: .row,
+                emphasis: server.isLikelyDevServer ? .selected : .standard,
+                theme: theme,
+                statusLED: palette.healthy
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(server.processName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(":\(server.port)")
+                        .font(.system(.caption, design: .monospaced).weight(.bold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(palette.pillFill(for: accent), in: Capsule())
+                }
+
+                Text(server.urlString)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                AppHaptics.impact(.light)
+                Task { await openPreview(for: server) }
+            } label: {
+                if isForwarding {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Label("Open Preview", systemImage: "safari")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(palette.accent)
+            .disabled(forwardingPort != nil)
+        }
+        .padding(12)
+        .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+        )
+        .contextMenu {
+            Button("Open Preview", systemImage: "safari") {
+                Task { await openPreview(for: server) }
+            }
+            Button("Copy URL", systemImage: "doc.on.doc") {
+                copyText(server.urlString, feedback: "Copied URL")
+            }
+            Button("Copy SSH Tunnel Command", systemImage: "terminal") {
+                let userPrefix = host.username.isEmpty ? "" : "\(host.username)@"
+                let cmd = "ssh -L \(server.port):127.0.0.1:\(server.port) \(userPrefix)\(host.hostname)"
+                copyText(cmd, feedback: "Copied tunnel command")
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func refreshAll() async {
+        await model.refreshAll(using: hostTarget)
+        if expandedDiffPaths.isEmpty, let firstPath = model.gitSnapshot?.diffs.first?.path {
+            expandedDiffPaths.insert(firstPath)
+        }
+    }
+
+    /// Deep-links to `rawPath` across Diffs (changed git files), Plans, or Files (synthesizing an entry if needed).
+    private func applyFocusFilePath(_ rawPath: String) async {
+        let normalized = AgentArtifactsHelper.normalizeFocusPath(rawPath, workingDirectory: model.workingDirectory)
+        guard !normalized.isEmpty else { return }
+
+        if let matchingDiff = model.gitSnapshot?.diffs.first(where: { $0.path == normalized }) {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                model.selectedTab = .diffs
+                expandedDiffPaths.insert(matchingDiff.path)
+            }
+            focusedDiffScrollTarget = matchingDiff.path
+            return
+        }
+
+        if let matchingChangedFile = model.gitSnapshot?.files.first(where: { $0.path == normalized }) {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                model.selectedTab = .diffs
+                expandedDiffPaths.insert(matchingChangedFile.path)
+            }
+            focusedDiffScrollTarget = matchingChangedFile.path
+            return
+        }
+
+        if let matchingPlan = model.plans.first(where: { $0.relativePath == normalized }) {
+            isEditingPlan = false
+            showPlanSavedBadge = false
+            withAnimation(.easeInOut(duration: 0.16)) {
+                model.selectedTab = .plans
+            }
+            await model.openPlan(matchingPlan, using: hostTarget)
+            return
+        }
+
+        let targetFile = model.files.first(where: { $0.relativePath == normalized })
+            ?? ArtifactModifiedFile(
+                relativePath: normalized,
+                fileName: (normalized as NSString).lastPathComponent,
+                sizeBytes: 0,
+                gitStatusBadge: nil,
+                modifiedEpoch: 0
+            )
+        withAnimation(.easeInOut(duration: 0.16)) {
+            model.selectedTab = .files
+        }
+        await model.openFile(targetFile, using: hostTarget)
+    }
+
+    private func showSavedBadgeBriefly() {
+        showPlanSavedBadge = true
+        planSavedResetTask?.cancel()
+        planSavedResetTask = Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
+            showPlanSavedBadge = false
+        }
+    }
+
+    private func openPreview(for server: DetectedDevServer) async {
+        guard let port16 = UInt16(exactly: server.port), port16 > 0 else { return }
+
+        // If we have an active SSHConnection, create an ephemeral -L tunnel so remote localhost works in-app.
+        if let connection = activeSSHConnection {
+            forwardingPort = server.port
+            defer { forwardingPort = nil }
+            do {
+                let remoteHost = server.address == "::1" ? "::1" : "127.0.0.1"
+                let rule = PortForwardRule(
+                    name: "\(server.processName) :\(server.port)",
+                    localPort: 0,
+                    remoteHost: remoteHost,
+                    remotePort: port16
+                )
+                let active = try await connection.startLocalForward(rule)
+                ownedForwardIDs.insert(active.id)
+                if let url = URL(string: "http://127.0.0.1:\(active.boundLocalPort)") {
+                    presentPreviewURL(url)
+                }
+                return
+            } catch {
+                previewActionError = error.localizedDescription
+                return
+            }
+        }
+
+        // Detached mode (no LiveSession): open directly if localhost or reachable host URL.
+        let isLocalHost = ["127.0.0.1", "localhost", "::1"].contains(host.hostname.lowercased())
+        let targetURLString = isLocalHost ? server.urlString : "http://\(host.hostname):\(server.port)"
+        if let url = URL(string: targetURLString) {
+            presentPreviewURL(url)
+        }
+    }
+
+    private func presentPreviewURL(_ url: URL) {
+        if let onOpenPreviewURL {
+            onOpenPreviewURL(url)
+            return
+        }
+#if targetEnvironment(macCatalyst)
+        openURL(url)
+#else
+        previewTarget = PreviewSheetTarget(url: url)
+#endif
+    }
+
+    private func copyText(_ text: String, feedback: String) {
+        UIPasteboard.general.string = text
+        showCopyBanner(feedback)
+    }
+
+    private func copyImage(_ image: UIImage, feedback: String) {
+        UIPasteboard.general.image = image
+        showCopyBanner(feedback)
+    }
+
+    private func showCopyBanner(_ feedback: String) {
+        AppHaptics.notify(.success)
+        copiedBanner = feedback
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            copiedBanner = nil
+        }
+    }
+
+    private var imageIconBadge: some View {
+        Image(systemName: "photo")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(palette.accent)
+            .frame(minWidth: 24)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+            .background(
+                palette.badgeFill(for: palette.accent),
+                in: RoundedRectangle(cornerRadius: ProDesign.Radius.tagChip, style: .continuous)
+            )
+    }
+
+    // MARK: - Styling Helpers
+
+    private func statusBadge(_ badge: String) -> some View {
+        let tint: Color = switch badge {
+        case "A", "??": palette.healthy
+        case "D": palette.critical
+        case "R": palette.running
+        default: palette.accent
+        }
+
+        return Text(badge)
+            .font(.system(.caption2, design: .monospaced).weight(.bold))
+            .foregroundStyle(tint)
+            .frame(minWidth: 24)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .background(
+                palette.badgeFill(for: tint),
+                in: RoundedRectangle(cornerRadius: ProDesign.Radius.tagChip, style: .continuous)
+            )
+    }
+
+    private func diffLineForeground(for kind: GitDiffLineKind) -> Color {
+        switch kind {
+        case .added: p3.p31Mint
+        case .removed: p3.avionicsVermilion
+        case .hunk: p3.lavenderKeyword
+        case .header: p3.schematicBlue
+        case .context: p3.warmIvory
+        }
+    }
+
+    private func diffLineBackground(for kind: GitDiffLineKind) -> Color {
+        switch kind {
+        case .added: p3.p31Mint.opacity(palette.isDark ? 0.14 : 0.10)
+        case .removed: p3.avionicsVermilion.opacity(palette.isDark ? 0.14 : 0.10)
+        case .hunk: p3.lavenderKeyword.opacity(palette.isDark ? 0.12 : 0.08)
+        case .header: p3.schematicBlue.opacity(palette.isDark ? 0.09 : 0.06)
+        case .context: .clear
+        }
+    }
+
+    private func loadingPlaceholder(_ message: String) -> some View {
+        VStack(spacing: 10) {
+            ProgressView()
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    private func emptyPlaceholder(symbol: String, title: String, message: String) -> some View {
+        ContentUnavailableView {
+            Label(title, systemImage: symbol)
+        } description: {
+            Text(message)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func errorPlaceholder(title: String, message: String, retry: @escaping () -> Void) -> some View {
+        ContentUnavailableView {
+            Label(title, systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(message)
+        } actions: {
+            Button("Retry", action: retry)
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Structured Markdown Renderer
+
+/// Renders Markdown plans with headings, checklists, fenced code blocks, and inline `AttributedString(markdown:)`.
+private struct ArtifactMarkdownRenderer: View {
+    private enum Block: Identifiable {
+        case heading(id: Int, level: Int, text: String)
+        case checklist(id: Int, checked: Bool, text: String)
+        case codeBlock(id: Int, language: String, code: String)
+        case paragraph(id: Int, text: String)
+
+        var id: Int {
+            switch self {
+            case .heading(let id, _, _),
+                 .checklist(let id, _, _),
+                 .codeBlock(let id, _, _),
+                 .paragraph(let id, _):
+                id
+            }
+        }
+    }
+
+    let markdown: String
+    let palette: ProDesign.Palette
+    let cardSurface: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(parsedBlocks) { block in
+                switch block {
+                case .heading(_, let level, let text):
+                    inlineMarkdownText(text)
+                        .font(headingFont(for: level))
+                        .foregroundStyle(.primary)
+                        .padding(.top, level == 1 ? 6 : 4)
+
+                case .checklist(_, let checked, let text):
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: checked ? "checkmark.square.fill" : "square")
+                            .font(.subheadline)
+                            .foregroundStyle(checked ? palette.healthy : .secondary)
+                            .padding(.top, 1)
+
+                        inlineMarkdownText(text)
+                            .font(.subheadline)
+                            .foregroundStyle(checked ? .secondary : .primary)
+                            .strikethrough(checked, color: .secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                case .codeBlock(_, let language, let code):
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !language.isEmpty {
+                            Text(language)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            Text(code)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        P3PhosphorPalette(isDark: palette.isDark).recessedWell,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(P3PhosphorPalette(isDark: palette.isDark).hairlineBorder, lineWidth: 0.75)
+                    )
+
+                case .paragraph(_, let text):
+                    inlineMarkdownText(text)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func headingFont(for level: Int) -> Font {
+        switch level {
+        case 1: .title3.weight(.bold)
+        case 2: .headline.weight(.bold)
+        default: .subheadline.weight(.semibold)
+        }
+    }
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        if let attributed = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attributed)
+        }
+        return Text(raw)
+    }
+
+    private var parsedBlocks: [Block] {
+        let lines = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map(String.init)
+
+        var blocks: [Block] = []
+        var nextID = 0
+        var inCodeFence = false
+        var codeFenceLang = ""
+        var codeLines: [String] = []
+        var paragraphLines: [String] = []
+
+        func flushParagraph() {
+            let joined = paragraphLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            paragraphLines.removeAll()
+            guard !joined.isEmpty else { return }
+            blocks.append(.paragraph(id: nextID, text: joined))
+            nextID += 1
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("```") {
+                if inCodeFence {
+                    blocks.append(.codeBlock(id: nextID, language: codeFenceLang, code: codeLines.joined(separator: "\n")))
+                    nextID += 1
+                    inCodeFence = false
+                    codeFenceLang = ""
+                    codeLines.removeAll()
+                } else {
+                    flushParagraph()
+                    inCodeFence = true
+                    codeFenceLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    codeLines.removeAll()
+                }
+                continue
+            }
+
+            if inCodeFence {
+                codeLines.append(line)
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+
+            if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 3, text: String(trimmed.dropFirst(4))))
+                nextID += 1
+            } else if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 2, text: String(trimmed.dropFirst(3))))
+                nextID += 1
+            } else if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 1, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+            } else if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") {
+                flushParagraph()
+                blocks.append(.checklist(id: nextID, checked: true, text: String(trimmed.dropFirst(6))))
+                nextID += 1
+            } else if trimmed.hasPrefix("- [ ] ") {
+                flushParagraph()
+                blocks.append(.checklist(id: nextID, checked: false, text: String(trimmed.dropFirst(6))))
+                nextID += 1
+            } else {
+                paragraphLines.append(line)
+            }
+        }
+
+        if inCodeFence && !codeLines.isEmpty {
+            blocks.append(.codeBlock(id: nextID, language: codeFenceLang, code: codeLines.joined(separator: "\n")))
+        } else {
+            flushParagraph()
+        }
+
+        return blocks
+    }
+}

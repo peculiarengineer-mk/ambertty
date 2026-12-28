@@ -110,6 +110,156 @@ struct QuickConnectTarget: Equatable, Sendable {
     }
 }
 
+/// Position of a row within a grouped Calm Smoked Carbon section container.
+private enum HostGroupedRowPosition: Sendable, Equatable {
+    case single
+    case first
+    case middle
+    case last
+
+    static func forIndex(_ index: Int, count: Int) -> HostGroupedRowPosition {
+        if count <= 1 { return .single }
+        if index == 0 { return .first }
+        if index == count - 1 { return .last }
+        return .middle
+    }
+}
+
+/// Draws only the exterior edges of a grouped 16pt-radius section container per row so
+/// adjacent rows share a single unbroken 1px border without doubled horizontal seams.
+private struct HostGroupedBorderShape: Shape {
+    let position: HostGroupedRowPosition
+    let cornerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let inset: CGFloat = 0.5
+        let r = max(0, cornerRadius - inset)
+        let minX = rect.minX + inset
+        let maxX = rect.maxX - inset
+        let minY = rect.minY + inset
+        let maxY = rect.maxY - inset
+
+        var path = Path()
+        switch position {
+        case .single:
+            path.addRoundedRect(
+                in: CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY)),
+                cornerSize: CGSize(width: r, height: r),
+                style: .continuous
+            )
+
+        case .first:
+            path.move(to: CGPoint(x: minX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: minX, y: minY + r))
+            path.addArc(
+                center: CGPoint(x: minX + r, y: minY + r),
+                radius: r,
+                startAngle: .degrees(180),
+                endAngle: .degrees(270),
+                clockwise: false
+            )
+            path.addLine(to: CGPoint(x: maxX - r, y: minY))
+            path.addArc(
+                center: CGPoint(x: maxX - r, y: minY + r),
+                radius: r,
+                startAngle: .degrees(270),
+                endAngle: .degrees(0),
+                clockwise: false
+            )
+            path.addLine(to: CGPoint(x: maxX, y: rect.maxY))
+
+        case .middle:
+            path.move(to: CGPoint(x: minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: minX, y: rect.maxY))
+            path.move(to: CGPoint(x: maxX, y: rect.minY))
+            path.addLine(to: CGPoint(x: maxX, y: rect.maxY))
+
+        case .last:
+            path.move(to: CGPoint(x: minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: minX, y: maxY - r))
+            path.addArc(
+                center: CGPoint(x: minX + r, y: maxY - r),
+                radius: r,
+                startAngle: .degrees(180),
+                endAngle: .degrees(90),
+                clockwise: true
+            )
+            path.addLine(to: CGPoint(x: maxX - r, y: maxY))
+            path.addArc(
+                center: CGPoint(x: maxX - r, y: maxY - r),
+                radius: r,
+                startAngle: .degrees(90),
+                endAngle: .degrees(0),
+                clockwise: true
+            )
+            path.addLine(to: CGPoint(x: maxX, y: rect.minY))
+        }
+        return path
+    }
+}
+
+/// Calm Smoked Carbon grouped-container background (`#13161B` fill, 16pt continuous corners, 1px `#242933` border, `#1F242D` inset dividers).
+private struct HostGroupedRowBackground: View {
+    let position: HostGroupedRowPosition
+    let theme: TerminalTheme
+    var dividerLeadingInset: CGFloat = 62
+
+    private let cornerRadius: CGFloat = 16
+
+    private var palette: ProDesign.Palette {
+        ProDesign.Palette(theme: theme)
+    }
+
+    private var fillColor: Color {
+        palette.isDark
+            ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
+            : Color(uiColor: .secondarySystemGroupedBackground)
+    }
+
+    private var borderColor: Color {
+        palette.isDark
+            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+            : palette.borderSubtle
+    }
+
+    private var dividerColor: Color {
+        palette.isDark
+            ? Color(red: 0x1F / 255.0, green: 0x24 / 255.0, blue: 0x2D / 255.0)
+            : palette.hairline
+    }
+
+    private var rowClipShape: UnevenRoundedRectangle {
+        let top: CGFloat = (position == .single || position == .first) ? cornerRadius : 0
+        let bottom: CGFloat = (position == .single || position == .last) ? cornerRadius : 0
+        return UnevenRoundedRectangle(
+            topLeadingRadius: top,
+            bottomLeadingRadius: bottom,
+            bottomTrailingRadius: bottom,
+            topTrailingRadius: top,
+            style: .continuous
+        )
+    }
+
+    var body: some View {
+        ZStack {
+            rowClipShape
+                .fill(fillColor)
+
+            HostGroupedBorderShape(position: position, cornerRadius: cornerRadius)
+                .stroke(borderColor, lineWidth: 1)
+        }
+        .overlay(alignment: .bottom) {
+            if position == .first || position == .middle {
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+                    .padding(.leading, dividerLeadingInset)
+                    .padding(.trailing, 1)
+            }
+        }
+    }
+}
+
 struct HostListView: View {
     @Environment(\.modelContext) private var context
     @Environment(SessionManager.self) private var manager
@@ -120,11 +270,14 @@ struct HostListView: View {
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @Query(sort: \Host.label) private var hosts: [Host]
     @State private var search = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var selectedTag: String?
+    @State private var pinnedHostIDs: Set<UUID> = PinnedHostsStore.loadPinnedIDs()
     @State private var editing: Host?
     @State private var adding = false
     @State private var importingConfig = false
     @State private var agentLaunchHost: Host?
+    @State private var serverPulseHost: Host?
     @State private var showingPaywall = false
     @State private var deletingHost: Host?
     @State private var deleteError: String?
@@ -133,6 +286,8 @@ struct HostListView: View {
     @State private var editingVNC: VNCSavedConnection?
     @State private var deletingVNC: VNCSavedConnection?
     @State private var activeVNCLaunch: ActiveVNCLaunch?
+    @State private var activeSFTPLaunch: ActiveSFTPLaunch?
+    @State private var activePortForwardsLaunch: ActivePortForwardsLaunch?
     @State private var pendingSSHTunnelLaunch: PendingSSHTunnelLaunch?
 
     private enum ActiveVNCLaunch: Identifiable {
@@ -147,10 +302,39 @@ struct HostListView: View {
         }
     }
 
+    private struct ActiveSFTPLaunch: Identifiable {
+        let id = UUID()
+        let connection: SSHConnection
+        let hostID: UUID
+        let hostTitle: String
+    }
+
+    private struct ActivePortForwardsLaunch: Identifiable {
+        let id = UUID()
+        let connection: SSHConnection
+        let hostID: UUID
+        let hostTitle: String
+    }
+
+    private enum PendingConnectDestination {
+        case savedVNC(VNCSavedConnection)
+        case hostVNC
+        case sftp
+        case portForwards
+
+        var navigationTitle: String {
+            switch self {
+            case .savedVNC, .hostVNC: "SSH Tunnel"
+            case .sftp: "Connect for SFTP"
+            case .portForwards: "Connect for Port Forwards"
+            }
+        }
+    }
+
     private struct PendingSSHTunnelLaunch: Identifiable {
         let id = UUID()
         let sshHost: Host
-        let savedVNC: VNCSavedConnection?
+        let destination: PendingConnectDestination
     }
 
     private struct HostSyncSignature: Equatable {
@@ -165,6 +349,24 @@ struct HostListView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+
+    private var titleColor: Color {
+        palette.isDark
+            ? Color(red: 0xF1 / 255.0, green: 0xF5 / 255.0, blue: 0xF9 / 255.0)
+            : .primary
+    }
+
+    private var subtitleColor: Color {
+        palette.isDark
+            ? Color(red: 0x94 / 255.0, green: 0xA3 / 255.0, blue: 0xB8 / 255.0)
+            : .secondary
+    }
+
+    private var ellipsisColor: Color {
+        palette.isDark
+            ? Color(red: 0x64 / 255.0, green: 0x74 / 255.0, blue: 0x8B / 255.0)
+            : .secondary
+    }
 
     private var hostSyncSignature: [HostSyncSignature] {
         hosts.map {
@@ -212,12 +414,19 @@ struct HostListView: View {
         Dictionary(grouping: manager.sessions, by: \.hostID)
     }
 
-    private var connectedHosts: [Host] {
-        filtered.filter { !(sessionsByHost[$0.id] ?? []).isEmpty }
+    private var connectedHostIDSet: Set<UUID> {
+        Set(sessionsByHost.compactMap { key, sessions in
+            sessions.isEmpty ? nil : key
+        })
     }
 
-    private var otherHosts: [Host] {
-        filtered.filter { (sessionsByHost[$0.id] ?? []).isEmpty }
+    private var partitionedHosts: (pinned: [Host], connected: [Host], sshHosts: [Host]) {
+        PinnedHostsStore.partition(
+            filtered,
+            id: \.id,
+            pinnedIDs: pinnedHostIDs,
+            connectedIDs: connectedHostIDSet
+        )
     }
 
     private var hostsByID: [UUID: Host] {
@@ -272,17 +481,26 @@ struct HostListView: View {
                                   let sshConn = live.session as? SSHConnection else {
                                 return
                             }
+                            let title = hostDisplayTitle(for: pending.sshHost)
+                            let hostID = pending.sshHost.id
+                            let destination = pending.destination
                             Task { @MainActor in
                                 try? await Task.sleep(for: .milliseconds(350))
-                                if let savedVNC = pending.savedVNC {
+                                switch destination {
+                                case .savedVNC(let savedVNC):
                                     activeVNCLaunch = .saved(savedVNC, tunnelConnection: sshConn)
-                                } else {
-                                    let title = pending.sshHost.label.isEmpty
-                                        ? pending.sshHost.hostname
-                                        : pending.sshHost.label
-                                    activeVNCLaunch = .hostSession(
-                                        sshConn,
-                                        hostID: pending.sshHost.id,
+                                case .hostVNC:
+                                    activeVNCLaunch = .hostSession(sshConn, hostID: hostID, hostTitle: title)
+                                case .sftp:
+                                    activeSFTPLaunch = ActiveSFTPLaunch(
+                                        connection: sshConn,
+                                        hostID: hostID,
+                                        hostTitle: title
+                                    )
+                                case .portForwards:
+                                    activePortForwardsLaunch = ActivePortForwardsLaunch(
+                                        connection: sshConn,
+                                        hostID: hostID,
                                         hostTitle: title
                                     )
                                 }
@@ -292,7 +510,7 @@ struct HostListView: View {
                             pendingSSHTunnelLaunch = nil
                         }
                     )
-                    .navigationTitle("SSH Tunnel")
+                    .navigationTitle(pending.destination.navigationTitle)
                     .navigationBarTitleDisplayMode(.inline)
                 }
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
@@ -308,6 +526,25 @@ struct HostListView: View {
                     }
                 }
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            }
+            .sheet(item: $activeSFTPLaunch) { launch in
+                SFTPBrowserView(connection: launch.connection, hostTitle: launch.hostTitle)
+                    .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                    .tint(palette.accent)
+            }
+            .sheet(item: $activePortForwardsLaunch) { launch in
+                PortForwardsView(
+                    connection: launch.connection,
+                    hostID: launch.hostID,
+                    hostTitle: launch.hostTitle
+                )
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
+            .sheet(item: $serverPulseHost) { host in
+                ServerPulseSheet(host: host)
+                    .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                    .tint(palette.accent)
             }
             .sheet(item: $agentLaunchHost) { host in
                 LaunchAIAgentSheet(initialHost: host)
@@ -336,7 +573,7 @@ struct HostListView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { host in
-                let name = host.label.isEmpty ? host.hostname : host.label
+                let name = hostDisplayTitle(for: host)
                 Text("Deleting \"\(name)\" will also remove its saved password, port-forward rules, and project presets.")
             }
             .confirmationDialog(
@@ -358,47 +595,93 @@ struct HostListView: View {
     }
 
     private var hostsContent: some View {
-        List {
+        let sections = partitionedHosts
+
+        return List {
             if let target = quickConnectTarget {
-                Section("Quick Connect") {
+                Section {
                     quickConnectRow(for: target)
+                } header: {
+                    calmSectionTitle("QUICK CONNECT")
                 }
+                .listSectionSeparator(.hidden)
             }
 
-            if !connectedHosts.isEmpty {
-                Section("Connected") {
-                    ForEach(connectedHosts) { host in
-                        hostRow(host, liveSessions: sessionsByHost[host.id] ?? [])
+            if !sections.pinned.isEmpty {
+                let items = sections.pinned
+                Section {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, host in
+                        hostRow(
+                            host,
+                            liveSessions: sessionsByHost[host.id] ?? [],
+                            position: HostGroupedRowPosition.forIndex(index, count: items.count)
+                        )
                     }
+                } header: {
+                    calmSectionTitle("PINNED")
                 }
-                if !otherHosts.isEmpty {
-                    Section("Hosts") {
-                        ForEach(otherHosts) { host in
-                            hostRow(host, liveSessions: [])
-                        }
+                .listSectionSeparator(.hidden)
+            }
+
+            if !sections.connected.isEmpty {
+                let items = sections.connected
+                Section {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, host in
+                        hostRow(
+                            host,
+                            liveSessions: sessionsByHost[host.id] ?? [],
+                            position: HostGroupedRowPosition.forIndex(index, count: items.count)
+                        )
                     }
+                } header: {
+                    calmSectionTitle("CONNECTED")
                 }
-            } else if !filtered.isEmpty {
-                Section(filteredVNCConnections.isEmpty ? "" : "SSH Hosts") {
-                    ForEach(filtered) { host in
-                        hostRow(host, liveSessions: [])
+                .listSectionSeparator(.hidden)
+            }
+
+            if !sections.sshHosts.isEmpty {
+                let items = sections.sshHosts
+                Section {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, host in
+                        hostRow(
+                            host,
+                            liveSessions: [],
+                            position: HostGroupedRowPosition.forIndex(index, count: items.count)
+                        )
                     }
+                } header: {
+                    calmSectionTitle("SSH HOSTS")
                 }
+                .listSectionSeparator(.hidden)
             }
 
             if !filteredVNCConnections.isEmpty {
-                Section("VNC Desktops") {
-                    ForEach(filteredVNCConnections) { vnc in
-                        vncRow(vnc)
+                let items = filteredVNCConnections
+                Section {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, vnc in
+                        vncRow(
+                            vnc,
+                            position: HostGroupedRowPosition.forIndex(index, count: items.count)
+                        )
                     }
+                } header: {
+                    calmSectionTitle("VNC DESKTOPS")
                 }
+                .listSectionSeparator(.hidden)
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .background(palette.surfaceCanvas)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if !allTags.isEmpty {
-                tagFilterBar
+            VStack(spacing: 0) {
+                calmSearchBar
+                if !allTags.isEmpty {
+                    tagFilterBar
+                }
             }
+            .background(palette.surfaceCanvas)
         }
         .overlay {
             if quickConnectTarget == nil {
@@ -442,15 +725,8 @@ struct HostListView: View {
                 }
             }
         }
-        .searchable(text: $search, prompt: "Search or ssh user@host")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu("Add", systemImage: "plus") {
-                    Button("Add SSH Host", systemImage: "server.rack") { adding = true }
-                    Button("Add VNC Desktop", systemImage: "display") { addingVNC = true }
-                    Button("Import ~/.ssh/config…", systemImage: "doc.text") { importingConfig = true }
-                }
-            }
+            hostsToolbarContent
         }
         .onChange(of: allTags) { _, tags in
             if let selectedTag, !tags.contains(selectedTag) {
@@ -458,6 +734,7 @@ struct HostListView: View {
             }
         }
         .onAppear {
+            pinnedHostIDs = PinnedHostsStore.loadPinnedIDs()
             WidgetSyncCoordinator.syncHosts(hosts)
             reloadSavedVNCConnections()
         }
@@ -466,17 +743,166 @@ struct HostListView: View {
         }
     }
 
+    @ToolbarContentBuilder
+    private var hostsToolbarContent: some ToolbarContent {
+        if #available(iOS 26.0, macCatalyst 26.0, *) {
+            ToolbarItem(placement: .topBarTrailing) {
+                trailingToolbarControls
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                trailingToolbarControls
+            }
+        }
+    }
+
+    private var trailingToolbarControls: some View {
+        HStack(spacing: 8) {
+            Button {
+                AppHaptics.impact(.light)
+                NotificationCenter.default.post(
+                    name: Notification.Name("TermAppPresentGlobalQuickSwitcher"),
+                    object: nil
+                )
+            } label: {
+                toolbarCircleIcon(
+                    systemName: "command",
+                    fontSize: 13.5,
+                    foreground: palette.isDark
+                        ? Color(red: 0xCB / 255.0, green: 0xD5 / 255.0, blue: 0xE1 / 255.0)
+                        : .primary
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Quick Switcher")
+
+            Menu {
+                Button("Add SSH Host", systemImage: "server.rack") { adding = true }
+                Button("Add VNC Desktop", systemImage: "display") { addingVNC = true }
+                Button("Import ~/.ssh/config…", systemImage: "doc.text") { importingConfig = true }
+            } label: {
+                toolbarCircleIcon(
+                    systemName: "plus",
+                    fontSize: 15,
+                    foreground: titleColor
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Add")
+        }
+    }
+
+    private func toolbarCircleIcon(
+        systemName: String,
+        fontSize: CGFloat,
+        foreground: Color
+    ) -> some View {
+        let fillColor: Color = palette.isDark
+            ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
+            : Color(uiColor: .secondarySystemGroupedBackground)
+        let borderColor: Color = palette.isDark
+            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+            : palette.borderSubtle
+
+        return Image(systemName: systemName)
+            .font(.system(size: fontSize, weight: .semibold))
+            .foregroundStyle(foreground)
+            .frame(width: 34, height: 34)
+            .background(fillColor, in: Circle())
+            .overlay(
+                Circle()
+                    .strokeBorder(borderColor, lineWidth: 1)
+            )
+            .contentShape(Circle())
+    }
+
+    private var calmSearchBar: some View {
+        let borderColor: Color = isSearchFocused
+            ? palette.proBrandAmber.opacity(0.65)
+            : (palette.isDark
+                ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+                : palette.borderSubtle)
+        let fillColor: Color = palette.isDark
+            ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
+            : palette.inputFill
+        let iconColor: Color = palette.isDark
+            ? Color(red: 0x94 / 255.0, green: 0xA3 / 255.0, blue: 0xB8 / 255.0).opacity(0.8)
+            : .secondary
+
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
+
+            TextField("Search or ssh user@host", text: $search)
+                .font(.subheadline)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .focused($isSearchFocused)
+                .submitLabel(quickConnectTarget != nil ? .go : .search)
+                .onSubmit {
+                    if let target = quickConnectTarget {
+                        launchQuickConnect(target)
+                    } else {
+                        isSearchFocused = false
+                    }
+                }
+
+            if !search.isEmpty {
+                Button {
+                    AppHaptics.impact(.light)
+                    search = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(fillColor, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, allTags.isEmpty ? 10 : 4)
+        .background(palette.surfaceCanvas)
+    }
+
+    private func launchQuickConnect(_ target: QuickConnectTarget) {
+        AppHaptics.impact(.light)
+        let ephemeral = Host(
+            label: target.host,
+            hostname: target.host,
+            port: target.port,
+            username: target.user,
+            authMethod: "password"
+        )
+        connectHost?(ephemeral)
+    }
+
+    private func calmSectionTitle(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .tracking(0.6)
+            .foregroundStyle(
+                palette.isDark
+                    ? Color(red: 0x8B / 255.0, green: 0x95 / 255.0, blue: 0xA5 / 255.0)
+                    : .secondary
+            )
+            .textCase(nil)
+    }
+
     private func quickConnectRow(for target: QuickConnectTarget) -> some View {
         Button {
-            AppHaptics.impact(.light)
-            let ephemeral = Host(
-                label: target.host,
-                hostname: target.host,
-                port: target.port,
-                username: target.user,
-                authMethod: "password"
-            )
-            connectHost?(ephemeral)
+            launchQuickConnect(target)
         } label: {
             HStack(spacing: 12) {
                 ProSquircleIcon(
@@ -488,12 +914,13 @@ struct HostListView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Connect to \(target.display)")
-                        .font(.headline)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(titleColor)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
 
                     Text("Ad-hoc SSH session")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(subtitleColor)
                 }
 
                 Spacer(minLength: 8)
@@ -503,10 +930,23 @@ struct HostListView: View {
                     .foregroundStyle(palette.proBrandAmber)
                     .accessibilityHidden(true)
             }
-            .padding(.vertical, 4)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(minHeight: 58)
+            .background(
+                HostGroupedRowBackground(
+                    position: .single,
+                    theme: theme,
+                    dividerLeadingInset: 62
+                )
+            )
             .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .foregroundStyle(.primary)
+        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 
     private var tagFilterBar: some View {
@@ -527,9 +967,11 @@ struct HostListView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
             }
-            Divider()
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(height: 0.5)
         }
-        .background(.bar)
+        .background(palette.surfaceCanvas)
     }
 
     private func tagPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -554,84 +996,115 @@ struct HostListView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func hostRow(_ host: Host, liveSessions: [LiveSession]) -> some View {
+    private func hostRow(
+        _ host: Host,
+        liveSessions: [LiveSession],
+        position: HostGroupedRowPosition
+    ) -> some View {
         let tags = normalizedTags(for: host)
         let status = aggregateStatus(for: liveSessions)
         let activityState = prioritizedAgentActivityState(for: liveSessions)
+        let hostDisplayName = hostDisplayTitle(for: host)
+        let isPinned = pinnedHostIDs.contains(host.id)
 
-        return Button {
-            AppHaptics.impact(.light)
-            if let existing = liveSessions.first(where: { $0.connectionStatus == .connected }) ?? liveSessions.first {
-                openSessionTab(existing.id)
-            } else {
-                connectHost?(host)
-            }
-        } label: {
-            HStack(spacing: 12) {
-                HostEnvironmentIcon(host: host)
+        return HStack(spacing: 6) {
+            Button {
+                AppHaptics.impact(.light)
+                if let existing = liveSessions.first(where: { $0.connectionStatus == .connected }) ?? liveSessions.first {
+                    openSessionTab(existing.id)
+                } else {
+                    connectHost?(host)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    HostEnvironmentIcon(host: host)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(host.label.isEmpty ? host.hostname : host.label)
-                            .font(.headline)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(hostDisplayName)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(titleColor)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                                .truncationMode(.tail)
 
-                        if activityState != .idle {
-                            AgentActivityBadge(state: activityState)
-                                .fixedSize()
+                            if isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.proBrandAmber.opacity(0.92))
+                                    .rotationEffect(.degrees(45))
+                                    .accessibilityLabel("Pinned")
+                            }
+
+                            if activityState != .idle {
+                                AgentActivityBadge(state: activityState)
+                                    .fixedSize()
+                            }
+                        }
+
+                        hostSubtitleLine(for: host, tags: tags)
+                            .foregroundStyle(subtitleColor)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                            .truncationMode(.tail)
+
+                        if dynamicTypeSize.isAccessibilitySize, let status {
+                            statusIndicator(status: status, sessions: liveSessions)
+                                .padding(.top, 2)
                         }
                     }
 
-                    Text(connectionSubtitle(for: host))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    Spacer(minLength: 6)
 
-                    Text(metadataLine(for: host, tags: tags))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-
-                    if dynamicTypeSize.isAccessibilitySize, let status {
-                        statusIndicator(status: status, sessions: liveSessions, showChevron: false)
-                            .padding(.top, 2)
+                    if let status, !dynamicTypeSize.isAccessibilitySize {
+                        statusIndicator(status: status, sessions: liveSessions)
                     }
                 }
-
-                Spacer(minLength: 8)
-
-                if let status {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                    } else {
-                        statusIndicator(status: status, sessions: liveSessions, showChevron: true)
-                    }
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
+
+            Menu {
+                hostMenuActions(for: host, isPinned: isPinned, includeNewSession: false)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ellipsisColor)
+                    .frame(width: 32, height: 32)
+                    .frame(minWidth: 38, minHeight: ProDesign.Layout.minTapTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Actions for \(hostDisplayName)")
         }
-        .foregroundStyle(.primary)
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 9)
+        .frame(minHeight: 58)
+        .background(
+            HostGroupedRowBackground(
+                position: position,
+                theme: theme,
+                dividerLeadingInset: 62
+            )
+        )
+        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
         .contextMenu {
-            Button("New Session", systemImage: "plus.rectangle.on.rectangle") {
-                AppHaptics.impact(.light)
-                connectHost?(host)
-            }
-            Button("Launch AI Agent…", systemImage: "sparkles") {
-                AppHaptics.impact(.light)
-                openAIAgentLauncher(for: host)
-            }
-            Button("Screen (VNC)", systemImage: "display") {
-                AppHaptics.impact(.light)
-                openVNC(for: host)
-            }
-            Button("Edit", systemImage: "pencil") { editing = host }
-            Button("Delete", systemImage: "trash", role: .destructive) { deletingHost = host }
+            hostMenuActions(for: host, isPinned: isPinned, includeNewSession: true)
         }
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            Button {
+                togglePin(for: host)
+            } label: {
+                Label(
+                    isPinned ? "Unpin" : "Pin",
+                    systemImage: isPinned ? "pin.slash.fill" : "pin.fill"
+                )
+            }
+            .tint(palette.proBrandAmber)
+
             Button {
                 AppHaptics.impact(.light)
                 connectHost?(host)
@@ -646,12 +1119,88 @@ struct HostListView: View {
             } label: {
                 Label("AI Agent", systemImage: "sparkles")
             }
-            .tint(palette.proBrandAmber)
+            .tint(.indigo)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) { deletingHost = host } label: { Label("Delete", systemImage: "trash") }
             Button { editing = host } label: { Label("Edit", systemImage: "pencil") }.tint(.blue)
         }
+    }
+
+    @ViewBuilder
+    private func hostMenuActions(for host: Host, isPinned: Bool, includeNewSession: Bool) -> some View {
+        if includeNewSession {
+            Button("New Session", systemImage: "plus.rectangle.on.rectangle") {
+                AppHaptics.impact(.light)
+                connectHost?(host)
+            }
+        }
+
+        Button(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash" : "pin") {
+            togglePin(for: host)
+        }
+
+        Divider()
+
+        Button("Browse Files (SFTP)", systemImage: "folder") {
+            AppHaptics.impact(.light)
+            openSFTP(for: host)
+        }
+
+        Button("Port Forwards", systemImage: "arrow.left.arrow.right") {
+            AppHaptics.impact(.light)
+            openPortForwards(for: host)
+        }
+
+        Button("Server Pulse", systemImage: "waveform.path.ecg") {
+            AppHaptics.impact(.light)
+            serverPulseHost = host
+        }
+
+        Divider()
+
+        Button("Launch AI Agent", systemImage: "sparkles") {
+            AppHaptics.impact(.light)
+            openAIAgentLauncher(for: host)
+        }
+
+        Button("Open VNC Screen", systemImage: "display") {
+            AppHaptics.impact(.light)
+            openVNC(for: host)
+        }
+
+        Divider()
+
+        Button("Edit", systemImage: "pencil") {
+            editing = host
+        }
+
+        Button("Delete", systemImage: "trash", role: .destructive) {
+            deletingHost = host
+        }
+    }
+
+    private func hostSubtitleLine(for host: Host, tags: [String]) -> Text {
+        let endpoint = connectionSubtitle(for: host)
+        let metadata = compactMetadata(for: host, tags: tags)
+        if metadata.isEmpty {
+            return Text(endpoint)
+                .font(.system(.caption, design: .monospaced))
+        }
+        return Text(endpoint)
+            .font(.system(.caption, design: .monospaced))
+            + Text(" · \(metadata)")
+            .font(.caption)
+    }
+
+    private func compactMetadata(for host: Host, tags: [String]) -> String {
+        var parts = [authBadgeLabel(for: host.authMethod)]
+        if let primaryTag = tags.first {
+            parts.append(primaryTag)
+        } else if host.tmuxCommand != nil {
+            parts.append("tmux")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func prioritizedAgentActivityState(for sessions: [LiveSession]) -> AgentActivityState {
@@ -672,21 +1221,18 @@ struct HostListView: View {
 
     private func statusIndicator(
         status: LiveSession.ConnectionStatus,
-        sessions: [LiveSession],
-        showChevron: Bool
+        sessions: [LiveSession]
     ) -> some View {
-        HStack(spacing: 6) {
-            ConnectionStatusDot(status: status, size: 7, glow: true)
+        HStack(spacing: 5) {
+            ConnectionStatusDot(
+                status: status,
+                size: 7,
+                glow: status != .disconnected
+            )
             Text(statusLabel(for: status, sessions: sessions))
-                .font(.caption.weight(.medium))
+                .font(.caption.monospacedDigit().weight(.medium))
                 .foregroundStyle(statusColor(for: status))
                 .fixedSize()
-            if showChevron {
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
         }
     }
 
@@ -709,21 +1255,12 @@ struct HostListView: View {
         switch status {
         case .connected:
             let connectedCount = sessions.count(where: { $0.connectionStatus == .connected })
-            return connectedCount <= 1 ? "Connected" : "\(connectedCount) connected"
+            return connectedCount <= 1 ? "Connected" : "\(connectedCount) live"
         case .reconnecting:
             return "Reconnecting"
         case .disconnected:
-            return "Disconnected"
+            return "Offline"
         }
-    }
-
-    private func metadataLine(for host: Host, tags: [String]) -> String {
-        var parts = [authBadgeLabel(for: host.authMethod)]
-        if host.tmuxCommand != nil {
-            parts.append("tmux")
-        }
-        parts.append(contentsOf: tags.prefix(2))
-        return parts.joined(separator: " · ")
     }
 
     private func normalizedTags(for host: Host) -> [String] {
@@ -736,6 +1273,11 @@ struct HostListView: View {
             }
         }
         return result
+    }
+
+    private func hostDisplayTitle(for host: Host) -> String {
+        let trimmed = host.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? host.hostname : trimmed
     }
 
     private func connectionSubtitle(for host: Host) -> String {
@@ -753,6 +1295,13 @@ struct HostListView: View {
         }
     }
 
+    private func togglePin(for host: Host) {
+        AppHaptics.impact(.light)
+        withAnimation(.easeInOut(duration: 0.18)) {
+            pinnedHostIDs = PinnedHostsStore.togglePin(for: host.id)
+        }
+    }
+
     private func openAIAgentLauncher(for host: Host) {
         if proStore.isProUnlocked {
             agentLaunchHost = host
@@ -761,78 +1310,138 @@ struct HostListView: View {
         }
     }
 
+    private func openSFTP(for host: Host) {
+        guard proStore.isProUnlocked else {
+            showingPaywall = true
+            return
+        }
+
+        if let existingConn = activeSSHConnection(for: host.id) {
+            activeSFTPLaunch = ActiveSFTPLaunch(
+                connection: existingConn,
+                hostID: host.id,
+                hostTitle: hostDisplayTitle(for: host)
+            )
+            return
+        }
+
+        pendingSSHTunnelLaunch = PendingSSHTunnelLaunch(sshHost: host, destination: .sftp)
+    }
+
+    private func openPortForwards(for host: Host) {
+        guard proStore.isProUnlocked else {
+            showingPaywall = true
+            return
+        }
+
+        if let existingConn = activeSSHConnection(for: host.id) {
+            activePortForwardsLaunch = ActivePortForwardsLaunch(
+                connection: existingConn,
+                hostID: host.id,
+                hostTitle: hostDisplayTitle(for: host)
+            )
+            return
+        }
+
+        pendingSSHTunnelLaunch = PendingSSHTunnelLaunch(sshHost: host, destination: .portForwards)
+    }
+
     private func reloadSavedVNCConnections() {
         savedVNCConnections = VNCSavedConnectionStore.loadAll()
     }
 
-    private func vncRow(_ vnc: VNCSavedConnection) -> some View {
+    private func vncRow(
+        _ vnc: VNCSavedConnection,
+        position: HostGroupedRowPosition
+    ) -> some View {
         let tunnelHost = vnc.sshTunnelHostID.flatMap { hostsByID[$0] }
-        let badgeText: String
-        let badgeTint: Color
+        let routeLabel: String
         if let tunnelID = vnc.sshTunnelHostID {
             if let tunnelHost {
-                let name = tunnelHost.label.isEmpty ? tunnelHost.hostname : tunnelHost.label
-                badgeText = "via \(name)"
-                badgeTint = palette.healthy
+                routeLabel = "via \(hostDisplayTitle(for: tunnelHost))"
             } else {
                 _ = tunnelID
-                badgeText = "SSH host missing"
-                badgeTint = palette.warning
+                routeLabel = "SSH host missing"
             }
         } else {
-            badgeText = "Direct"
-            badgeTint = palette.proBrandAmber
+            routeLabel = "Direct"
         }
+        let viewOnlySuffix = vnc.viewOnly ? " · View-Only" : ""
 
-        return Button {
-            AppHaptics.impact(.light)
-            openVNC(vnc)
-        } label: {
-            HStack(spacing: 12) {
-                ProSquircleIcon(
-                    symbolName: "display",
-                    tint: palette.proBrandAmber,
-                    size: .row,
-                    theme: theme
-                )
+        return HStack(spacing: 6) {
+            Button {
+                AppHaptics.impact(.light)
+                openVNC(vnc)
+            } label: {
+                HStack(spacing: 12) {
+                    ProSquircleIcon(
+                        symbolName: "display",
+                        tint: palette.proBrandAmber,
+                        size: .row,
+                        theme: theme
+                    )
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(vnc.displayTitle)
-                        .font(.headline)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(vnc.displayTitle)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(titleColor)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
 
-                    Text(vnc.endpointSummary)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-
-                    HStack(spacing: 6) {
-                        Text(badgeText)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(badgeTint)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(palette.pillFill(for: badgeTint), in: Capsule())
-
-                        if vnc.viewOnly {
-                            Text("View-Only")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
+                        (
+                            Text(vnc.endpointSummary)
+                                .font(.system(.caption, design: .monospaced))
+                            + Text(" · \(routeLabel)\(viewOnlySuffix)")
+                                .font(.caption)
+                        )
+                        .foregroundStyle(subtitleColor)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                     }
+
+                    Spacer(minLength: 6)
                 }
-
-                Spacer(minLength: 8)
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
+
+            Menu {
+                Button("Connect", systemImage: "play.fill") {
+                    AppHaptics.impact(.light)
+                    openVNC(vnc)
+                }
+                Divider()
+                Button("Edit", systemImage: "pencil") {
+                    editingVNC = vnc
+                }
+                Button("Delete", systemImage: "trash", role: .destructive) {
+                    deletingVNC = vnc
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ellipsisColor)
+                    .frame(width: 32, height: 32)
+                    .frame(minWidth: 38, minHeight: ProDesign.Layout.minTapTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Actions for \(vnc.displayTitle)")
         }
-        .foregroundStyle(.primary)
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 9)
+        .frame(minHeight: 58)
+        .background(
+            HostGroupedRowBackground(
+                position: position,
+                theme: theme,
+                dividerLeadingInset: 62
+            )
+        )
+        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
         .contextMenu {
             Button("Connect", systemImage: "play.fill") {
                 AppHaptics.impact(.light)
@@ -890,7 +1499,10 @@ struct HostListView: View {
             return
         }
 
-        pendingSSHTunnelLaunch = PendingSSHTunnelLaunch(sshHost: tunnelHost, savedVNC: vnc)
+        pendingSSHTunnelLaunch = PendingSSHTunnelLaunch(
+            sshHost: tunnelHost,
+            destination: .savedVNC(vnc)
+        )
     }
 
     private func openVNC(for host: Host) {
@@ -900,12 +1512,18 @@ struct HostListView: View {
         }
 
         if let existingConn = activeSSHConnection(for: host.id) {
-            let title = host.label.isEmpty ? host.hostname : host.label
-            activeVNCLaunch = .hostSession(existingConn, hostID: host.id, hostTitle: title)
+            activeVNCLaunch = .hostSession(
+                existingConn,
+                hostID: host.id,
+                hostTitle: hostDisplayTitle(for: host)
+            )
             return
         }
 
-        pendingSSHTunnelLaunch = PendingSSHTunnelLaunch(sshHost: host, savedVNC: nil)
+        pendingSSHTunnelLaunch = PendingSSHTunnelLaunch(
+            sshHost: host,
+            destination: .hostVNC
+        )
     }
 
     private func activeSSHConnection(for hostID: UUID) -> SSHConnection? {
@@ -937,6 +1555,7 @@ struct HostListView: View {
         for sessionID in matchingSessionIDs {
             manager.close(sessionID)
         }
+        pinnedHostIDs = PinnedHostsStore.remove(hostID: hostID)
         PortForwardStore.deleteAll(for: hostID)
         HostProjectStore.deleteAll(for: hostID)
         AISessionCacheStore.removeAll(for: hostID, defaults: manager.cacheDefaults)

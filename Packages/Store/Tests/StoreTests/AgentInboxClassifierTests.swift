@@ -61,7 +61,10 @@ final class AgentInboxClassifierTests: XCTestCase {
         let result = AgentInboxClassifier.classify(paneOutput: pane, detectedCommand: "claude")
         XCTAssertEqual(result.status, .working)
         XCTAssertNil(result.blockedPrompt)
-        XCTAssertEqual(result.previewLines, ["⠹ Thinking…", "esc to interrupt"])
+        XCTAssertEqual(
+            result.previewLines,
+            ["● Read(Packages/Store/Sources/Store/Agents/TMuxSessionHelper.swift)"]
+        )
     }
 
     func testClassifyClaudeCodeActiveToolCallWithoutTrailingPromptIsWorking() {
@@ -86,7 +89,13 @@ final class AgentInboxClassifierTests: XCTestCase {
         let result = AgentInboxClassifier.classify(paneOutput: pane, detectedCommand: "claude")
         XCTAssertEqual(result.status, .done)
         XCTAssertNil(result.blockedPrompt)
-        XCTAssertEqual(result.previewLines, ["All tests passed.", "❯"])
+        XCTAssertEqual(
+            result.previewLines,
+            [
+                "● Edit(Packages/Store/Sources/Store/Agents/AgentInboxClassifier.swift)",
+                "All tests passed.",
+            ]
+        )
     }
 
     // MARK: - Antigravity (agy), Codex, Aider, OpenCode
@@ -222,6 +231,138 @@ final class AgentInboxClassifierTests: XCTestCase {
         XCTAssertTrue(result.previewLines[0].hasSuffix("…"))
     }
 
+    // MARK: - Trust Prompts, CLI Status Footers, and Working Cues
+
+    func testClassifyAntigravityWorkspaceTrustPromptIsBlocked() {
+        let trustPane = """
+        Do you trust the contents of this project?
+        > Yes, I trust this folder
+        No, exit
+        ↑/↓ Navigate · enter Confirm
+        auto · Gemini 4 Neon · medium
+        """
+
+        let withCmd = AgentInboxClassifier.classify(paneOutput: trustPane, detectedCommand: "agy")
+        XCTAssertEqual(withCmd.status, .blocked)
+        XCTAssertEqual(withCmd.blockedPrompt, "Do you trust the contents of this project?")
+
+        let withoutCmd = AgentInboxClassifier.classify(paneOutput: trustPane, detectedCommand: nil)
+        XCTAssertEqual(withoutCmd.status, .blocked)
+        XCTAssertEqual(withoutCmd.blockedPrompt, "Do you trust the contents of this project?")
+
+        // Unnumbered cursor choice without navigation footer still classifies as .blocked.
+        let unnumberedChoice = """
+        This action requires permission
+        ❯ Yes, continue
+        No
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: unnumberedChoice, detectedCommand: "claude").status,
+            .blocked
+        )
+
+        // Interactive menu hints classify as .blocked.
+        let interactiveMenu = """
+        Select an option
+        Use arrow keys · enter to select
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: interactiveMenu, detectedCommand: "codex").status,
+            .blocked
+        )
+    }
+
+    func testClassifyReadyPromptWithCLIStatusFootersIsDoneNotIdle() {
+        let claudeReady = """
+        Updated AgentInboxClassifier.swift and verified tests.
+        ❯
+        ? for shortcuts
+        shift+tab to cycle
+        auto · Gemini 4 Neon · medium
+        """
+        let claudeResult = AgentInboxClassifier.classify(paneOutput: claudeReady, detectedCommand: "claude")
+        XCTAssertEqual(claudeResult.status, .done)
+        XCTAssertNil(claudeResult.blockedPrompt)
+
+        let agyReady = """
+        All checks passed.
+        >
+        ? for shortcuts
+        shift+tab to cycle
+        auto · Gemini 4 Neon · medium
+        """
+        let agyResult = AgentInboxClassifier.classify(paneOutput: agyReady, detectedCommand: "agy")
+        XCTAssertEqual(agyResult.status, .done)
+        XCTAssertNil(agyResult.blockedPrompt)
+
+        // Even with detectedCommand == nil and extra Claude mode/context footers, ready prompt is .done.
+        let claudeFootersNoCmd = """
+        Refactored parser.
+        ❯
+        ⏵⏵ bypass permissions on (shift+tab to cycle)
+        Context left until auto-compact: 42%
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: claudeFootersNoCmd, detectedCommand: nil).status,
+            .done
+        )
+
+        // Codex › prompt followed by plan/accept-edits footers is .done.
+        let codexReady = """
+        Finished editing files.
+        ›
+        accept edits on
+        plan mode on
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: codexReady, detectedCommand: "codex").status,
+            .done
+        )
+    }
+
+    func testClassifyActiveWorkingSpinnerWithCLIStatusFootersIsWorkingNotIdle() {
+        let workingWithFooters = """
+        ⠋ Thinking... (4s)
+        ? for shortcuts
+        shift+tab to cycle
+        auto · Gemini 4 Neon · medium
+        """
+        let result = AgentInboxClassifier.classify(paneOutput: workingWithFooters, detectedCommand: "agy")
+        XCTAssertEqual(result.status, .working)
+        XCTAssertNil(result.blockedPrompt)
+
+        // Elapsed timer alongside a non-braille working symbol + footers -> .working.
+        let elapsedTimerPane = """
+        ✻ Boondoggling… (1m 5s)
+        ? for shortcuts
+        Context left until auto-compact: 68%
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: elapsedTimerPane, detectedCommand: "claude").status,
+            .working
+        )
+
+        // ctrl+c to interrupt, streaming, and thought for cues -> .working.
+        let interruptPane = """
+        Streaming response...
+        ctrl+c to interrupt
+        auto · Gemini 4 Neon · high
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: interruptPane, detectedCommand: "codex").status,
+            .working
+        )
+
+        let thoughtForPane = """
+        ✻ Thought for 12s
+        ? for shortcuts
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: thoughtForPane, detectedCommand: "claude").status,
+            .working
+        )
+    }
+
     // MARK: - TMuxSessionHelper List + Peek
 
     func testListAndPeekSessionsCommandStructure() throws {
@@ -235,10 +376,12 @@ final class AgentInboxClassifierTests: XCTestCase {
         XCTAssertTrue(cmd.contains(TMuxSessionHelper.peekSessionBeginMarker))
         XCTAssertTrue(cmd.contains(TMuxSessionHelper.peekSessionEndMarker))
         XCTAssertTrue(cmd.contains("#{window_panes}"))
+        XCTAssertTrue(cmd.contains("#{pane_title}"))
         XCTAssertTrue(cmd.contains("capture-pane"))
         XCTAssertTrue(cmd.contains("-S -20"))
+        XCTAssertTrue(cmd.contains("tmux capture-pane -t \"=${_name}:\" -p -S -20"))
         XCTAssertTrue(cmd.contains("tmux -S \"$sock\" list-sessions -F"))
-        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" capture-pane -t \"=$_name\" -p -S -20"))
+        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" capture-pane -t \"=${_name}:\" -p -S -20"))
         XCTAssertTrue(cmd.contains("${TMPDIR:-/tmp}"))
         XCTAssertTrue(cmd.contains("${TMUX_TMPDIR:-}"))
         XCTAssertTrue(cmd.contains("DARWIN_USER_TEMP_DIR"))
@@ -246,7 +389,8 @@ final class AgentInboxClassifierTests: XCTestCase {
 
         let clampedCmd = TMuxSessionHelper.listAndPeekSessionsCommand(captureLines: 0)
         XCTAssertTrue(clampedCmd.contains("-S -1"))
-        XCTAssertTrue(clampedCmd.contains("tmux -S \"$sock\" capture-pane -t \"=$_name\" -p -S -1"))
+        XCTAssertTrue(clampedCmd.contains("tmux capture-pane -t \"=${_name}:\" -p -S -1"))
+        XCTAssertTrue(clampedCmd.contains("tmux -S \"$sock\" capture-pane -t \"=${_name}:\" -p -S -1"))
 
         #if os(macOS)
         for shellPath in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
@@ -465,13 +609,15 @@ final class AgentInboxClassifierTests: XCTestCase {
         )
 
         XCTAssertTrue(cmd.hasPrefix("sh -c '"))
-        XCTAssertTrue(cmd.contains("tmux has-session -t \"$target\""))
-        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" has-session -t \"$target\""))
-        XCTAssertTrue(cmd.contains("tmux send-keys -t \"$target\" -l -- \"$text\" && tmux send-keys -t \"$target\" Enter"))
-        XCTAssertTrue(cmd.contains("tmux -S \"$sock\" send-keys -t \"$target\" -l -- \"$text\" && tmux -S \"$sock\" send-keys -t \"$target\" Enter"))
+        XCTAssertTrue(cmd.contains("_find_pane()"))
+        XCTAssertTrue(cmd.contains("if _find_pane; then"))
+        XCTAssertTrue(cmd.contains("if _find_pane -S \"$sock\"; then"))
+        XCTAssertTrue(cmd.contains("printf \"%s\" \"$text\" | tmux load-buffer -b _termapp_paste - && tmux paste-buffer -p -d -b _termapp_paste -t \"$_pid\" && { sleep 0.05 2>/dev/null || true; } && tmux send-keys -t \"$_pid\" Enter"))
+        XCTAssertTrue(cmd.contains("printf \"%s\" \"$text\" | tmux -S \"$sock\" load-buffer -b _termapp_paste - && tmux -S \"$sock\" paste-buffer -p -d -b _termapp_paste -t \"$_pid\" && { sleep 0.05 2>/dev/null || true; } && tmux -S \"$sock\" send-keys -t \"$_pid\" Enter"))
+        XCTAssertTrue(cmd.contains("printf \"session not found: %s\\n\" \"$name\" >&2; exit 1"))
         XCTAssertTrue(cmd.contains("${TMPDIR:-/tmp}"))
         XCTAssertTrue(cmd.contains("DARWIN_USER_TEMP_DIR"))
-        XCTAssertTrue(cmd.hasSuffix(" _ '=termapp-ai-claude-app' 'it'\\''s $(rm -rf /); echo `id` | cat\nnext'"))
+        XCTAssertTrue(cmd.hasSuffix(" _ 'termapp-ai-claude-app' 'it'\\''s $(rm -rf /); echo `id` | cat\nnext'"))
 
         let noEnter = TMuxSessionHelper.sendKeysCommand(
             sessionName: "my'session",
@@ -479,9 +625,9 @@ final class AgentInboxClassifierTests: XCTestCase {
             pressEnter: false
         )
         XCTAssertTrue(noEnter.hasPrefix("sh -c '"))
-        XCTAssertTrue(noEnter.contains("tmux send-keys -t \"$target\" -l -- \"$text\""))
-        XCTAssertTrue(noEnter.contains("tmux -S \"$sock\" send-keys -t \"$target\" -l -- \"$text\""))
-        XCTAssertTrue(noEnter.hasSuffix(" _ '=my'\\''session' 'y'"))
+        XCTAssertTrue(noEnter.contains("tmux send-keys -t \"$_pid\" -l -- \"$text\""))
+        XCTAssertTrue(noEnter.contains("tmux -S \"$sock\" send-keys -t \"$_pid\" -l -- \"$text\""))
+        XCTAssertTrue(noEnter.hasSuffix(" _ 'my'\\''session' 'y'"))
         XCTAssertFalse(noEnter.contains("Enter"))
 
         #if os(macOS)
@@ -503,14 +649,16 @@ final class AgentInboxClassifierTests: XCTestCase {
         XCTAssertFalse(ctrlC.contains("\n"))
         XCTAssertFalse(ctrlC.contains("\r"))
         XCTAssertTrue(ctrlC.hasPrefix("sh -c '"))
-        XCTAssertTrue(ctrlC.contains("tmux has-session -t \"$target\""))
-        XCTAssertTrue(ctrlC.contains("tmux -S \"$sock\" has-session -t \"$target\""))
-        XCTAssertTrue(ctrlC.contains("tmux send-keys -t \"$target\" \"$key\""))
-        XCTAssertTrue(ctrlC.contains("tmux -S \"$sock\" send-keys -t \"$target\" \"$key\""))
-        XCTAssertTrue(ctrlC.hasSuffix(" _ '=work' 'C-c'"))
+        XCTAssertTrue(ctrlC.contains("_find_pane()"))
+        XCTAssertTrue(ctrlC.contains("if _find_pane; then"))
+        XCTAssertTrue(ctrlC.contains("if _find_pane -S \"$sock\"; then"))
+        XCTAssertTrue(ctrlC.contains("tmux send-keys -t \"$_pid\" \"$key\""))
+        XCTAssertTrue(ctrlC.contains("tmux -S \"$sock\" send-keys -t \"$_pid\" \"$key\""))
+        XCTAssertTrue(ctrlC.contains("printf \"session not found: %s\\n\" \"$name\" >&2; exit 1"))
+        XCTAssertTrue(ctrlC.hasSuffix(" _ 'work' 'C-c'"))
 
         let esc = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: "work", key: "Escape\n;rm")
-        XCTAssertTrue(esc.hasSuffix(" _ '=work' 'Escape;rm'"))
+        XCTAssertTrue(esc.hasSuffix(" _ 'work' 'Escape;rm'"))
         XCTAssertFalse(esc.contains("\n"))
 
         #if os(macOS)
@@ -576,5 +724,508 @@ final class AgentInboxClassifierTests: XCTestCase {
         XCTAssertEqual(decoded, enriched)
         XCTAssertEqual(decoded.lastInboxStatus, .blocked)
         XCTAssertEqual(decoded.previewSnippet, "Do you want to proceed?\n❯ 1. Yes")
+    }
+
+    // MARK: - Smart Agent Detection
+
+    func testDetectAgentSlug() {
+        // 1. Exact command match (built-in, extra, and custom knownCommands)
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "work",
+                detectedCommand: "claude",
+                paneTitle: nil,
+                paneOutput: ""
+            ),
+            "claude"
+        )
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "work",
+                detectedCommand: "/opt/homebrew/bin/goose",
+                paneTitle: nil,
+                paneOutput: ""
+            ),
+            "goose"
+        )
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "work",
+                detectedCommand: "my-custom-ai",
+                paneTitle: nil,
+                paneOutput: "",
+                knownCommands: ["my-custom-ai": "custom-ai"]
+            ),
+            "custom-ai"
+        )
+
+        // 2. Pane title match when process is node/bun
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "dev-lab",
+                detectedCommand: "node",
+                paneTitle: "✳ Claude Code",
+                paneOutput: ""
+            ),
+            "claude"
+        )
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "dev-lab",
+                detectedCommand: "node",
+                paneTitle: "agy — repo",
+                paneOutput: ""
+            ),
+            "agy"
+        )
+        // Word boundary for "agy" token avoids false positives like "strategy"
+        XCTAssertNil(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "docs",
+                detectedCommand: "vim",
+                paneTitle: "strategy.md",
+                paneOutput: "Q1 strategy notes"
+            )
+        )
+
+        // 3. Semver process name (e.g. Claude Code "2.1.45") + output or Claude title
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "main",
+                detectedCommand: "2.1.45",
+                paneTitle: nil,
+                paneOutput: "\u{1B}[1mClaude Code\u{1B}[0m v2.1.45\n❯ "
+            ),
+            "claude"
+        )
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "main",
+                detectedCommand: "2.1.45",
+                paneTitle: nil,
+                paneOutput: "❯ Working on tests"
+            ),
+            "claude"
+        )
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "main",
+                detectedCommand: "2.1.45",
+                paneTitle: "✳ repo",
+                paneOutput: ""
+            ),
+            "claude"
+        )
+
+        // 4. ANSI-stripped pane output signature match (e.g. python3 running Aider)
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "refactor",
+                detectedCommand: "python3",
+                paneTitle: "python3",
+                paneOutput: "\u{1B}[32mAider v0.82.0\u{1B}[0m\nModel: sonnet\n/architect "
+            ),
+            "aider"
+        )
+
+        // 5. Session name token match (e.g. bash in "codex-work" or "antigravity_lab")
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "codex-work",
+                detectedCommand: "bash",
+                paneTitle: "bash",
+                paneOutput: "$ "
+            ),
+            "codex"
+        )
+        XCTAssertEqual(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "antigravity_lab",
+                detectedCommand: "zsh",
+                paneTitle: nil,
+                paneOutput: "% "
+            ),
+            "agy"
+        )
+
+        // 6. Plain shell / non-AI sessions return nil
+        XCTAssertNil(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "dev-shell",
+                detectedCommand: "zsh",
+                paneTitle: "user@dev-lab: ~/projects",
+                paneOutput: "user@dev-lab ~/projects % ls -la\nREADME.md"
+            )
+        )
+        XCTAssertNil(
+            AgentInboxClassifier.detectAgentSlug(
+                sessionName: "monitor",
+                detectedCommand: "htop",
+                paneTitle: "htop",
+                paneOutput: "CPU 12.3% Mem 4.2G/16G"
+            )
+        )
+    }
+
+    // MARK: - Pinned Input Prompt & Active Working Detection
+
+    func testClassifyStrongWorkingSignalsAbovePinnedInputPromptAreWorking() {
+        let spinnerAboveBarePrompt = """
+        ● Read(App/Agents/AgentRemoteControlView.swift)
+        ⠹ Thinking…
+        esc to interrupt
+        ────────────────────────────────────────
+        ❯
+        ? for shortcuts
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: spinnerAboveBarePrompt, detectedCommand: "claude").status,
+            .working
+        )
+
+        let churningAbovePlaceholderPrompt = """
+        ✻ Churning…
+        ────────────────────────────────────────
+        ❯ Type a message...
+        shift+tab to cycle
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: churningAbovePlaceholderPrompt, detectedCommand: "claude").status,
+            .working
+        )
+
+        let brewingWithCancelHintAbovePrompt = """
+        ✶ Brewing…
+        esc to cancel
+        ❯ Ask anything...
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: brewingWithCancelHintAbovePrompt, detectedCommand: "claude").status,
+            .working
+        )
+
+        let circleSpinnerAboveCodexPrompt = """
+        ◐ Running command
+        ctrl+c to stop
+        ›
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: circleSpinnerAboveCodexPrompt, detectedCommand: "codex").status,
+            .working
+        )
+    }
+
+    func testClassifyAntigravityWorkingWithPinnedPromptAndFooterIsWorking() {
+        let agyWorkingPane = """
+        ▸ ReadFile(Packages/Store/Sources/Store/Agents/AgentInboxClassifier.swift)
+        Thinking...
+        ────────────────────────────────────────
+        >
+        auto · Gemini 4 Neon · medium
+        """
+        let result = AgentInboxClassifier.classify(paneOutput: agyWorkingPane, detectedCommand: "agy")
+        XCTAssertEqual(result.status, .working)
+        XCTAssertNil(result.blockedPrompt)
+    }
+
+    func testClassifyInProgressToolCallAbovePinnedPromptIsWorking() {
+        let toolAbovePinnedPrompt = """
+        ● RunCommand(swift test --package-path Packages/Store)
+        ⎿ running
+        ❯
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: toolAbovePinnedPrompt, detectedCommand: "claude").status,
+            .working
+        )
+
+        let bareToolAbovePinnedPrompt = """
+        ▸ SearchFiles(AgentInboxClassifier)
+        ›
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: bareToolAbovePinnedPrompt, detectedCommand: "codex").status,
+            .working
+        )
+    }
+
+    func testClassifyFinishedAgentAtPinnedPromptWithoutActiveWorkingSignalIsDone() {
+        let finishedAfterThought = """
+        ✻ Thought for 12s
+        I updated the classifier and all unit tests are passing.
+        ────────────────────────────────────────
+        ❯
+        ? for shortcuts
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: finishedAfterThought, detectedCommand: "claude").status,
+            .done
+        )
+
+        let idleAtPlaceholderPrompt = """
+        Let me know what you'd like to work on next.
+        ❯ Type a message...
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: idleAtPlaceholderPrompt, detectedCommand: "claude").status,
+            .done
+        )
+    }
+
+    // MARK: - Trailing Questions & Approval Prompts Above Pinned Input Box
+
+    func testClassifyConversationalQuestionAbovePinnedPromptIsBlocked() {
+        let pane = """
+        I finished updating the worker config.
+        Want me to run npm install and deploy it to Cloudflare now?
+        ❯
+        auto · Gemini 4 Neon · medium
+        """
+        let result = AgentInboxClassifier.classify(paneOutput: pane, detectedCommand: "agy")
+        XCTAssertEqual(result.status, .blocked)
+        XCTAssertEqual(
+            result.blockedPrompt,
+            "Want me to run npm install and deploy it to Cloudflare now?"
+        )
+
+        let directQuestion = """
+        Should I commit and push these changes?
+        ❯ Type a message...
+        """
+        let directResult = AgentInboxClassifier.classify(paneOutput: directQuestion, detectedCommand: "claude")
+        XCTAssertEqual(directResult.status, .blocked)
+        XCTAssertEqual(directResult.blockedPrompt, "Should I commit and push these changes?")
+    }
+
+    func testClassifyNumberedQuestionMenuAbovePinnedPromptIsBlocked() {
+        let numberedQuestion = """
+        Which database driver should we configure?
+        1. PostgreSQL
+        2. SQLite
+        ❯
+        """
+        let result = AgentInboxClassifier.classify(paneOutput: numberedQuestion, detectedCommand: "claude")
+        XCTAssertEqual(result.status, .blocked)
+        XCTAssertEqual(result.blockedPrompt, "Which database driver should we configure?")
+
+        let choiceCueMenu = """
+        If you'd like me to work on this, let me know which direction you want:
+        1. Option A
+        2. Option B
+        ❯
+        """
+        let cueResult = AgentInboxClassifier.classify(paneOutput: choiceCueMenu, detectedCommand: "codex")
+        XCTAssertEqual(cueResult.status, .blocked)
+        XCTAssertEqual(
+            cueResult.blockedPrompt,
+            "If you'd like me to work on this, let me know which direction you want:"
+        )
+    }
+
+    func testClassifyApprovalPromptAbovePinnedPromptIsBlockedAndSupersededWhenFinished() {
+        let approvalAbovePinned = """
+        Do you want to proceed?
+        ❯ 1. Yes
+          2. Yes, allow for this session
+          3. No
+        ❯
+        """
+        let blocked = AgentInboxClassifier.classify(paneOutput: approvalAbovePinned, detectedCommand: "claude")
+        XCTAssertEqual(blocked.status, .blocked)
+        XCTAssertEqual(blocked.blockedPrompt, "Do you want to proceed?")
+
+        let supersededByReply = """
+        Do you want to proceed? [y/N]
+        y
+        Updated the layout and verified all tests pass.
+        ❯
+        """
+        let done = AgentInboxClassifier.classify(paneOutput: supersededByReply, detectedCommand: "claude")
+        XCTAssertEqual(done.status, .done)
+        XCTAssertNil(done.blockedPrompt)
+    }
+
+    func testClassifyStatementAndCodeOrURLWithQuestionMarkAbovePinnedPromptRemainDone() {
+        let statementPane = """
+        Updated the layout and verified all tests pass.
+        ❯
+        """
+        let statementResult = AgentInboxClassifier.classify(paneOutput: statementPane, detectedCommand: "claude")
+        XCTAssertEqual(statementResult.status, .done)
+        XCTAssertNil(statementResult.blockedPrompt)
+
+        let urlPane = """
+        Fetched https://example.com/api?v=1
+        ❯
+        """
+        let urlResult = AgentInboxClassifier.classify(paneOutput: urlPane, detectedCommand: "claude")
+        XCTAssertEqual(urlResult.status, .done)
+        XCTAssertNil(urlResult.blockedPrompt)
+
+        let swiftOptionalPane = """
+        let x: String?
+        ❯
+        """
+        let swiftResult = AgentInboxClassifier.classify(paneOutput: swiftOptionalPane, detectedCommand: "claude")
+        XCTAssertEqual(swiftResult.status, .done)
+        XCTAssertNil(swiftResult.blockedPrompt)
+
+        let ternaryPane = """
+        let value = isReady ? a : b
+        ❯
+        """
+        let ternaryResult = AgentInboxClassifier.classify(paneOutput: ternaryPane, detectedCommand: "claude")
+        XCTAssertEqual(ternaryResult.status, .done)
+        XCTAssertNil(ternaryResult.blockedPrompt)
+    }
+
+    // MARK: - Smart 2-Line Conversation Preview
+
+    func testSmartPreviewFiltersPromptInterruptHintAndFooterWhileStayingWorking() {
+        let pane = """
+        Updated DNS records and verified Cloudflare Worker deployment.
+        Running final health checks on example.com...
+        >
+        esc to cancel...
+        auto · Gemini 4 Neon · medium
+        """
+
+        let result = AgentInboxClassifier.classify(paneOutput: pane, detectedCommand: "agy")
+        XCTAssertEqual(result.status, .working)
+        XCTAssertNil(result.blockedPrompt)
+        XCTAssertEqual(
+            result.previewLines,
+            [
+                "Updated DNS records and verified Cloudflare Worker deployment.",
+                "Running final health checks on example.com...",
+            ]
+        )
+    }
+
+    func testSmartPreviewFiltersThinkingFillerBarePromptsAndHints() {
+        let pane = """
+        Implemented smart preview filtering in AgentInboxClassifier.
+        Verified all StoreTests pass on iOS Simulator.
+        ▾ Thought for 5s, 402 tokens
+        ✻ Churning…
+        ⠋ Thinking...
+        claude>
+        ctrl+c to interrupt
+        ? for shortcuts
+        shift+tab to cycle
+        """
+
+        let result = AgentInboxClassifier.classify(paneOutput: pane, detectedCommand: "claude")
+        XCTAssertEqual(
+            result.previewLines,
+            [
+                "Implemented smart preview filtering in AgentInboxClassifier.",
+                "Verified all StoreTests pass on iOS Simulator.",
+            ]
+        )
+    }
+
+    func testSmartPreviewFallsBackWhenOnlySpinnerOrChromeLinesExist() {
+        let spinnerOnlyPane = """
+        ⠋ Thinking...
+        """
+        let spinnerResult = AgentInboxClassifier.classify(paneOutput: spinnerOnlyPane, detectedCommand: "agy")
+        XCTAssertEqual(spinnerResult.status, .working)
+        XCTAssertEqual(spinnerResult.previewLines, ["⠋ Thinking..."])
+
+        let spinnerWithChromePane = """
+        ⠋ Thinking...
+        >
+        esc to cancel...
+        """
+        let spinnerWithChromeResult = AgentInboxClassifier.classify(
+            paneOutput: spinnerWithChromePane,
+            detectedCommand: "agy"
+        )
+        XCTAssertEqual(spinnerWithChromeResult.status, .working)
+        XCTAssertEqual(spinnerWithChromeResult.previewLines, ["⠋ Thinking..."])
+
+        let barePromptOnlyPane = """
+        >
+        """
+        let barePromptResult = AgentInboxClassifier.classify(paneOutput: barePromptOnlyPane, detectedCommand: "agy")
+        XCTAssertEqual(barePromptResult.status, .done)
+        XCTAssertEqual(barePromptResult.previewLines, [">"])
+    }
+
+    // MARK: - 8-Dot Braille Spinners, Bare Elapsed Timers & Hollow-Circle Tool Indicators
+
+    func testClassifyAntigravityEightDotBrailleRunningAndThinkingWithPinnedPromptAreWorking() {
+        let runningCommandPane = """
+        ○ Bash(./target/debug/market-worker)
+        ⣿ Running command... 7s  └ Tip: Press ctrl+g to open an external editor for long prompts.
+        ────────────────────────────────────────
+        >
+        auto · Gemini Neon · medium
+        """
+        let runningResult = AgentInboxClassifier.classify(paneOutput: runningCommandPane, detectedCommand: "agy")
+        XCTAssertEqual(runningResult.status, .working)
+        XCTAssertNil(runningResult.blockedPrompt)
+
+        let thinkingPane = """
+        ⣿ Thinking... 4s
+        ────────────────────────────────────────
+        >
+        auto · Gemini Neon · medium
+        """
+        let thinkingResult = AgentInboxClassifier.classify(paneOutput: thinkingPane, detectedCommand: "agy")
+        XCTAssertEqual(thinkingResult.status, .working)
+        XCTAssertNil(thinkingResult.blockedPrompt)
+
+        let workingTimerPane = """
+        ⣾ Working... 1m 12s
+        >
+        auto · Gemini Neon · medium
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: workingTimerPane, detectedCommand: "agy").status,
+            .working
+        )
+
+        // Bare elapsed timer without a leading spinner glyph still classifies as .working.
+        let bareTimerPane = """
+        Building project 12s
+        >
+        auto · Gemini Neon · medium
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: bareTimerPane, detectedCommand: "agy").status,
+            .working
+        )
+    }
+
+    func testClassifyHollowCircleInProgressToolIndicatorsAreWorking() {
+        let hollowBashPane = """
+        Starting market maker binary.
+        ○ Bash(./target/debug/market-worker)
+        >
+        auto · Gemini Neon · medium
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: hollowBashPane, detectedCommand: "agy").status,
+            .working
+        )
+
+        let hollowEditPane = """
+        ○ Edit(src/strategy/orderbook.rs)
+        >
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: hollowEditPane, detectedCommand: "agy").status,
+            .working
+        )
+
+        let hollowReadPane = """
+        ○ Read(Cargo.toml)
+        """
+        XCTAssertEqual(
+            AgentInboxClassifier.classify(paneOutput: hollowReadPane, detectedCommand: "agy").status,
+            .working
+        )
     }
 }

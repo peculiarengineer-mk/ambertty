@@ -1,3 +1,4 @@
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
 import ActivityKit
 import Foundation
 
@@ -18,3 +19,4 @@ struct AgentActivityAttributes: ActivityAttributes, Sendable {
     var projectName: String
     var sessionName: String
 }
+#endif

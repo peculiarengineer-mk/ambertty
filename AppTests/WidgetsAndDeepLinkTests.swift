@@ -187,6 +187,7 @@ final class WidgetsAndDeepLinkTests: XCTestCase {
 
     // MARK: - AgentActivityAttributes & LiveActivityManager Helpers
 
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
     func testAgentLiveActivityAttributeAndStateMapping() throws {
         let hostID = UUID()
         let stub = WidgetStubSession()
@@ -238,6 +239,7 @@ final class WidgetsAndDeepLinkTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AgentActivityAttributes.ContentState.self, from: encoded)
         XCTAssertEqual(decoded, approvalState)
     }
+#endif
 
     // MARK: - App Intents
 

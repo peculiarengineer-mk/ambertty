@@ -339,14 +339,56 @@ final class SessionPersistenceTests: XCTestCase {
         let cachedNames = Set(AISessionCacheStore.load(defaults: defaults).filter { $0.hostID == hostID }.map(\.sessionName))
         XCTAssertEqual(cachedNames, ["termapp-ai-claude-term-app", "termapp-ai-claude-term-app-2"])
     }
+
+    func testSessionManagerCloseRemovesSessionImmediatelyAndDisconnectsCleanly() async {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+
+        let manager = SessionManager(cacheDefaults: defaults)
+        var sessionsChangedCount = 0
+        manager.onSessionsChanged = { sessionsChangedCount += 1 }
+
+        let closeCalled = expectation(description: "Underlying SSH session close() called")
+        let stub = StubSession(onClose: { closeCalled.fulfill() })
+        let live = manager.open(
+            hostID: UUID(),
+            title: "Prod Box",
+            session: stub,
+            bridge: SessionBridge(session: stub)
+        )
+
+        XCTAssertEqual(manager.sessions.count, 1)
+        XCTAssertEqual(manager.session(id: live.id)?.id, live.id)
+        XCTAssertEqual(sessionsChangedCount, 1)
+
+        manager.close(live.id)
+
+        // Removal and state notification happen synchronously.
+        XCTAssertTrue(manager.sessions.isEmpty)
+        XCTAssertNil(manager.session(id: live.id))
+        XCTAssertEqual(sessionsChangedCount, 2)
+
+        // Closing again is a safe no-op.
+        manager.close(live.id)
+        XCTAssertEqual(sessionsChangedCount, 2)
+
+        await fulfillment(of: [closeCalled], timeout: 2.0)
+    }
 }
 
 private final class StubSession: Session, @unchecked Sendable {
     let output: AsyncStream<Data> = AsyncStream { _ in }
     let state: AsyncStream<SessionState> = AsyncStream { _ in }
+    private let onClose: (@Sendable () -> Void)?
+
+    init(onClose: (@Sendable () -> Void)? = nil) {
+        self.onClose = onClose
+    }
 
     func connect(verifyHostKey: @Sendable (HostKey) async -> HostKeyDecision) async throws {}
     func write(_ data: Data) async throws {}
     func resize(cols: Int, rows: Int) async throws {}
-    func close() async {}
+    func close() async {
+        onClose?()
+    }
 }

@@ -39,9 +39,11 @@ struct HostEditorView: View {
     var onSaved: (() -> Void)? = nil
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @Query(sort: \Host.label) private var allHosts: [Host]
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
+    @State private var bonjourBrowser = BonjourServiceBrowser(kind: .ssh)
     @State private var label = ""
     @State private var hostname = ""
     @State private var port = "22"
@@ -148,6 +150,10 @@ struct HostEditorView: View {
 
     var body: some View {
         Form {
+            if host == nil {
+                localNetworkSection
+            }
+
             Section {
                 TextField("Label", text: $label)
                     .focused($focusedField, equals: .label)
@@ -376,6 +382,147 @@ struct HostEditorView: View {
             guard !didLoad else { return }
             didLoad = true
             load()
+        }
+        .onDisappear {
+            bonjourBrowser.stop()
+        }
+    }
+
+    @ViewBuilder
+    private var localNetworkSection: some View {
+        Section {
+            if bonjourBrowser.status == .idle
+                || (bonjourBrowser.status == .stopped && bonjourBrowser.discoveredHosts.isEmpty) {
+                Button {
+                    AppHaptics.impact(.light)
+                    bonjourBrowser.start()
+                } label: {
+                    Label("Discover Nearby SSH Hosts", systemImage: "dot.radiowaves.left.and.right")
+                }
+            } else {
+                if bonjourBrowser.isScanning {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(
+                            bonjourBrowser.discoveredHosts.isEmpty
+                                ? "Scanning local network for SSH servers…"
+                                : "Scanning local network…"
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Stop") {
+                            AppHaptics.impact(.light)
+                            bonjourBrowser.stop()
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .buttonStyle(.borderless)
+                    }
+                } else if bonjourBrowser.status == .permissionDenied {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(
+                            "Local Network access is turned off for AmberTTY.",
+                            systemImage: "wifi.exclamationmark"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(url)
+                            }
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                } else if case .failed(let message) = bonjourBrowser.status {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button("Scan Local Network") {
+                            AppHaptics.impact(.light)
+                            bonjourBrowser.start()
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                }
+
+                ForEach(bonjourBrowser.discoveredHosts) { discovered in
+                    let isSelected = trimmedHost.caseInsensitiveCompare(discovered.suggestedHostname) == .orderedSame
+                        && portValue == Int(discovered.port)
+                    Button {
+                        applyDiscoveredHost(discovered)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ProSquircleIcon(
+                                symbolName: "desktopcomputer",
+                                tint: isSelected ? palette.healthy : palette.accent,
+                                size: .compact,
+                                theme: theme
+                            )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(discovered.serviceName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(discovered.port == 22 ? discovered.suggestedHostname : discovered.endpointSummary)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(palette.healthy)
+                            } else {
+                                Text("Fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(theme.accentColor)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if bonjourBrowser.status == .stopped && !bonjourBrowser.discoveredHosts.isEmpty {
+                    Button {
+                        AppHaptics.impact(.light)
+                        bonjourBrowser.start()
+                    } label: {
+                        Label("Scan Local Network", systemImage: "arrow.clockwise")
+                            .font(.subheadline)
+                    }
+                }
+            }
+        } header: {
+            Text("Local Network")
+        } footer: {
+            if bonjourBrowser.status == .idle {
+                Text("Finds Macs and Linux servers advertising SSH (_ssh._tcp) on your Wi-Fi or LAN.")
+            }
+        }
+    }
+
+    nonisolated static func prefilledFields(
+        from discovered: DiscoveredLANHost
+    ) -> (label: String, hostname: String, port: String) {
+        (
+            label: discovered.serviceName,
+            hostname: discovered.suggestedHostname,
+            port: String(discovered.port)
+        )
+    }
+
+    private func applyDiscoveredHost(_ discovered: DiscoveredLANHost) {
+        let fields = Self.prefilledFields(from: discovered)
+        label = fields.label
+        hostname = fields.hostname
+        port = fields.port
+        AppHaptics.impact(.light)
+        if trimmedUser.isEmpty {
+            focusedField = .user
         }
     }
 

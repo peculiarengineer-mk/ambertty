@@ -44,8 +44,13 @@ public actor VNCClient {
     private var receiveTask: Task<Void, Never>?
     private var framebuffer = VNCFramebuffer(width: 0, height: 0)
     private var desktopName: String = ""
+    private var supportsExtendedDesktopSize = false
+    private var remoteScreens: [RFBScreen] = []
 
     public private(set) var state: VNCClientState = .disconnected
+
+    /// Whether the connected VNC server advertised `ExtendedDesktopSize` (`-308`) support.
+    public var supportsRemoteResize: Bool { supportsExtendedDesktopSize }
 
     public init() {
         var continuation: AsyncStream<VNCClientEvent>.Continuation!
@@ -104,6 +109,8 @@ public actor VNCClient {
         connection?.cancel()
         connection = nil
         framebuffer.resetStreams()
+        supportsExtendedDesktopSize = false
+        remoteScreens = []
 
         updateState(.connecting)
 
@@ -153,6 +160,7 @@ public actor VNCClient {
                 .copyRect,
                 .raw,
                 .desktopSize,
+                .extendedDesktopSize,
             ]))
 
             updateState(.connected(desktopName: name, width: width, height: height))
@@ -202,6 +210,30 @@ public actor VNCClient {
         try? await conn.send(RFBClientMessage.clientCutText(text))
     }
 
+    /// Requests a remote framebuffer resize via RFB `SetDesktopSize` (message type `251`).
+    /// No-op unless connected and the server advertised `ExtendedDesktopSize` (`-308`).
+    public func requestDesktopSize(width: Int, height: Int) async {
+        guard let conn = connection, case .connected = state, supportsExtendedDesktopSize else { return }
+        let clampedW = min(max(width, 320), 7680) & ~1
+        let clampedH = min(max(height, 320), 7680) & ~1
+        let targetW = UInt16(clamping: clampedW)
+        let targetH = UInt16(clamping: clampedH)
+        let existingPrimary = remoteScreens.first
+        let primaryScreen = RFBScreen(
+            id: existingPrimary?.id ?? 1,
+            x: 0,
+            y: 0,
+            width: targetW,
+            height: targetH,
+            flags: existingPrimary?.flags ?? 0
+        )
+        try? await conn.send(RFBClientMessage.setDesktopSize(
+            width: targetW,
+            height: targetH,
+            screens: [primaryScreen]
+        ))
+    }
+
     /// Requests a full (non-incremental) framebuffer refresh from the server.
     public func requestFullRefresh() async {
         guard let conn = connection, case .connected = state else { return }
@@ -224,6 +256,8 @@ public actor VNCClient {
         connection?.cancel()
         connection = nil
         framebuffer.resetStreams()
+        supportsExtendedDesktopSize = false
+        remoteScreens = []
         if state != .disconnected {
             updateState(.disconnected)
         }
@@ -426,6 +460,28 @@ public actor VNCClient {
                 framebuffer.resize(width: rw, height: rh)
                 resized = true
                 updateState(.connected(desktopName: desktopName, width: rw, height: rh))
+
+            case .extendedDesktopSize:
+                // 1 byte number-of-screens + 3 pad bytes
+                let extHeader = try await conn.readExact(4)
+                let numberOfScreens = Int(extHeader[0])
+                var decodedScreens: [RFBScreen] = []
+                if numberOfScreens > 0 {
+                    let screensData = try await conn.readExact(numberOfScreens * 16)
+                    decodedScreens.reserveCapacity(numberOfScreens)
+                    for i in 0..<numberOfScreens {
+                        let start = i * 16
+                        let slice = screensData.subdata(in: start..<(start + 16))
+                        decodedScreens.append(try RFBScreen.decode(from: slice))
+                    }
+                }
+                supportsExtendedDesktopSize = true
+                remoteScreens = decodedScreens
+                if rw > 0 && rh > 0 {
+                    framebuffer.resize(width: rw, height: rh)
+                    resized = true
+                    updateState(.connected(desktopName: desktopName, width: rw, height: rh))
+                }
             }
         }
 

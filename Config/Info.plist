@@ -4,10 +4,21 @@
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>AmberTTY</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>AmberTTY connects to SSH servers and development machines on your local network.</string>
+	<string>AmberTTY discovers nearby SSH servers and VNC desktops on your local network so you can connect without typing IP addresses.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_ssh._tcp</string>
+		<string>_rfb._tcp</string>
+	</array>
 	<key>NSFaceIDUsageDescription</key>
 	<string>AmberTTY uses Face ID to lock access to your SSH sessions and keys.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>AmberTTY uses on-device speech recognition to dictate prompts to your AI coding agents.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AmberTTY uses the microphone for hands-free voice-to-prompt dictation.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>UIApplicationSceneManifest</key>
@@ -20,7 +31,10 @@
 		<string>remote-notification</string>
 	</array>
 	<key>UILaunchScreen</key>
-	<dict/>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

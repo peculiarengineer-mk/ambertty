@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Store",
-    platforms: [.iOS(.v18)],
+    platforms: [.iOS(.v18), .macCatalyst(.v18)],
     products: [.library(name: "Store", targets: ["Store"])],
     dependencies: [.package(path: "../SSHKit")],
     targets: [

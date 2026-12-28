@@ -154,4 +154,10 @@ final class SessionBridge: TerminalIO {
         inputObserver?(bytes)
     }
     func resized(cols: Int, rows: Int) { outbound.yield(.resize(cols: cols, rows: rows)) }
+
+    /// Snapshot of recent terminal output retained in the replay buffer.
+    func bufferedOutputText() -> String {
+        let snapshot = state.withLock { $0.buffer }
+        return String(decoding: snapshot, as: UTF8.self)
+    }
 }

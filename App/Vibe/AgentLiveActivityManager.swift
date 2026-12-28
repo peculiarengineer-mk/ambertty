@@ -1,4 +1,6 @@
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
 import ActivityKit
+#endif
 import Foundation
 import os
 import Store
@@ -8,6 +10,7 @@ import Store
 final class AgentLiveActivityManager {
     static let shared = AgentLiveActivityManager()
 
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
     private static let logger = Logger(subsystem: "com.peculiarengineer.termapp", category: "live-activity")
     private static let minimumUpdateInterval: TimeInterval = 0.75
     private static let urgentUpdateInterval: TimeInterval = 0.25
@@ -16,8 +19,11 @@ final class AgentLiveActivityManager {
     private var lastUpdateTimestamp: [UUID: Date] = [:]
     private var pendingContentState: [UUID: AgentActivityAttributes.ContentState] = [:]
     private var pendingUpdateTasks: [UUID: Task<Void, Never>] = [:]
+#endif
 
     private init() {}
+
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
 
     /// Starts a new Live Activity for `live` or schedules a debounced update if one already exists.
     func startOrUpdate(for live: LiveSession) {
@@ -174,27 +180,6 @@ final class AgentLiveActivityManager {
         )
     }
 
-    static func resolveHostLabel(title: String, agentName: String) -> String {
-        let agentPrefix = "\(agentName) · "
-        let raw: String
-        if title.hasPrefix(agentPrefix) {
-            raw = String(title.dropFirst(agentPrefix.count))
-        } else {
-            raw = title
-        }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "Host" : trimmed
-    }
-
-    static func resolveProjectName(from context: AIAgentLaunchContext) -> String {
-        let isManaged = context.sessionName.hasPrefix(TMuxSessionHelper.sessionPrefix)
-        let trimmedDir = context.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !isManaged && (trimmedDir.isEmpty || trimmedDir == "~" || trimmedDir == "~/") {
-            return context.sessionName
-        }
-        return TMuxSessionHelper.projectSlug(from: context.workingDirectory)
-    }
-
     // MARK: - Private Helpers
 
     private func activeActivity(for sessionID: UUID) -> Activity<AgentActivityAttributes>? {
@@ -266,5 +251,33 @@ final class AgentLiveActivityManager {
         for activity in Activity<AgentActivityAttributes>.activities where !liveIDs.contains(activity.attributes.sessionID) {
             await activity.end(nil, dismissalPolicy: .immediate)
         }
+    }
+#else
+    func startOrUpdate(for live: LiveSession) {}
+    func end(sessionID: UUID) {}
+    func endStaleActivities(keeping liveIDs: Set<UUID>) {}
+#endif
+
+    // MARK: - Shared Formatting Helpers
+
+    static func resolveHostLabel(title: String, agentName: String) -> String {
+        let agentPrefix = "\(agentName) · "
+        let raw: String
+        if title.hasPrefix(agentPrefix) {
+            raw = String(title.dropFirst(agentPrefix.count))
+        } else {
+            raw = title
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Host" : trimmed
+    }
+
+    static func resolveProjectName(from context: AIAgentLaunchContext) -> String {
+        let isManaged = context.sessionName.hasPrefix(TMuxSessionHelper.sessionPrefix)
+        let trimmedDir = context.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isManaged && (trimmedDir.isEmpty || trimmedDir == "~" || trimmedDir == "~/") {
+            return context.sessionName
+        }
+        return TMuxSessionHelper.projectSlug(from: context.workingDirectory)
     }
 }

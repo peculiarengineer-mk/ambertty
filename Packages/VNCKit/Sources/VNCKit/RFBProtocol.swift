@@ -267,13 +267,58 @@ public struct RFBServerInit: Sendable, Equatable {
     }
 }
 
-/// Supported RFB rectangle encodings and pseudo-encodings per RFC 6143 §7.7.
+/// Supported RFB rectangle encodings and pseudo-encodings per RFC 6143 §7.7 & ExtendedDesktopSize.
 public enum RFBEncoding: Int32, Sendable, Equatable {
     case raw = 0
     case copyRect = 1
     case zlib = 6
     case zrle = 16
     case desktopSize = -223
+    case extendedDesktopSize = -308
+}
+
+/// RFB screen descriptor (16 bytes) used by ExtendedDesktopSize (-308) and SetDesktopSize (251).
+public struct RFBScreen: Sendable, Equatable {
+    public let id: UInt32
+    public let x: UInt16
+    public let y: UInt16
+    public let width: UInt16
+    public let height: UInt16
+    public let flags: UInt32
+
+    public init(id: UInt32, x: UInt16, y: UInt16, width: UInt16, height: UInt16, flags: UInt32) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.flags = flags
+    }
+
+    /// Encodes this screen entry into its 16-byte big-endian RFB wire representation.
+    public func encode() -> Data {
+        var data = Data(capacity: 16)
+        data.appendBigEndian(id)
+        data.appendBigEndian(x)
+        data.appendBigEndian(y)
+        data.appendBigEndian(width)
+        data.appendBigEndian(height)
+        data.appendBigEndian(flags)
+        return data
+    }
+
+    /// Decodes a 16-byte big-endian RFB screen entry.
+    public static func decode(from data: Data) throws -> RFBScreen {
+        guard data.count >= 16 else { throw RFBError.invalidRectangleHeader }
+        return RFBScreen(
+            id: data.readUInt32BE(at: 0),
+            x: data.readUInt16BE(at: 4),
+            y: data.readUInt16BE(at: 6),
+            width: data.readUInt16BE(at: 8),
+            height: data.readUInt16BE(at: 10),
+            flags: data.readUInt32BE(at: 12)
+        )
+    }
 }
 
 /// Header for a single rectangle inside a FramebufferUpdate message (12 bytes).
@@ -394,6 +439,22 @@ public enum RFBClientMessage: Sendable {
         data.append(contentsOf: [6, 0, 0, 0]) // type 6 + 3 pad bytes
         data.appendBigEndian(UInt32(textBytes.count))
         data.append(textBytes)
+        return data
+    }
+
+    /// SetDesktopSize (message type 251) per RFB ExtendedDesktopSize specification.
+    public static func setDesktopSize(width: UInt16, height: UInt16, screens: [RFBScreen]) -> Data {
+        let clampedScreens = screens.prefix(Int(UInt8.max))
+        var data = Data(capacity: 8 + clampedScreens.count * 16)
+        data.append(251) // message type
+        data.append(0) // padding
+        data.appendBigEndian(width)
+        data.appendBigEndian(height)
+        data.append(UInt8(clampedScreens.count))
+        data.append(0) // padding
+        for screen in clampedScreens {
+            data.append(screen.encode())
+        }
         return data
     }
 }

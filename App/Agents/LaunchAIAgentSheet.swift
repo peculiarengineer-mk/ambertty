@@ -8,6 +8,7 @@ import TermUI
 struct LaunchAIAgentSheet: View {
     let initialHost: Host?
     var onTmuxInstalled: ((UUID) -> Void)? = nil
+    var onLaunchedDetached: ((Host, AIAgentLaunchContext) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(SessionManager.self) private var sessionManager
@@ -21,6 +22,10 @@ struct LaunchAIAgentSheet: View {
     @State private var selectedHostID: UUID?
     @State private var presets: [AIAgentDescriptor] = HostProjectStore.allPresets()
     @State private var selectedAgentID: String = BuiltInAIAgent.claude.id
+    @State private var selectedModelID: String? = nil
+    @State private var discoveredModels: [AgentModelPreset] = []
+    @State private var isDiscoveringModels = false
+    @State private var modelDiscoveryGeneration = 0
     @State private var workingDirectory: String = "~"
     @State private var extraArgs: String = ""
     @State private var reattachExisting: Bool = false
@@ -40,6 +45,15 @@ struct LaunchAIAgentSheet: View {
     @State private var tmuxJustInstalled = false
     @State private var tmuxProbeGeneration = 0
     @State private var tmuxInstallTask: Task<Void, Never>?
+    @State private var useGitWorktree: Bool = false
+    @State private var worktreeBranchName: String = ""
+    @State private var worktreeBaseRef: String = ""
+    @State private var isCreatingWorktree: Bool = false
+    @State private var worktreeError: String?
+    @State private var worktreeCreateTask: Task<Void, Never>?
+    @State private var isLaunchingDetached: Bool = false
+    @State private var launchError: String? = nil
+    @State private var detachedLaunchTask: Task<Void, Never>?
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
@@ -63,6 +77,42 @@ struct LaunchAIAgentSheet: View {
         presets.first(where: { $0.id == selectedAgentID })
             ?? presets.first
             ?? AIAgentDescriptor(builtIn: .claude)
+    }
+
+    private struct ModelDiscoveryTaskID: Equatable {
+        let hostID: UUID?
+        let agentSlug: String
+        let agentName: String
+    }
+
+    private var launchModelPresets: [AgentModelPreset] {
+        if !discoveredModels.isEmpty {
+            return discoveredModels
+        }
+        return AgentModelCatalog.presets(
+            forSlug: selectedAgent.slug,
+            fallbackName: selectedAgent.name
+        ).filter { $0.modelArgument != nil }
+    }
+
+    private var featuredLaunchModelPresets: [AgentModelPreset] {
+        let all = launchModelPresets
+        guard all.count > 8 else { return all }
+        var featured = Array(all.prefix(5))
+        if let selectedModelID,
+           !featured.contains(where: { $0.modelArgument == selectedModelID }),
+           let selectedPreset = all.first(where: { $0.modelArgument == selectedModelID }) {
+            featured.append(selectedPreset)
+        }
+        return featured
+    }
+
+    private var effectiveExtraArgs: String {
+        AgentModelCatalog.combinedLaunchExtraArgs(
+            extraArgs: extraArgs,
+            modelID: selectedModelID,
+            agentSlug: selectedAgent.slug
+        )
     }
 
     private var normalizedWorkingDirectory: String {
@@ -93,6 +143,30 @@ struct LaunchAIAgentSheet: View {
         )
     }
 
+    private var sanitizedWorktreeBranch: String {
+        Self.resolvedWorktreeBranch(from: worktreeBranchName)
+    }
+
+    private var previewWorktreePath: String? {
+        Self.resolvedWorktreePath(
+            repoPath: normalizedWorkingDirectory,
+            rawBranch: worktreeBranchName
+        )
+    }
+
+    private var trimmedWorktreeBaseRef: String? {
+        Self.normalizedWorktreeBaseRef(worktreeBaseRef)
+    }
+
+    private var canLaunch: Bool {
+        !isLaunchingDetached && Self.canLaunchWithWorktree(
+            hasHost: selectedHost != nil,
+            useGitWorktree: useGitWorktree && !reattachExisting,
+            rawBranch: worktreeBranchName,
+            isCreatingWorktree: isCreatingWorktree
+        )
+    }
+
     private var resolvedSessionName: String {
         _ = sessionManager.cacheRevision
         if reattachExisting,
@@ -100,14 +174,24 @@ struct LaunchAIAgentSheet: View {
            knownHostSessions.contains(where: { $0.sessionName == chosen }) {
             return chosen
         }
+        let existingNames = Self.knownSessionNames(
+            for: selectedHost?.id,
+            openSessions: sessionManager.sessions,
+            cacheDefaults: sessionManager.cacheDefaults
+        )
+        if useGitWorktree && !reattachExisting, let previewPath = previewWorktreePath {
+            return Self.effectiveSessionNameForWorktree(
+                agentSlug: selectedAgent.slug,
+                worktreePath: previewPath,
+                branchName: sanitizedWorktreeBranch,
+                sessionLabel: sessionLabel,
+                existingNames: existingNames
+            )
+        }
         return Self.resolveSessionName(
             agentSlug: selectedAgent.slug,
             workingDirectory: normalizedWorkingDirectory,
-            existingNames: Self.knownSessionNames(
-                for: selectedHost?.id,
-                openSessions: sessionManager.sessions,
-                cacheDefaults: sessionManager.cacheDefaults
-            ),
+            existingNames: existingNames,
             customSuffix: sessionLabel,
             reattachExisting: reattachExisting
         )
@@ -163,6 +247,77 @@ struct LaunchAIAgentSheet: View {
         )
     }
 
+    static func resolvedWorktreeBranch(from rawBranch: String) -> String {
+        GitWorktreeHelper.sanitizeBranchName(rawBranch)
+    }
+
+    static func resolvedWorktreePath(repoPath: String, rawBranch: String) -> String? {
+        let sanitized = resolvedWorktreeBranch(from: rawBranch)
+        guard !sanitized.isEmpty else { return nil }
+        return GitWorktreeHelper.defaultWorktreePath(repoPath: repoPath, branchName: sanitized)
+    }
+
+    static func normalizedWorktreeBaseRef(_ rawBaseRef: String) -> String? {
+        let trimmed = rawBaseRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func canLaunchWithWorktree(
+        hasHost: Bool,
+        useGitWorktree: Bool,
+        rawBranch: String,
+        isCreatingWorktree: Bool
+    ) -> Bool {
+        guard hasHost, !isCreatingWorktree else { return false }
+        if useGitWorktree {
+            return !resolvedWorktreeBranch(from: rawBranch).isEmpty
+        }
+        return true
+    }
+
+    static func effectiveSessionNameForWorktree(
+        agentSlug: String,
+        worktreePath: String,
+        branchName: String,
+        sessionLabel: String,
+        existingNames: Set<String>
+    ) -> String {
+        let trimmedLabel = sessionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedBranch = resolvedWorktreeBranch(from: branchName)
+        let customSuffix: String?
+        if !trimmedLabel.isEmpty {
+            customSuffix = trimmedLabel
+        } else if !sanitizedBranch.isEmpty {
+            customSuffix = sanitizedBranch
+        } else {
+            customSuffix = nil
+        }
+        return TMuxSessionHelper.nextUniqueSessionName(
+            agentSlug: agentSlug,
+            workingDirectory: worktreePath,
+            existingNames: existingNames,
+            customSuffix: customSuffix
+        )
+    }
+
+    static func resolveCreatedWorktreePath(
+        stdout: String,
+        fallbackRepoPath: String,
+        sanitizedBranch: String
+    ) -> String {
+        GitWorktreeHelper.parseCreatedWorktreePath(from: stdout)
+            ?? GitWorktreeHelper.defaultWorktreePath(
+                repoPath: fallbackRepoPath,
+                branchName: sanitizedBranch
+            )
+    }
+
+    static func worktreeErrorMessage(from result: SSHExecResult) -> String {
+        conciseErrorLine(from: result.stderr)
+            ?? conciseErrorLine(from: result.stdout)
+            ?? "Failed to create Git worktree (exit code \(result.exitCode))."
+    }
+
     private var isTmuxKnownMissing: Bool {
         tmuxAvailability?.isInstalled == false
     }
@@ -187,11 +342,16 @@ struct LaunchAIAgentSheet: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isTmuxKnownMissing ? "Launch Anyway" : "Launch") {
-                        launchSession()
+                    if isCreatingWorktree || isLaunchingDetached {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Button(isTmuxKnownMissing ? "Launch Anyway" : "Launch") {
+                            launchSession()
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(!canLaunch)
                     }
-                    .fontWeight(.semibold)
-                    .disabled(selectedHost == nil)
                 }
             }
             .onAppear {
@@ -212,15 +372,43 @@ struct LaunchAIAgentSheet: View {
                 }
                 await probeTmuxStatus(for: host)
             }
+            .task(id: ModelDiscoveryTaskID(
+                hostID: selectedHost?.id,
+                agentSlug: selectedAgent.slug,
+                agentName: selectedAgent.name
+            )) {
+                guard let host = selectedHost else {
+                    discoveredModels = []
+                    isDiscoveringModels = false
+                    return
+                }
+                await discoverRemoteModels(for: host, agent: selectedAgent)
+            }
             .onChange(of: selectedAgentID) { _, _ in
+                selectedModelID = nil
                 syncExistingSessionAfterManualChange()
+                launchError = nil
             }
             .onChange(of: normalizedWorkingDirectory) { _, _ in
                 syncExistingSessionAfterManualChange()
+                worktreeError = nil
+                launchError = nil
+            }
+            .onChange(of: worktreeBranchName) { _, _ in
+                worktreeError = nil
+                launchError = nil
+            }
+            .onChange(of: worktreeBaseRef) { _, _ in
+                worktreeError = nil
+                launchError = nil
             }
             .onDisappear {
                 tmuxInstallTask?.cancel()
                 tmuxInstallTask = nil
+                worktreeCreateTask?.cancel()
+                worktreeCreateTask = nil
+                detachedLaunchTask?.cancel()
+                detachedLaunchTask = nil
             }
             .sheet(isPresented: $showingFolderPicker) {
                 if let host = selectedHost {
@@ -266,6 +454,7 @@ struct LaunchAIAgentSheet: View {
             tmuxStatusSection
             agentSection
             directorySection
+            gitWorktreeSection
             optionsSection
             launchButtonSection
         }
@@ -471,6 +660,33 @@ struct LaunchAIAgentSheet: View {
                 .padding(.vertical, 4)
             }
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("Model")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    if isDiscoveringModels {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    Spacer()
+                    if launchModelPresets.count > 8 {
+                        modelOverflowMenu
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        modelChip(title: "Default", modelID: nil)
+                        ForEach(featuredLaunchModelPresets) { modelPreset in
+                            modelChip(title: modelPreset.displayName, modelID: modelPreset.modelArgument)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .padding(.vertical, 2)
         } header: {
             HStack {
                 Text("AI Agent")
@@ -492,6 +708,83 @@ struct LaunchAIAgentSheet: View {
         }
     }
 
+    private var modelOverflowMenu: some View {
+        let tint = AgentVisuals.agentTint(for: selectedAgent)
+        return Menu {
+            Button {
+                AppHaptics.impact(.light)
+                selectedModelID = nil
+            } label: {
+                if selectedModelID == nil {
+                    Label("Default", systemImage: "checkmark")
+                } else {
+                    Text("Default")
+                }
+            }
+
+            Divider()
+
+            ForEach(launchModelPresets) { modelPreset in
+                Button {
+                    AppHaptics.impact(.light)
+                    selectedModelID = modelPreset.modelArgument
+                } label: {
+                    if selectedModelID == modelPreset.modelArgument {
+                        Label(modelPreset.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(modelPreset.displayName)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("All \(launchModelPresets.count)")
+                    .font(.caption.weight(.semibold))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(tint)
+        }
+        .accessibilityLabel("Browse all \(launchModelPresets.count) models")
+    }
+
+    private func modelChip(title: String, modelID: String?) -> some View {
+        let isSelected = selectedModelID == modelID
+        let tint = AgentVisuals.agentTint(for: selectedAgent)
+        return Button {
+            AppHaptics.impact(.light)
+            selectedModelID = modelID
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: modelID == nil ? "sparkles" : "cpu")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isSelected ? tint : .secondary)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .foregroundStyle(isSelected ? tint : .primary)
+            .background(
+                isSelected
+                    ? tint.opacity(theme.isDark ? 0.22 : 0.14)
+                    : Color.secondary.opacity(0.12),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isSelected ? tint.opacity(0.65) : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Model \(title)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
     private func agentCard(_ preset: AIAgentDescriptor) -> some View {
         let isSelected = selectedAgent.id == preset.id
         let tint = AgentVisuals.agentTint(for: preset)
@@ -508,12 +801,16 @@ struct LaunchAIAgentSheet: View {
         } label: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    ProSquircleIcon(
-                        symbolName: AgentVisuals.agentSymbol(for: preset),
+                    AgentBadgeImageView(
+                        assetName: AgentCustomIcons.assetName(
+                            forSlug: preset.slug,
+                            fallbackName: preset.name,
+                            sessionName: preset.command
+                        ),
+                        fallbackSymbol: AgentVisuals.agentSymbol(for: preset),
                         tint: tint,
-                        size: .compact,
-                        emphasis: isSelected ? .selected : .standard,
-                        theme: theme
+                        size: ProSquircleIcon.Size.compact.rawValue,
+                        isDark: theme.isDark
                     )
                     Spacer(minLength: 4)
                     if isSelected {
@@ -619,6 +916,109 @@ struct LaunchAIAgentSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var gitWorktreeSection: some View {
+        if !reattachExisting {
+            Section {
+                Toggle(isOn: $useGitWorktree.animation(.easeInOut(duration: 0.2))) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Launch in new Git worktree")
+                        Text("Creates an isolated branch and directory so parallel agents don't conflict.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(isCreatingWorktree || isLaunchingDetached)
+                .onChange(of: useGitWorktree) { _, _ in
+                    AppHaptics.impact(.light)
+                    worktreeError = nil
+                    launchError = nil
+                }
+
+                if useGitWorktree {
+                    HStack(spacing: 10) {
+                        Text("Branch")
+                            .foregroundStyle(.secondary)
+                        TextField("Branch name (e.g. feat/auth-fix)", text: $worktreeBranchName)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                            .disabled(isCreatingWorktree || isLaunchingDetached)
+                    }
+
+                    HStack(spacing: 10) {
+                        Text("Base Ref")
+                            .foregroundStyle(.secondary)
+                        TextField("Base ref (optional, e.g. main)", text: $worktreeBaseRef)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                            .disabled(isCreatingWorktree || isLaunchingDetached)
+                    }
+
+                    if sanitizedWorktreeBranch.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(palette.proBrandAmber)
+                                .accessibilityHidden(true)
+                            Text("Enter a valid branch name to create a Git worktree.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if let previewPath = previewWorktreePath {
+                        AdaptiveKeyValueRow(spacing: 10) {
+                            Text("Sanitized Branch")
+                                .foregroundStyle(.secondary)
+                        } trailing: {
+                            Text(sanitizedWorktreeBranch)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                .truncationMode(.middle)
+                        }
+
+                        AdaptiveKeyValueRow(spacing: 10) {
+                            Text("Worktree Path")
+                                .foregroundStyle(.secondary)
+                        } trailing: {
+                            Text(previewPath)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                .truncationMode(.head)
+                        }
+                    }
+
+                    if let worktreeError {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(palette.critical)
+                                .accessibilityHidden(true)
+                            Text(worktreeError)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(palette.critical)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            palette.critical.opacity(theme.isDark ? 0.16 : 0.10),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(palette.critical.opacity(0.45), lineWidth: 1)
+                        )
+                    }
+                }
+            } header: {
+                Text("Git Worktree")
+            }
+        }
+    }
+
     private func pathChipStrip(paths: [String], icon: String, iconColor: Color) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
@@ -673,6 +1073,8 @@ struct LaunchAIAgentSheet: View {
                 .onChange(of: reattachExisting) { _, newValue in
                     AppHaptics.impact(.light)
                     if newValue {
+                        useGitWorktree = false
+                        worktreeError = nil
                         syncDefaultExistingSessionSelection()
                     }
                 }
@@ -743,13 +1145,49 @@ struct LaunchAIAgentSheet: View {
 
     private var launchButtonSection: some View {
         Section {
+            if let launchError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(palette.critical)
+                        .accessibilityHidden(true)
+                    Text(launchError)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.critical)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    palette.critical.opacity(theme.isDark ? 0.16 : 0.10),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.critical.opacity(0.45), lineWidth: 1)
+                )
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            }
+
             Button {
                 launchSession()
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: AgentVisuals.agentSymbol(for: selectedAgent))
-                    Text(isTmuxKnownMissing ? "Launch \(selectedAgent.name) Anyway" : "Launch \(selectedAgent.name)")
-                        .fontWeight(.semibold)
+                    if isCreatingWorktree {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Creating Worktree…")
+                            .fontWeight(.semibold)
+                    } else if isLaunchingDetached {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Starting \(selectedAgent.name)…")
+                            .fontWeight(.semibold)
+                    } else {
+                        Image(systemName: AgentVisuals.agentSymbol(for: selectedAgent))
+                        Text(isTmuxKnownMissing ? "Launch \(selectedAgent.name) Anyway" : "Launch \(selectedAgent.name)")
+                            .fontWeight(.semibold)
+                    }
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -758,7 +1196,7 @@ struct LaunchAIAgentSheet: View {
             .tint(AgentVisuals.agentTint(for: selectedAgent))
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-            .disabled(selectedHost == nil)
+            .disabled(!canLaunch)
         } footer: {
             if isTmuxKnownMissing {
                 Text("Running without tmux: closing AmberTTY or losing connection will terminate this agent.")
@@ -768,6 +1206,14 @@ struct LaunchAIAgentSheet: View {
 
     private func applyHostDefaults(for hostID: UUID) {
         resetTmuxProbeState()
+        worktreeCreateTask?.cancel()
+        worktreeCreateTask = nil
+        isCreatingWorktree = false
+        worktreeError = nil
+        detachedLaunchTask?.cancel()
+        detachedLaunchTask = nil
+        isLaunchingDetached = false
+        launchError = nil
         let hostFavorites = HostProjectStore.favorites(for: hostID)
         let hostRecents = HostProjectStore.recents(for: hostID)
         favorites = hostFavorites
@@ -884,6 +1330,70 @@ struct LaunchAIAgentSheet: View {
         tmuxJustInstalled = false
     }
 
+    private func discoverRemoteModels(for host: Host, agent: AIAgentDescriptor) async {
+        modelDiscoveryGeneration += 1
+        let generation = modelDiscoveryGeneration
+
+        if let cached = AgentModelDiscoveryCache.shared.models(
+            forHostID: host.id,
+            agentSlug: agent.slug
+        ) {
+            discoveredModels = cached
+            isDiscoveringModels = false
+            return
+        }
+
+        discoveredModels = []
+        guard let command = AgentModelDiscovery.listModelsCommand(
+            forSlug: agent.slug,
+            fallbackName: agent.name
+        ) else {
+            isDiscoveringModels = false
+            return
+        }
+
+        isDiscoveringModels = true
+        let target = AgentHostTarget(host: host, sessionManager: sessionManager, allHosts: hosts)
+
+        do {
+            let result = try await AgentAuthHelper.exec(
+                command,
+                on: target,
+                timeout: .seconds(10)
+            )
+            guard !Task.isCancelled,
+                  generation == modelDiscoveryGeneration,
+                  selectedHost?.id == host.id,
+                  selectedAgent.slug == agent.slug else {
+                return
+            }
+            isDiscoveringModels = false
+            let liveModels = AgentModelDiscovery.parseLiveModels(
+                from: result.stdout,
+                forSlug: agent.slug,
+                fallbackName: agent.name
+            )
+            if !liveModels.isEmpty {
+                AgentModelDiscoveryCache.shared.store(
+                    liveModels,
+                    forHostID: host.id,
+                    agentSlug: agent.slug
+                )
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    discoveredModels = liveModels
+                }
+            }
+        } catch {
+            guard !Task.isCancelled,
+                  generation == modelDiscoveryGeneration,
+                  selectedHost?.id == host.id,
+                  selectedAgent.slug == agent.slug else {
+                return
+            }
+            isDiscoveringModels = false
+        }
+    }
+
     private func probeTmuxStatus(for host: Host) async {
         tmuxProbeGeneration += 1
         let generation = tmuxProbeGeneration
@@ -988,8 +1498,8 @@ struct LaunchAIAgentSheet: View {
                 }
 
                 isInstallingTmux = false
-                let verifyDetail = conciseErrorLine(from: verifyResult.stderr)
-                    ?? conciseErrorLine(from: verifyResult.stdout)
+                let verifyDetail = Self.conciseErrorLine(from: verifyResult.stderr)
+                    ?? Self.conciseErrorLine(from: verifyResult.stdout)
                 if let verifyDetail {
                     tmuxInstallError = "Verification failed after tmux install: \(verifyDetail)"
                 } else {
@@ -1036,8 +1546,8 @@ struct LaunchAIAgentSheet: View {
         if needsPassword {
             tmuxInstallError = "Administrator password required to install tmux."
         } else {
-            tmuxInstallError = conciseErrorLine(from: result.stderr)
-                ?? conciseErrorLine(from: result.stdout)
+            tmuxInstallError = Self.conciseErrorLine(from: result.stderr)
+                ?? Self.conciseErrorLine(from: result.stdout)
                 ?? "Install failed (exit code \(result.exitCode))."
         }
         tmuxRequiresInteractiveInstall = TMuxSessionHelper.installTmuxCommand(
@@ -1048,7 +1558,7 @@ struct LaunchAIAgentSheet: View {
         AppHaptics.notify(.error)
     }
 
-    private func conciseErrorLine(from output: String) -> String? {
+    static func conciseErrorLine(from output: String) -> String? {
         let lines = output
             .split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1074,12 +1584,54 @@ struct LaunchAIAgentSheet: View {
             showingPaywall = true
             return
         }
-        guard let host = selectedHost else { return }
+        guard let host = selectedHost, !isCreatingWorktree, !isLaunchingDetached else { return }
+
+        launchError = nil
+
+        if useGitWorktree && !reattachExisting {
+            guard !sanitizedWorktreeBranch.isEmpty else { return }
+            worktreeCreateTask?.cancel()
+            worktreeCreateTask = Task {
+                await createWorktreeAndLaunch(on: host)
+            }
+            return
+        }
 
         let dir = normalizedWorkingDirectory
         let agent = selectedAgent
         let sessionName = resolvedSessionName
-        let trimmedExtra = extraArgs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExtra = effectiveExtraArgs
+
+        if let onLaunchedDetached, !isTmuxKnownMissing {
+            if reattachExisting {
+                HostProjectStore.recordRecent(dir, for: host.id)
+                HostProjectStore.setLastAgentID(agent.id, for: host.id)
+                let context = AIAgentLaunchContext(
+                    agent: agent,
+                    sessionName: sessionName,
+                    workingDirectory: dir,
+                    hostID: host.id,
+                    isTmuxBacked: tmuxAvailability?.isInstalled ?? true
+                )
+                AppHaptics.notify(.success)
+                onLaunchedDetached(host, context)
+                dismiss()
+                return
+            }
+
+            detachedLaunchTask?.cancel()
+            detachedLaunchTask = Task {
+                await launchDetachedSession(
+                    on: host,
+                    agent: agent,
+                    workingDirectory: dir,
+                    extraArgs: trimmedExtra,
+                    sessionName: sessionName,
+                    onLaunchedDetached: onLaunchedDetached
+                )
+            }
+            return
+        }
 
         HostProjectStore.recordRecent(dir, for: host.id)
         HostProjectStore.setLastAgentID(agent.id, for: host.id)
@@ -1102,6 +1654,235 @@ struct LaunchAIAgentSheet: View {
         AppHaptics.notify(.success)
         dismiss()
         launchAIAgent?(host, context, command)
+    }
+
+    private func launchDetachedSession(
+        on host: Host,
+        agent: AIAgentDescriptor,
+        workingDirectory: String,
+        extraArgs: String,
+        sessionName: String,
+        onLaunchedDetached: @escaping (Host, AIAgentLaunchContext) -> Void
+    ) async {
+        let hostID = host.id
+        AppHaptics.impact(.light)
+        isLaunchingDetached = true
+        launchError = nil
+
+        let detachedCommand = TMuxSessionHelper.launchDetachedCommand(
+            agent: agent,
+            workingDirectory: workingDirectory,
+            extraArgs: extraArgs,
+            sessionName: sessionName,
+            forceNewSession: true
+        )
+        let target = AgentHostTarget(
+            host: host,
+            sessionManager: sessionManager,
+            allHosts: hosts
+        )
+
+        do {
+            let result = try await AgentAuthHelper.exec(
+                detachedCommand,
+                on: target,
+                timeout: .seconds(15)
+            )
+            guard !Task.isCancelled, selectedHost?.id == hostID else {
+                isLaunchingDetached = false
+                return
+            }
+
+            if TMuxSessionHelper.isTmuxMissing(in: result.stdout) {
+                isLaunchingDetached = false
+                HostProjectStore.recordRecent(workingDirectory, for: hostID)
+                HostProjectStore.setLastAgentID(agent.id, for: hostID)
+                let fallbackCommand = TMuxSessionHelper.launchOrAttachCommand(
+                    agent: agent,
+                    workingDirectory: workingDirectory,
+                    extraArgs: extraArgs,
+                    sessionName: sessionName,
+                    forceNewSession: true
+                )
+                let context = AIAgentLaunchContext(
+                    agent: agent,
+                    sessionName: sessionName,
+                    workingDirectory: workingDirectory,
+                    hostID: hostID,
+                    isTmuxBacked: false
+                )
+                AppHaptics.notify(.success)
+                dismiss()
+                launchAIAgent?(host, context, fallbackCommand)
+                return
+            }
+
+            guard result.exitCode == 0 else {
+                isLaunchingDetached = false
+                launchError = Self.conciseErrorLine(from: result.stderr)
+                    ?? Self.conciseErrorLine(from: result.stdout)
+                    ?? "Failed to launch \(agent.name) (exit code \(result.exitCode))."
+                AppHaptics.notify(.error)
+                return
+            }
+
+            let finalSessionName = TMuxSessionHelper.parseLaunchedSessionName(from: result.stdout) ?? sessionName
+            HostProjectStore.recordRecent(workingDirectory, for: hostID)
+            HostProjectStore.setLastAgentID(agent.id, for: hostID)
+            AISessionCacheStore.upsert(
+                CachedAISession(
+                    hostID: hostID,
+                    hostLabel: hostDisplayLabel(host),
+                    sessionName: finalSessionName,
+                    agentSlug: agent.slug,
+                    projectSlug: TMuxSessionHelper.projectSlug(from: workingDirectory),
+                    currentPath: workingDirectory,
+                    isTermAppManaged: finalSessionName.hasPrefix(TMuxSessionHelper.sessionPrefix),
+                    detectedCommand: agent.command,
+                    lastSeenAt: Date(),
+                    wasOpenInApp: false,
+                    lastInboxStatus: .working
+                ),
+                defaults: sessionManager.cacheDefaults
+            )
+
+            let context = AIAgentLaunchContext(
+                agent: agent,
+                sessionName: finalSessionName,
+                workingDirectory: workingDirectory,
+                hostID: hostID,
+                isTmuxBacked: true
+            )
+
+            isLaunchingDetached = false
+            AppHaptics.notify(.success)
+            onLaunchedDetached(host, context)
+            dismiss()
+        } catch is CancellationError {
+            isLaunchingDetached = false
+            return
+        } catch {
+            guard !Task.isCancelled, selectedHost?.id == hostID else {
+                isLaunchingDetached = false
+                return
+            }
+            isLaunchingDetached = false
+            launchError = error.localizedDescription
+            AppHaptics.notify(.error)
+        }
+    }
+
+    private func createWorktreeAndLaunch(on host: Host) async {
+        let repoPath = normalizedWorkingDirectory
+        let sanitizedBranch = sanitizedWorktreeBranch
+        let baseRef = trimmedWorktreeBaseRef
+        let agent = selectedAgent
+        let trimmedExtra = effectiveExtraArgs
+        let labelSnapshot = sessionLabel
+        let hostID = host.id
+        let isTmuxBacked = tmuxAvailability?.isInstalled ?? true
+
+        AppHaptics.impact(.light)
+        isCreatingWorktree = true
+        worktreeError = nil
+        launchError = nil
+
+        let command = GitWorktreeHelper.createWorktreeCommand(
+            repoPath: repoPath,
+            branchName: sanitizedBranch,
+            worktreePath: nil,
+            baseRef: baseRef
+        )
+        let target = AgentHostTarget(
+            host: host,
+            sessionManager: sessionManager,
+            allHosts: hosts
+        )
+
+        do {
+            let result = try await AgentAuthHelper.exec(
+                command,
+                on: target,
+                timeout: .seconds(15)
+            )
+            guard !Task.isCancelled, selectedHost?.id == hostID else {
+                isCreatingWorktree = false
+                return
+            }
+
+            guard result.exitCode == 0 else {
+                isCreatingWorktree = false
+                worktreeError = Self.worktreeErrorMessage(from: result)
+                AppHaptics.notify(.error)
+                return
+            }
+
+            let createdPath = Self.resolveCreatedWorktreePath(
+                stdout: result.stdout,
+                fallbackRepoPath: repoPath,
+                sanitizedBranch: sanitizedBranch
+            )
+
+            let existingNames = Self.knownSessionNames(
+                for: hostID,
+                openSessions: sessionManager.sessions,
+                cacheDefaults: sessionManager.cacheDefaults
+            )
+            let sessionName = Self.effectiveSessionNameForWorktree(
+                agentSlug: agent.slug,
+                worktreePath: createdPath,
+                branchName: sanitizedBranch,
+                sessionLabel: labelSnapshot,
+                existingNames: existingNames
+            )
+
+            isCreatingWorktree = false
+
+            if let onLaunchedDetached, !isTmuxKnownMissing {
+                await launchDetachedSession(
+                    on: host,
+                    agent: agent,
+                    workingDirectory: createdPath,
+                    extraArgs: trimmedExtra,
+                    sessionName: sessionName,
+                    onLaunchedDetached: onLaunchedDetached
+                )
+                return
+            }
+
+            HostProjectStore.recordRecent(createdPath, for: hostID)
+            HostProjectStore.setLastAgentID(agent.id, for: hostID)
+
+            let launchCommand = TMuxSessionHelper.launchOrAttachCommand(
+                agent: agent,
+                workingDirectory: createdPath,
+                extraArgs: trimmedExtra,
+                sessionName: sessionName,
+                forceNewSession: true
+            )
+            let context = AIAgentLaunchContext(
+                agent: agent,
+                sessionName: sessionName,
+                workingDirectory: createdPath,
+                hostID: hostID,
+                isTmuxBacked: isTmuxBacked
+            )
+
+            AppHaptics.notify(.success)
+            dismiss()
+            launchAIAgent?(host, context, launchCommand)
+        } catch is CancellationError {
+            isCreatingWorktree = false
+            return
+        } catch {
+            guard !Task.isCancelled, selectedHost?.id == hostID else {
+                isCreatingWorktree = false
+                return
+            }
+            isCreatingWorktree = false
+            worktreeError = error.localizedDescription
+            AppHaptics.notify(.error)
+        }
     }
 
     private func hostDisplayLabel(_ host: Host) -> String {

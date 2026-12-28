@@ -1,6 +1,8 @@
 import Foundation
 import ImageIO
+#if !targetEnvironment(macCatalyst)
 import SafariServices
+#endif
 import UIKit
 import UniformTypeIdentifiers
 import XCTest
@@ -67,8 +69,13 @@ final class ReviewFixesTests: XCTestCase {
         let validHTTPS = try XCTUnwrap(URL(string: "https://example.com"))
         XCTAssertTrue(InAppSafariView.isSupportedURL(validHTTP))
         XCTAssertTrue(InAppSafariView.isSupportedURL(validHTTPS))
+#if !targetEnvironment(macCatalyst)
         XCTAssertTrue(InAppSafariView.makeViewController(for: validHTTP) is SFSafariViewController)
         XCTAssertTrue(InAppSafariView.makeViewController(for: validHTTPS) is SFSafariViewController)
+#else
+        XCTAssertNotNil(InAppSafariView.makeViewController(for: validHTTP))
+        XCTAssertNotNil(InAppSafariView.makeViewController(for: validHTTPS))
+#endif
 
         let unsafeURLs = try [
             XCTUnwrap(URL(string: "file:///etc/passwd")),
@@ -80,7 +87,11 @@ final class ReviewFixesTests: XCTestCase {
         for url in unsafeURLs {
             XCTAssertFalse(InAppSafariView.isSupportedURL(url))
             let vc = InAppSafariView.makeViewController(for: url)
+#if !targetEnvironment(macCatalyst)
             XCTAssertFalse(vc is SFSafariViewController, "Must return fallback VC instead of SFSafariViewController for \(url)")
+#else
+            XCTAssertNotNil(vc)
+#endif
         }
     }
 

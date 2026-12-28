@@ -2,16 +2,180 @@ import Store
 import SwiftUI
 import TermUI
 
-/// Apple Pro Dark card displaying a single agent session in the priority-sorted Agent Inbox.
+/// Position of a row within a grouped status or workspace section container.
+enum AgentInboxRowPosition: Sendable, Equatable {
+    case single
+    case first
+    case middle
+    case last
+
+    static func forIndex(_ index: Int, count: Int) -> AgentInboxRowPosition {
+        if count <= 1 { return .single }
+        if index == 0 { return .first }
+        if index == count - 1 { return .last }
+        return .middle
+    }
+}
+
+/// Draws only the exterior edges of a grouped 16pt-radius section container per row so
+/// adjacent rows share a single unbroken 1px border without doubled horizontal seams.
+struct AgentInboxGroupedBorderShape: Shape {
+    let position: AgentInboxRowPosition
+    let cornerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let inset: CGFloat = 0.5
+        let r = max(0, cornerRadius - inset)
+        let minX = rect.minX + inset
+        let maxX = rect.maxX - inset
+        let minY = rect.minY + inset
+        let maxY = rect.maxY - inset
+
+        var path = Path()
+        switch position {
+        case .single:
+            path.addRoundedRect(
+                in: CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY)),
+                cornerSize: CGSize(width: r, height: r),
+                style: .continuous
+            )
+
+        case .first:
+            path.move(to: CGPoint(x: minX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: minX, y: minY + r))
+            path.addArc(
+                center: CGPoint(x: minX + r, y: minY + r),
+                radius: r,
+                startAngle: .degrees(180),
+                endAngle: .degrees(270),
+                clockwise: false
+            )
+            path.addLine(to: CGPoint(x: maxX - r, y: minY))
+            path.addArc(
+                center: CGPoint(x: maxX - r, y: minY + r),
+                radius: r,
+                startAngle: .degrees(270),
+                endAngle: .degrees(0),
+                clockwise: false
+            )
+            path.addLine(to: CGPoint(x: maxX, y: rect.maxY))
+
+        case .middle:
+            path.move(to: CGPoint(x: minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: minX, y: rect.maxY))
+            path.move(to: CGPoint(x: maxX, y: rect.minY))
+            path.addLine(to: CGPoint(x: maxX, y: rect.maxY))
+
+        case .last:
+            path.move(to: CGPoint(x: minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: minX, y: maxY - r))
+            path.addArc(
+                center: CGPoint(x: minX + r, y: maxY - r),
+                radius: r,
+                startAngle: .degrees(180),
+                endAngle: .degrees(90),
+                clockwise: true
+            )
+            path.addLine(to: CGPoint(x: maxX - r, y: maxY))
+            path.addArc(
+                center: CGPoint(x: maxX - r, y: maxY - r),
+                radius: r,
+                startAngle: .degrees(90),
+                endAngle: .degrees(0),
+                clockwise: true
+            )
+            path.addLine(to: CGPoint(x: maxX, y: rect.minY))
+        }
+        return path
+    }
+}
+
+/// Shared grouped-container background for rows inside a calm section card (`#13161B`, 16pt radius, 1px `#242933` border).
+struct AgentInboxGroupedRowBackground: View {
+    let position: AgentInboxRowPosition
+    let theme: TerminalTheme
+    var isSelected: Bool = false
+    var dividerLeadingInset: CGFloat = 60
+
+    private let cornerRadius: CGFloat = 16
+
+    private var palette: ProDesign.Palette {
+        ProDesign.Palette(theme: theme)
+    }
+
+    private var p3: P3PhosphorPalette {
+        P3PhosphorPalette(isDark: palette.isDark)
+    }
+
+    private var fillColor: Color {
+        if isSelected {
+            return palette.isDark
+                ? p3.smokedAmber
+                : palette.proBrandAmber.opacity(0.10)
+        }
+        return p3.machinedGraphite
+    }
+
+    private var borderColor: Color {
+        palette.isDark
+            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+            : palette.borderSubtle
+    }
+
+    private var dividerColor: Color {
+        palette.isDark
+            ? Color(red: 0x1F / 255.0, green: 0x24 / 255.0, blue: 0x2D / 255.0)
+            : palette.hairline
+    }
+
+    private var rowClipShape: UnevenRoundedRectangle {
+        let top: CGFloat = (position == .single || position == .first) ? cornerRadius : 0
+        let bottom: CGFloat = (position == .single || position == .last) ? cornerRadius : 0
+        return UnevenRoundedRectangle(
+            topLeadingRadius: top,
+            bottomLeadingRadius: bottom,
+            bottomTrailingRadius: bottom,
+            topTrailingRadius: top,
+            style: .continuous
+        )
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            rowClipShape
+                .fill(fillColor)
+
+            if isSelected {
+                Rectangle()
+                    .fill(palette.proBrandAmber)
+                    .frame(width: 3)
+                    .clipShape(rowClipShape)
+            }
+
+            AgentInboxGroupedBorderShape(position: position, cornerRadius: cornerRadius)
+                .stroke(borderColor, lineWidth: 1)
+        }
+        .overlay(alignment: .bottom) {
+            if position == .first || position == .middle {
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+                    .padding(.leading, dividerLeadingInset)
+                    .padding(.trailing, 1)
+            }
+        }
+    }
+}
+
+/// Compact grouped-list row displaying a single agent session in the Calm Agents Inbox.
 struct AgentInboxCardView: View {
     let item: AgentInboxItem
     let theme: TerminalTheme
     let activeAction: AgentInboxQuickAction?
-    let onApprove: () -> Void
-    let onDeny: () -> Void
-    let onReply: () -> Void
+    var position: AgentInboxRowPosition = .single
     let onOpen: () -> Void
-    var onMarkRead: (() -> Void)? = nil
+    var isSelected: Bool = false
+    var isPinned: Bool = false
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -19,536 +183,253 @@ struct AgentInboxCardView: View {
         ProDesign.Palette(theme: theme)
     }
 
-    private var agentTint: Color {
-        AgentVisuals.agentTint(forSlug: item.agentSlug)
+    private var p3: P3PhosphorPalette {
+        P3PhosphorPalette(isDark: palette.isDark)
     }
 
-    private var isBlocked: Bool {
-        item.status == .blocked
+    private var agentTint: Color {
+        AgentVisuals.agentTint(forSlug: item.agentSlug)
     }
 
     private var isDispatching: Bool {
         activeAction != nil
     }
 
-    private var doneBlue: Color {
-        palette.isDark
-            ? Color(red: 0x0A / 255.0, green: 0x84 / 255.0, blue: 0xFF / 255.0)
-            : Color(red: 0x00 / 255.0, green: 0x66 / 255.0, blue: 0xCC / 255.0)
-    }
-
-    private var statusColor: Color {
+    private var statusDotColor: Color? {
         switch item.status {
-        case .blocked: palette.proBrandAmber
-        case .working: palette.healthy
-        case .done: palette.isDark
-            ? Color(red: 0x32 / 255.0, green: 0xAD / 255.0, blue: 0x9E / 255.0)
-            : Color(red: 0x1B / 255.0, green: 0x7F / 255.0, blue: 0x73 / 255.0)
-        case .idle: palette.neutral
+        case .blocked: p3.p3Phosphor
+        case .working: p3.p31Mint
+        case .done: p3.schematicBlue
+        case .idle: nil
         }
     }
 
-    private var peekBackground: Color {
+    private var titleColor: Color {
         palette.isDark
-            ? Color(red: 0x0C / 255.0, green: 0x0D / 255.0, blue: 0x12 / 255.0)
-            : palette.inputFill
+            ? Color(red: 0xF1 / 255.0, green: 0xF5 / 255.0, blue: 0xF9 / 255.0)
+            : .primary
     }
 
-    private var cardBorderColor: Color {
-        isBlocked ? palette.proBrandAmber.opacity(palette.isDark ? 0.68 : 0.55) : palette.borderSubtle
+    private var summaryColor: Color {
+        palette.isDark
+            ? Color(red: 0x94 / 255.0, green: 0xA3 / 255.0, blue: 0xB8 / 255.0)
+            : .secondary
     }
 
-    private var cardBorderWidth: CGFloat {
-        isBlocked ? 1.25 : 1
+    private var timestampColor: Color {
+        palette.isDark
+            ? Color(red: 0x94 / 255.0, green: 0xA3 / 255.0, blue: 0xB8 / 255.0).opacity(0.85)
+            : .secondary
     }
 
-    private var cardFill: Color {
-        if isBlocked {
-            return palette.isDark
-                ? Color(red: 0x1A / 255.0, green: 0x18 / 255.0, blue: 0x15 / 255.0)
-                : palette.cardFill
+    private var chevronColor: Color {
+        palette.isDark
+            ? Color(red: 0x64 / 255.0, green: 0x74 / 255.0, blue: 0x8B / 255.0).opacity(0.75)
+            : Color(uiColor: .tertiaryLabel)
+    }
+
+    private var rowTitle: String {
+        if let override = item.workspaceNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
         }
-        return palette.cardFill
+        let slug = item.projectSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !slug.isEmpty {
+            return slug
+        }
+        let session = item.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !session.isEmpty {
+            return session
+        }
+        return item.agentName
+    }
+
+    private var rowSummary: String {
+        if item.status == .blocked,
+           let raw = item.blockedPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return Self.singleLineSummary(raw)
+        }
+
+        let lines = item.effectivePreviewLines
+        if !lines.isEmpty {
+            return Self.singleLineSummary(lines.joined(separator: " "))
+        }
+
+        if item.isCached {
+            return "Last known · \(item.hostLabel)"
+        }
+
+        if let path = item.currentPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            return "\(item.hostLabel) · \(path)"
+        }
+
+        return item.hostLabel.isEmpty ? item.agentName : item.hostLabel
+    }
+
+    private var compactTimeText: String? {
+        Self.compactRelativeTime(from: item.lastActivityAt)
+    }
+
+    private var statusAccessibilityText: String {
+        switch item.status {
+        case .blocked: "Waiting"
+        case .working: "Working"
+        case .done: "Done"
+        case .idle: "Idle"
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            headerRow
-            peekBox
-            actionRow
+        HStack(spacing: 12) {
+            agentIcon
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(rowTitle)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(titleColor)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .truncationMode(.tail)
+
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(p3.p3Phosphor.opacity(0.88))
+                            .rotationEffect(.degrees(45))
+                            .accessibilityHidden(true)
+                    }
+                }
+
+                Text(rowSummary)
+                    .font(.footnote)
+                    .foregroundStyle(summaryColor)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 7) {
+                if isDispatching {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if let dotColor = statusDotColor {
+                    ProStatusLED(
+                        color: dotColor,
+                        size: 7,
+                        glow: true,
+                        pulse: false
+                    )
+                }
+
+                if let compactTimeText {
+                    Text(compactTimeText)
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(timestampColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(chevronColor)
+                    .accessibilityHidden(true)
+            }
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(minHeight: 58)
         .background(
-            cardFill,
-            in: RoundedRectangle(cornerRadius: ProDesign.Radius.card, style: .continuous)
+            AgentInboxGroupedRowBackground(
+                position: position,
+                theme: theme,
+                isSelected: isSelected,
+                dividerLeadingInset: 60
+            )
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: ProDesign.Radius.card, style: .continuous)
-                .strokeBorder(cardBorderColor, lineWidth: cardBorderWidth)
-        )
-        .shadow(
-            color: isBlocked ? palette.proBrandAmber.opacity(palette.isDark ? 0.18 : 0.10) : .clear,
-            radius: isBlocked ? 10 : 0,
-            y: isBlocked ? 3 : 0
-        )
-        .contentShape(RoundedRectangle(cornerRadius: ProDesign.Radius.card, style: .continuous))
+        .contentShape(Rectangle())
         .onTapGesture {
             guard !isDispatching else { return }
             AppHaptics.impact(.light)
             onOpen()
         }
-        .accessibilityElement(children: .contain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityDescription)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
-
-    // MARK: - Header
-
-    private var headerRow: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ProSquircleIcon(
-                symbolName: item.agentSymbol,
-                tint: agentTint,
-                size: .row,
-                emphasis: isBlocked ? .selected : .standard,
-                theme: theme,
-                statusLED: item.isCached ? palette.neutral : statusColor,
-                statusGlow: !item.isCached && (isBlocked || item.status == .working)
-            )
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.displayTitle)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                    .truncationMode(.tail)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        hostBadgePill
-
-                        if item.isLive {
-                            liveBadgePill
-                        } else if item.isCached {
-                            cachedBadgePill
-                        }
-
-                        if item.paneCount > 1 {
-                            paneCountBadgePill
-                        }
-
-                        if let date = item.lastActivityAt {
-                            Text(AgentVisuals.relativeActivityString(from: date))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            }
-
-            Spacer(minLength: 6)
-
-            statusPill
-        }
-    }
-
-    private var hostBadgePill: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "server.rack")
-                .font(.caption2)
-                .accessibilityHidden(true)
-            Text(item.hostLabel)
-                .font(.caption2.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(palette.inputFill, in: Capsule())
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var liveBadgePill: some View {
-        Text("Live")
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(palette.running)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(palette.pillFill(for: palette.running), in: Capsule())
-    }
-
-    private var cachedBadgePill: some View {
-        Text("Cached")
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(palette.neutral)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(palette.pillFill(for: palette.neutral), in: Capsule())
-    }
-
-    private var paneCountBadgePill: some View {
-        HStack(spacing: 3) {
-            Image(systemName: "rectangle.split.2x1")
-                .font(.caption2)
-                .accessibilityHidden(true)
-            Text("\(item.paneCount) panes")
-                .font(.caption2.weight(.semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(palette.inputFill, in: Capsule())
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var statusPill: some View {
-        HStack(spacing: 5) {
-            ProStatusLED(
-                color: statusColor,
-                size: 6,
-                glow: isBlocked || item.status == .working,
-                pulse: isBlocked
-            )
-            Text(item.status.displayTitle)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .foregroundStyle(statusColor)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(palette.pillFill(for: statusColor), in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(statusColor.opacity(isBlocked ? 0.55 : 0.30), lineWidth: 0.75)
-        )
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    // MARK: - 2-Line Live Monospace Peek
 
     @ViewBuilder
-    private var peekBox: some View {
-        let lines = item.effectivePreviewLines
-        let displayText: String = {
-            if !lines.isEmpty {
-                return lines.joined(separator: "\n")
-            }
-            if let path = item.currentPath, !path.isEmpty {
-                return path
-            }
-            return item.isCached ? "Last known session · pull to refresh" : item.sessionName
-        }()
+    private var agentIcon: some View {
+        let iconSize: CGFloat = 34
+        let cornerRadius: CGFloat = iconSize * (10.0 / 36.0)
 
-        HStack(alignment: .top, spacing: 8) {
-            Text(displayText)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(lines.isEmpty ? .secondary : .primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            peekBackground,
-            in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
-                .strokeBorder(
-                    isBlocked ? palette.proBrandAmber.opacity(0.24) : palette.borderSubtle.opacity(0.65),
-                    lineWidth: 0.75
-                )
-        )
-        .accessibilityLabel("Terminal preview: \(displayText)")
-    }
-
-    // MARK: - Inline Quick Actions
-
-    private var actionRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if isBlocked {
-                    approveButton
-                    denyButton
-                    replyButton
-                }
-                if item.status == .done, onMarkRead != nil {
-                    markReadButton
-                }
-                openButton
-            }
-        }
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-    }
-
-    private var approveButton: some View {
-        Button {
-            AppHaptics.impact(.medium)
-            onApprove()
-        } label: {
-            HStack(spacing: 5) {
-                if activeAction == .approve {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(palette.proBrandAmberButtonInk)
-                } else {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                Text("Approve")
-                    .font(.caption.weight(.bold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .foregroundStyle(palette.proBrandAmberButtonInk)
-            .padding(.horizontal, 13)
-            .frame(minHeight: ProDesign.Layout.minTapTarget)
-            .background(palette.proBrandAmber, in: Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(isDispatching)
-        .opacity(isDispatching && activeAction != .approve ? 0.45 : 1)
-        .accessibilityLabel("Approve \(item.displayTitle)")
-    }
-
-    private var denyButton: some View {
-        Button {
-            AppHaptics.impact(.light)
-            onDeny()
-        } label: {
-            HStack(spacing: 5) {
-                if activeAction == .deny {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(palette.critical)
-                } else {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                Text("Deny")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .foregroundStyle(palette.critical)
-            .padding(.horizontal, 12)
-            .frame(minHeight: ProDesign.Layout.minTapTarget)
-            .background(palette.pillFill(for: palette.critical), in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(palette.critical.opacity(0.38), lineWidth: 0.75)
+        if let customAsset = AgentCustomIcons.assetName(
+            forSlug: item.agentSlug,
+            fallbackName: item.agentName,
+            sessionName: item.sessionName
+        ) {
+            AgentBadgeImageView(
+                assetName: customAsset,
+                fallbackSymbol: item.agentSymbol,
+                tint: agentTint,
+                size: iconSize,
+                isDark: palette.isDark
             )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(isDispatching)
-        .opacity(isDispatching && activeAction != .deny ? 0.45 : 1)
-        .accessibilityLabel("Deny \(item.displayTitle)")
-    }
-
-    private var replyButton: some View {
-        Button {
-            AppHaptics.impact(.light)
-            onReply()
-        } label: {
-            HStack(spacing: 5) {
-                if activeAction == .reply {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: "text.bubble")
-                        .font(.caption.weight(.semibold))
-                }
-                Text("Reply…")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(agentTint.opacity(palette.isDark ? 0.20 : 0.14))
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(agentTint.opacity(palette.isDark ? 0.38 : 0.30), lineWidth: 0.6)
+                Image(systemName: item.agentSymbol)
+                    .font(.system(size: iconSize * 0.44, weight: .semibold))
+                    .foregroundStyle(agentTint)
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-            .frame(minHeight: ProDesign.Layout.minTapTarget)
-            .background(palette.inputFill, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(isDispatching)
-        .opacity(isDispatching && activeAction != .reply ? 0.45 : 1)
-        .accessibilityLabel("Reply to \(item.displayTitle)")
-    }
-
-    private var markReadButton: some View {
-        Button {
-            AppHaptics.impact(.light)
-            onMarkRead?()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.circle")
-                    .font(.caption.weight(.semibold))
-                Text("Mark Read")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .foregroundStyle(doneBlue)
-            .padding(.horizontal, 12)
-            .frame(minHeight: ProDesign.Layout.minTapTarget)
-            .background(palette.pillFill(for: doneBlue), in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(doneBlue.opacity(0.36), lineWidth: 0.75)
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(isDispatching)
-        .opacity(isDispatching ? 0.45 : 1)
-        .accessibilityLabel("Mark \(item.displayTitle) as read")
-    }
-
-    private var openButton: some View {
-        Button {
-            AppHaptics.impact(.light)
-            onOpen()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "terminal")
-                    .font(.caption.weight(.semibold))
-                Text(item.isLive ? "Open" : (item.isCached ? "Reattach" : "Open"))
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .foregroundStyle(isBlocked ? .secondary : agentTint)
-            .padding(.horizontal, 12)
-            .frame(minHeight: ProDesign.Layout.minTapTarget)
-            .background(
-                isBlocked ? palette.inputFill : palette.pillFill(for: agentTint),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        isBlocked ? palette.borderSubtle : agentTint.opacity(0.36),
-                        lineWidth: 0.75
-                    )
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(isDispatching)
-        .opacity(isDispatching ? 0.45 : 1)
-        .accessibilityLabel("Open \(item.displayTitle) terminal")
-    }
-}
-
-/// Sleek horizontal filter chip bar pinned at the top of the Agent Inbox.
-struct AgentInboxFilterBar: View {
-    @Binding var selectedFilter: AgentInboxFilter
-    let totalCount: Int
-    let blockedCount: Int
-    let workingCount: Int
-    let doneCount: Int
-    let idleCount: Int
-    let theme: TerminalTheme
-
-    private var palette: ProDesign.Palette {
-        ProDesign.Palette(theme: theme)
-    }
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(AgentInboxFilter.allCases) { filter in
-                    chip(for: filter)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-        .background(.bar)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.5)
+            .frame(width: iconSize, height: iconSize)
+            .accessibilityHidden(true)
         }
     }
 
-    private func count(for filter: AgentInboxFilter) -> Int {
-        switch filter {
-        case .all: totalCount
-        case .blocked: blockedCount
-        case .working: workingCount
-        case .done: doneCount
-        case .idle: idleCount
+    private var accessibilityDescription: String {
+        var parts = [rowTitle]
+        if isPinned {
+            parts.append("Pinned")
         }
+        parts.append(contentsOf: [statusAccessibilityText, rowSummary])
+        if let compactTimeText {
+            parts.append(compactTimeText)
+        }
+        return parts.joined(separator: ", ")
     }
 
-    private func tint(for filter: AgentInboxFilter) -> Color {
-        switch filter {
-        case .all: palette.accent
-        case .blocked: blockedCount > 0 ? palette.proBrandAmber : palette.neutral
-        case .working: workingCount > 0 ? palette.healthy : palette.neutral
-        case .done: palette.isDark
-            ? Color(red: 0x32 / 255.0, green: 0xAD / 255.0, blue: 0x9E / 255.0)
-            : Color(red: 0x1B / 255.0, green: 0x7F / 255.0, blue: 0x73 / 255.0)
-        case .idle: palette.neutral
-        }
+    static func singleLineSummary(_ raw: String) -> String {
+        raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 
-    private func chip(for filter: AgentInboxFilter) -> some View {
-        let isSelected = selectedFilter == filter
-        let chipCount = count(for: filter)
-        let chipTint = tint(for: filter)
-        let label = filter == .all ? filter.title : "\(filter.title) (\(chipCount))"
-        let selectedForeground: Color = (filter == .blocked && blockedCount > 0)
-            ? palette.proBrandAmberButtonInk
-            : (palette.isDark ? Color(red: 0x12 / 255.0, green: 0x13 / 255.0, blue: 0x18 / 255.0) : .white)
-
-        return Button {
-            AppHaptics.impact(.light)
-            withAnimation(.easeInOut(duration: 0.16)) {
-                selectedFilter = filter
-            }
-        } label: {
-            Text(label)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(isSelected ? selectedForeground : chipTint)
-                .padding(.horizontal, 12)
-                .frame(minHeight: ProDesign.Layout.minTapTarget - 8)
-                .background(
-                    isSelected ? chipTint : palette.pillFill(for: chipTint),
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            chipTint.opacity(isSelected ? 0.9 : 0.35),
-                            lineWidth: isSelected ? 1 : 0.75
-                        )
-                )
-                .contentShape(Capsule())
+    static func compactRelativeTime(from date: Date?, now: Date = .now) -> String? {
+        guard let date else { return nil }
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 {
+            return "now"
         }
-        .buttonStyle(.plain)
-        .frame(minHeight: ProDesign.Layout.minTapTarget)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        let minutes = seconds / 60
+        if minutes < 60 {
+            return "\(minutes)m"
+        }
+        let hours = minutes / 60
+        if hours < 24 {
+            return "\(hours)h"
+        }
+        let days = hours / 24
+        if days < 7 {
+            return "\(days)d"
+        }
+        return "\(days / 7)w"
     }
 }
 

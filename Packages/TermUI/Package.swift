@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "TermUI",
-    platforms: [.iOS(.v18)],
+    platforms: [.iOS(.v18), .macCatalyst(.v18)],
     products: [.library(name: "TermUI", targets: ["TermUI"])],
     dependencies: [.package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.11.2")],
     targets: [

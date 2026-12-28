@@ -1,3 +1,4 @@
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
 import ActivityKit
 import Store
 import SwiftUI
@@ -184,3 +185,4 @@ struct AgentLiveActivityWidget: Widget {
         }
     }
 }
+#endif

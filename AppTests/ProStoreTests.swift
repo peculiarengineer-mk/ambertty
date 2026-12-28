@@ -91,6 +91,15 @@ final class ProStoreTests: XCTestCase {
         )
     }
 
+    func testIsSandboxReceiptDetection() {
+        let sandboxURL = URL(fileURLWithPath: "/var/mobile/Containers/Data/Application/123/StoreKit/sandboxReceipt")
+        let productionURL = URL(fileURLWithPath: "/var/mobile/Containers/Data/Application/123/StoreKit/receipt")
+
+        XCTAssertTrue(ProStore.isSandboxReceipt(receiptURL: sandboxURL))
+        XCTAssertFalse(ProStore.isSandboxReceipt(receiptURL: productionURL))
+        XCTAssertFalse(ProStore.isSandboxReceipt(receiptURL: nil))
+    }
+
     @MainActor
     func testInitialProStoreState() {
         let store = ProStore()

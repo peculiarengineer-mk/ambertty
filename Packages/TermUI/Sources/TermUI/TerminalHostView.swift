@@ -1,5 +1,7 @@
+import CoreText
 import SwiftUI
 import UIKit
+import ObjectiveC.runtime
 import SwiftTerm
 import UniformTypeIdentifiers
 
@@ -8,6 +10,7 @@ import UniformTypeIdentifiers
 public final class TerminalController {
     public static let minFontSize: CGFloat = 8
     public static let maxFontSize: CGFloat = 32
+    public static let defaultScrollbackLines: Int = 2_000
 
     weak var view: HostTerminalView?
     weak var io: (any TerminalIO)?
@@ -42,6 +45,103 @@ public final class TerminalController {
     /// Sends bytes to the remote side as if typed.
     public func send(_ bytes: [UInt8]) { io?.send(bytes) }
 
+    /// Extracts all scrollback and visible viewport lines from the attached terminal buffer in top-to-bottom order.
+    /// Trailing unwritten empty viewport rows are trimmed so indices remain 1-to-1 with SwiftTerm buffer rows.
+    public func scrollbackLines() -> [String] {
+        guard let view else { return [] }
+        let terminal = view.getTerminal()
+        var lines: [String] = []
+
+        if terminal.getScrollInvariantLine(row: 0) != nil {
+            var row = 0
+            while let bufferLine = terminal.getScrollInvariantLine(row: row) {
+                let translated = bufferLine.translateToString(
+                    trimRight: true,
+                    startCol: 0,
+                    endCol: -1,
+                    skipNullCellsFollowingWide: true,
+                    characterProvider: { terminal.getCharacter(for: $0) }
+                ).replacingOccurrences(of: "\u{0}", with: " ")
+                lines.append(translated)
+                row += 1
+            }
+        } else {
+            let data = terminal.getBufferAsData(kind: .active, encoding: .utf8)
+            var decoded = String(decoding: data, as: UTF8.self)
+            if decoded.hasSuffix("\n") {
+                decoded.removeLast()
+            }
+            if !decoded.isEmpty {
+                lines = decoded
+                    .split(separator: "\n", omittingEmptySubsequences: false)
+                    .map { Self.cleanBufferDataLine(String($0)) }
+            }
+        }
+
+        while let last = lines.last, last.isEmpty {
+            lines.removeLast()
+        }
+        return lines
+    }
+
+    /// Scrolls the terminal scroll view to center `row` (zero-based buffer row index) when in normal buffer mode.
+    /// Returns `true` when the terminal viewport is in normal scrollback mode and positioned for `row`.
+    @discardableResult
+    public func scrollToBufferRow(_ row: Int, animated: Bool = true) -> Bool {
+        guard let view, row >= 0 else { return false }
+        let terminal = view.getTerminal()
+        guard !terminal.isCurrentBufferAlternate, view.bounds.height > 0 else {
+            return false
+        }
+        let ctFont = view.font as CTFont
+        let cellHeight = max(
+            1,
+            ceil(CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont))
+        )
+        let maxOffsetY = max(0, view.contentSize.height - view.bounds.height)
+        let rowTopY = CGFloat(row) * cellHeight
+        let centeredY = rowTopY - (view.bounds.height - cellHeight) * 0.5
+        let targetOffsetY = min(max(0, centeredY), maxOffsetY)
+        view.setContentOffset(CGPoint(x: view.contentOffset.x, y: targetOffsetY), animated: animated)
+        view.setNeedsDisplay(view.bounds)
+        return true
+    }
+
+    private static func cleanBufferDataLine(_ raw: String) -> String {
+        guard raw.contains("\u{0}") else { return raw }
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var previousWasWide = false
+        for scalar in raw.unicodeScalars {
+            if scalar.value == 0 {
+                if previousWasWide {
+                    previousWasWide = false
+                    continue
+                }
+                out.unicodeScalars.append(" ")
+                previousWasWide = false
+            } else {
+                out.unicodeScalars.append(scalar)
+                previousWasWide = isLikelyWideScalar(scalar)
+            }
+        }
+        return out
+    }
+
+    private static func isLikelyWideScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return scalar.properties.isEmojiPresentation
+            || (0x1100...0x115F).contains(v)
+            || (0x2E80...0xA4CF).contains(v)
+            || (0xAC00...0xD7A3).contains(v)
+            || (0xF900...0xFAFF).contains(v)
+            || (0xFE10...0xFE6F).contains(v)
+            || (0xFF01...0xFF60).contains(v)
+            || (0xFFE0...0xFFE6).contains(v)
+            || (0x1F000...0x1FAFF).contains(v)
+            || (0x20000...0x3FFFD).contains(v)
+    }
+
     static func clampFontSize(_ size: CGFloat) -> CGFloat {
         guard !size.isNaN else { return 14 }
         return min(max(size, minFontSize), maxFontSize)
@@ -65,7 +165,111 @@ public final class TerminalController {
     }
 }
 
-/// TerminalView subclass that exposes extra key commands for the hardware-keyboard layer (T6) and pinch-to-zoom.
+enum TerminalTouchScrollMode: Equatable, Sendable {
+    case mouseWheel
+    case alternateArrows
+    case nativeScrollback
+}
+
+struct TerminalScrollAccumulator: Sendable {
+    private(set) var remainder: CGFloat = 0
+
+    /// Accumulates vertical pan translation in points and returns a signed count of scroll lines.
+    /// Positive values scroll up toward older history (finger drags down); negative values scroll down.
+    mutating func consume(deltaY: CGFloat, lineHeight: CGFloat) -> Int {
+        guard deltaY.isFinite, lineHeight.isFinite else { return 0 }
+        let step = max(TerminalTouchScroll.minimumLineHeight, lineHeight)
+        remainder += deltaY
+        let quotient = remainder / step
+        guard quotient.isFinite, abs(quotient) < CGFloat(Int.max / 2) else {
+            remainder = 0
+            return 0
+        }
+        let lines = Int(quotient)
+        remainder -= CGFloat(lines) * step
+        return lines
+    }
+
+    mutating func reset() {
+        remainder = 0
+    }
+}
+
+enum TerminalTouchScroll {
+    static let minimumLineHeight: CGFloat = 16
+    static let flickVelocityThreshold: CGFloat = 400
+    static let flickVelocityPerStep: CGFloat = 350
+    static let maxFlickSteps: Int = 5
+
+    static func mode(
+        allowMouseReporting: Bool,
+        mouseModeActive: Bool,
+        isAlternateBuffer: Bool
+    ) -> TerminalTouchScrollMode {
+        if allowMouseReporting && mouseModeActive {
+            return .mouseWheel
+        }
+        if isAlternateBuffer {
+            return .alternateArrows
+        }
+        return .nativeScrollback
+    }
+
+    static func mouseWheelButton(scrollUp: Bool) -> Int {
+        scrollUp ? 4 : 5
+    }
+
+    static func alternateArrowBytes(scrollUp: Bool, applicationCursor: Bool) -> [UInt8] {
+        switch (scrollUp, applicationCursor) {
+        case (true, true):   return [0x1B, 0x4F, 0x41] // ESC O A
+        case (false, true):  return [0x1B, 0x4F, 0x42] // ESC O B
+        case (true, false):  return [0x1B, 0x5B, 0x41] // ESC [ A
+        case (false, false): return [0x1B, 0x5B, 0x42] // ESC [ B
+        }
+    }
+
+    static func flickSteps(velocityY: CGFloat) -> Int {
+        guard velocityY.isFinite else { return 0 }
+        let magnitude = abs(velocityY)
+        guard magnitude > flickVelocityThreshold else { return 0 }
+        let raw = Int(((magnitude - flickVelocityThreshold) / flickVelocityPerStep).rounded(.down)) + 1
+        let clamped = min(maxFlickSteps, max(1, raw))
+        return velocityY > 0 ? clamped : -clamped
+    }
+
+    static func gridLocation(
+        point: CGPoint,
+        bounds: CGSize,
+        cols: Int,
+        rows: Int
+    ) -> (col: Int, row: Int, pixelX: Int, pixelY: Int) {
+        let safeCols = max(1, cols)
+        let safeRows = max(1, rows)
+        let clampedX = min(max(point.x, 0), max(0, bounds.width))
+        let clampedY = min(max(point.y, 0), max(0, bounds.height))
+        let cellW = bounds.width > 0 ? bounds.width / CGFloat(safeCols) : 1
+        let cellH = bounds.height > 0 ? bounds.height / CGFloat(safeRows) : 1
+        let col = min(max(0, Int(clampedX / cellW)), safeCols - 1)
+        let row = min(max(0, Int(clampedY / cellH)), safeRows - 1)
+        return (col, row, Int(clampedX.rounded(.towardZero)), Int(clampedY.rounded(.towardZero)))
+    }
+}
+
+private final class ScrollPanGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var host: HostTerminalView?
+
+    init(host: HostTerminalView) {
+        self.host = host
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let host, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+        return host.shouldBeginScrollPan(pan)
+    }
+}
+
+/// TerminalView subclass that exposes extra key commands for the hardware-keyboard layer (T6),
+/// pinch-to-zoom, and vertical touch scrolling for mouse-reporting and alternate-screen apps.
 final class HostTerminalView: TerminalView {
     var extraKeyCommands: [UIKeyCommand] = []
     var keyCommandHandler: ((UIKeyCommand) -> Void)?
@@ -74,21 +278,157 @@ final class HostTerminalView: TerminalView {
     private var fontPinchGesture: UIPinchGestureRecognizer?
     private var pinchStartFontSize: CGFloat = 14
     private let selectionFeedback = UISelectionFeedbackGenerator()
+    private(set) var scrollPanGesture: UIPanGestureRecognizer?
+    private lazy var scrollPanDelegate = ScrollPanGestureDelegate(host: self)
+    private var scrollAccumulator = TerminalScrollAccumulator()
+    private var scrollTouchLocation: (col: Int, row: Int, pixelX: Int, pixelY: Int) = (0, 0, 0, 0)
+
+    /// SwiftTerm 1.11.2 declares `UIKeyInput.hasText` as `public` (not `open`) and returns
+    /// `!textInputStorage.isEmpty`. Whenever the local shadow buffer is empty (after Return,
+    /// paste, shell history recall, tab switch, or backspacing past newly typed text), UIKit
+    /// sees `hasText == false` and stops auto-repeating `deleteBackward()` after a single press
+    /// on both software and hardware keyboards.
+    ///
+    /// Registering an Objective-C `hasText` implementation directly on `HostTerminalView` overrides
+    /// `TerminalView`'s `UIKeyInput` getter for UIKit without mutating `TerminalView` globally or
+    /// disrupting IME composition, dictation, selection, or modifiers.
+    private static let installHasTextOverride: Void = {
+        let selector = #selector(getter: UIKeyInput.hasText)
+        let impl: @convention(c) (AnyObject, Selector) -> Bool = { _, _ in true }
+        let imp = unsafeBitCast(impl, to: IMP.self)
+        let added: Bool
+        if let superMethod = class_getInstanceMethod(TerminalView.self, selector),
+           let encoding = method_getTypeEncoding(superMethod) {
+            added = class_addMethod(HostTerminalView.self, selector, imp, encoding)
+        } else {
+            added = "B@:".withCString { encoding in
+                class_addMethod(HostTerminalView.self, selector, imp, encoding)
+            }
+        }
+        assert(added, "Failed to install HostTerminalView.hasText override")
+    }()
 
     override init(frame: CGRect) {
+        _ = Self.installHasTextOverride
         super.init(frame: frame)
-        installPinchGesture()
+        installCustomGestures()
     }
 
     required init?(coder: NSCoder) {
+        _ = Self.installHasTextOverride
         super.init(coder: coder)
-        installPinchGesture()
+        installCustomGestures()
     }
 
-    private func installPinchGesture() {
+    private func installCustomGestures() {
+        getTerminal().changeHistorySize(TerminalController.defaultScrollbackLines)
+
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         addGestureRecognizer(pinch)
         fontPinchGesture = pinch
+
+        let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(handleScrollPan(_:)))
+        scrollPan.maximumNumberOfTouches = 1
+        scrollPan.allowedScrollTypesMask = .all
+        scrollPan.delegate = scrollPanDelegate
+        addGestureRecognizer(scrollPan)
+        panGestureRecognizer.require(toFail: scrollPan)
+        scrollPanGesture = scrollPan
+    }
+
+    /// Prevent SwiftTerm's default `panMouseGesture` from hijacking vertical drags as left-click-drags.
+    /// Single/double/triple tap gestures for mouse clicks remain installed by `TerminalView.setupGestures()`.
+    override func mouseModeChanged(source: Terminal) {}
+
+    func currentScrollMode() -> TerminalTouchScrollMode {
+        let terminal = getTerminal()
+        return TerminalTouchScroll.mode(
+            allowMouseReporting: allowMouseReporting,
+            mouseModeActive: terminal.mouseMode != .off,
+            isAlternateBuffer: terminal.isCurrentBufferAlternate
+        )
+    }
+
+    func shouldBeginScrollPan(_ gesture: UIPanGestureRecognizer) -> Bool {
+        guard !selectionActive else { return false }
+        guard currentScrollMode() != .nativeScrollback else { return false }
+        let velocity = gesture.velocity(in: self)
+        if abs(velocity.x) > abs(velocity.y) {
+            return false
+        }
+        return true
+    }
+
+    func emitScrollSteps(_ steps: Int) {
+        guard steps != 0 else { return }
+        let terminal = getTerminal()
+        let mode = currentScrollMode()
+        let scrollUp = steps > 0
+        let count = abs(steps)
+
+        switch mode {
+        case .mouseWheel:
+            let button = TerminalTouchScroll.mouseWheelButton(scrollUp: scrollUp)
+            let flags = terminal.encodeButton(
+                button: button,
+                release: false,
+                shift: false,
+                meta: false,
+                control: false
+            )
+            for _ in 0..<count {
+                terminal.sendEvent(
+                    buttonFlags: flags,
+                    x: scrollTouchLocation.col,
+                    y: scrollTouchLocation.row,
+                    pixelX: scrollTouchLocation.pixelX,
+                    pixelY: scrollTouchLocation.pixelY
+                )
+            }
+        case .alternateArrows:
+            let bytes = TerminalTouchScroll.alternateArrowBytes(
+                scrollUp: scrollUp,
+                applicationCursor: terminal.applicationCursor
+            )
+            for _ in 0..<count {
+                terminalDelegate?.send(source: self, data: bytes[...])
+            }
+        case .nativeScrollback:
+            break
+        }
+    }
+
+    @objc private func handleScrollPan(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            scrollAccumulator.reset()
+            let terminal = getTerminal()
+            let raw = gesture.location(in: self)
+            let viewportPoint = CGPoint(x: raw.x - contentOffset.x, y: raw.y - contentOffset.y)
+            scrollTouchLocation = TerminalTouchScroll.gridLocation(
+                point: viewportPoint,
+                bounds: bounds.size,
+                cols: terminal.cols,
+                rows: terminal.rows
+            )
+        case .changed:
+            let translation = gesture.translation(in: self)
+            gesture.setTranslation(.zero, in: self)
+            let steps = scrollAccumulator.consume(deltaY: translation.y, lineHeight: font.lineHeight)
+            if steps != 0 {
+                emitScrollSteps(steps)
+            }
+        case .ended:
+            let flick = TerminalTouchScroll.flickSteps(velocityY: gesture.velocity(in: self).y)
+            if flick != 0 {
+                emitScrollSteps(flick)
+            }
+            scrollAccumulator.reset()
+        case .cancelled, .failed:
+            scrollAccumulator.reset()
+        default:
+            break
+        }
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {

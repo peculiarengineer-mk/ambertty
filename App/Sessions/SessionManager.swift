@@ -327,6 +327,35 @@ final class LiveSession: Identifiable {
         TmuxAttach.send(command, via: bridge)
     }
 
+    /// Splits `command + "\r"` into UTF-8 byte chunks of at most `chunkSize` bytes without splitting
+    /// multi-byte Unicode scalars across chunk boundaries.
+    nonisolated static func chunkedLaunchPayloads(for command: String, chunkSize: Int = 128) -> [[UInt8]] {
+        let maxBytes = max(1, chunkSize)
+        let payload = command + "\r"
+        var chunks: [[UInt8]] = []
+        var current: [UInt8] = []
+        current.reserveCapacity(min(maxBytes, payload.utf8.count))
+
+        for scalar in payload.unicodeScalars {
+            let scalarBytes = Array(scalar.utf8)
+            if !current.isEmpty && current.count + scalarBytes.count > maxBytes {
+                chunks.append(current)
+                current = []
+                current.reserveCapacity(maxBytes)
+            }
+            current.append(contentsOf: scalarBytes)
+            if current.count >= maxBytes {
+                chunks.append(current)
+                current = []
+                current.reserveCapacity(maxBytes)
+            }
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
     /// Dispatches `pendingLaunchCommand` once after the shell connects and clears it so reconnects never re-send.
     func dispatchPendingLaunchCommandIfReady() {
         guard connectionStatus == .connected,
@@ -338,20 +367,26 @@ final class LiveSession: Identifiable {
         guard !command.isEmpty else { return }
 
         let targetBridge = bridge
+        let chunks = Self.chunkedLaunchPayloads(for: command)
         launchCommandTask?.cancel()
         launchCommandTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled,
-                  let self,
-                  self.connectionStatus == .connected,
-                  self.bridge === targetBridge else {
-                return
+            try? await Task.sleep(for: .milliseconds(450))
+            for (index, chunk) in chunks.enumerated() {
+                guard !Task.isCancelled,
+                      let self,
+                      self.connectionStatus == .connected,
+                      self.bridge === targetBridge else {
+                    return
+                }
+                if targetBridge.onUserInput != nil {
+                    self.suppressedDirectInputCount += 1
+                    self.suppressedTurnArmCount += 1
+                }
+                targetBridge.send(chunk)
+                if index + 1 < chunks.count {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
             }
-            if targetBridge.onUserInput != nil {
-                self.suppressedDirectInputCount += 1
-                self.suppressedTurnArmCount += 1
-            }
-            targetBridge.send(Array((command + "\r").utf8))
         }
     }
 
@@ -581,9 +616,22 @@ final class SessionManager {
     private(set) var pendingMergeBackSessionID: UUID?
     private(set) var pendingNewTabRequestID: UUID?
     private(set) var cacheRevision: Int = 0
+    private(set) var agentControlPresentationCount: Int = 0
     let cacheDefaults: UserDefaults
     let widgetDefaults: UserDefaults?
     var onSessionsChanged: (() -> Void)?
+
+    var isPresentingAgentControl: Bool {
+        agentControlPresentationCount > 0
+    }
+
+    func beginAgentControlPresentation() {
+        agentControlPresentationCount += 1
+    }
+
+    func endAgentControlPresentation() {
+        agentControlPresentationCount = max(0, agentControlPresentationCount - 1)
+    }
 
     init(cacheDefaults: UserDefaults = .standard, widgetDefaults: UserDefaults? = nil) {
         self.cacheDefaults = cacheDefaults

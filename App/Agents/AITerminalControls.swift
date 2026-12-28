@@ -8,6 +8,8 @@ import TermUI
 struct AITerminalControlsOverlay: View {
     @Bindable var live: LiveSession
     let theme: TerminalTheme
+    var composerToggleSequence: UInt64 = 0
+    var isCompactDockActive: Bool = false
     var onOpenGitDiff: (() -> Void)? = nil
     var onOpenDevPreview: (() -> Void)? = nil
 
@@ -94,6 +96,7 @@ struct AITerminalControlsOverlay: View {
                 isConnected: isConnected,
                 canPreview: canUseSSH,
                 isTmuxBacked: live.isTmuxBacked,
+                isFloatingCompact: isCompactDockActive && !isComposerExpanded,
                 theme: theme,
                 onSendText: { sequence in
                     sendRaw(sequence)
@@ -142,6 +145,14 @@ struct AITerminalControlsOverlay: View {
             DevServerPreviewSheet(live: live)
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 .tint(theme.accentColor)
+        }
+        .onChange(of: composerToggleSequence) { _, newValue in
+            guard newValue > 0 else { return }
+            if isComposerExpanded {
+                collapseComposer()
+            } else {
+                expandComposer()
+            }
         }
         .onChange(of: isComposerFocused) { _, focused in
             if focused {
@@ -352,6 +363,7 @@ struct AIQuickActionBar: View {
     let isConnected: Bool
     let canPreview: Bool
     var isTmuxBacked: Bool = false
+    var isFloatingCompact: Bool = false
     let theme: TerminalTheme
     let onSendText: (String) -> Void
     let onOpenGitDiff: () -> Void
@@ -379,12 +391,47 @@ struct AIQuickActionBar: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.5)
+        Group {
+            if isFloatingCompact {
+                barContent
+                    .background(
+                        theme.isDark
+                            ? Color(red: 19 / 255, green: 22 / 255, blue: 27 / 255)
+                            : Color(uiColor: .secondarySystemGroupedBackground),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                theme.isDark
+                                    ? Color(red: 36 / 255, green: 41 / 255, blue: 51 / 255)
+                                    : Color.black.opacity(0.10),
+                                lineWidth: 1
+                            )
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.top, 4)
+            } else {
+                VStack(spacing: 0) {
+                    if !theme.isDark {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                    }
 
-            HStack(spacing: 0) {
+                    barContent
+                }
+                .background(
+                    theme.isDark
+                        ? Color(red: 12 / 255, green: 14 / 255, blue: 17 / 255)
+                        : theme.backgroundColor.opacity(0.94)
+                )
+            }
+        }
+    }
+
+    private var barContent: some View {
+        HStack(spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         actionChip(
@@ -498,13 +545,6 @@ struct AIQuickActionBar: View {
                     .padding(.trailing, 10)
                     .padding(.vertical, 6)
             }
-        }
-        .background {
-            ZStack {
-                theme.backgroundColor.opacity(0.84)
-                Rectangle().fill(.ultraThinMaterial)
-            }
-        }
     }
 
     private func actionChip(
@@ -821,12 +861,11 @@ struct AIPromptComposerView: View {
             .frame(maxWidth: 640)
             .frame(maxWidth: .infinity)
         }
-        .background {
-            ZStack {
-                theme.backgroundColor.opacity(0.90)
-                Rectangle().fill(.ultraThinMaterial)
-            }
-        }
+        .background(
+            theme.isDark
+                ? Color(red: 19 / 255, green: 22 / 255, blue: 27 / 255)
+                : theme.backgroundColor.opacity(0.96)
+        )
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
             selectedPhotoItem = nil

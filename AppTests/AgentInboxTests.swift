@@ -236,39 +236,39 @@ final class AgentInboxTests: XCTestCase {
 
         let approveCmd = TMuxSessionHelper.sendKeysCommand(sessionName: session, text: "y", pressEnter: true)
         XCTAssertTrue(approveCmd.hasPrefix("sh -c '"))
-        XCTAssertTrue(approveCmd.contains("tmux send-keys -t \"$target\" -l -- \"$text\" && tmux send-keys -t \"$target\" Enter"))
-        XCTAssertTrue(approveCmd.contains("tmux -S \"$sock\" send-keys -t \"$target\" -l -- \"$text\" && tmux -S \"$sock\" send-keys -t \"$target\" Enter"))
-        XCTAssertTrue(approveCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'y'"))
+        XCTAssertTrue(approveCmd.contains("tmux send-keys -t \"$_pid\" -l -- \"$text\" && { sleep 0.05 2>/dev/null || true; } && tmux send-keys -t \"$_pid\" Enter"))
+        XCTAssertTrue(approveCmd.contains("tmux -S \"$sock\" send-keys -t \"$_pid\" -l -- \"$text\" && { sleep 0.05 2>/dev/null || true; } && tmux -S \"$sock\" send-keys -t \"$_pid\" Enter"))
+        XCTAssertTrue(approveCmd.hasSuffix(" _ 'termapp-ai-claude-repo' 'y'"))
 
         let denyCmd = TMuxSessionHelper.sendKeysCommand(sessionName: session, text: "n", pressEnter: true)
         XCTAssertTrue(denyCmd.hasPrefix("sh -c '"))
-        XCTAssertTrue(denyCmd.contains("tmux send-keys -t \"$target\" -l -- \"$text\" && tmux send-keys -t \"$target\" Enter"))
-        XCTAssertTrue(denyCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'n'"))
+        XCTAssertTrue(denyCmd.contains("tmux send-keys -t \"$_pid\" -l -- \"$text\" && { sleep 0.05 2>/dev/null || true; } && tmux send-keys -t \"$_pid\" Enter"))
+        XCTAssertTrue(denyCmd.hasSuffix(" _ 'termapp-ai-claude-repo' 'n'"))
 
         // Reply containing single quotes, double quotes, variables, semicolons, and newlines.
         let trickyReply = "Let's check \"status\" & $USER;\nline 2"
         let replyCmd = TMuxSessionHelper.sendKeysCommand(sessionName: session, text: trickyReply, pressEnter: true)
         XCTAssertTrue(replyCmd.hasPrefix("sh -c '"))
-        XCTAssertTrue(replyCmd.contains("-l -- \"$text\""))
-        XCTAssertTrue(replyCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'Let'\\''s check \"status\" & $USER;\nline 2'"))
+        XCTAssertTrue(replyCmd.contains("load-buffer -b _termapp_paste - && tmux paste-buffer -p -d -b _termapp_paste -t \"$_pid\""))
+        XCTAssertTrue(replyCmd.hasSuffix(" _ 'termapp-ai-claude-repo' 'Let'\\''s check \"status\" & $USER;\nline 2'"))
 
         // Without pressEnter, no trailing Enter dispatch.
         let noEnterCmd = TMuxSessionHelper.sendKeysCommand(sessionName: session, text: "draft", pressEnter: false)
         XCTAssertTrue(noEnterCmd.hasPrefix("sh -c '"))
-        XCTAssertTrue(noEnterCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'draft'"))
+        XCTAssertTrue(noEnterCmd.hasSuffix(" _ 'termapp-ai-claude-repo' 'draft'"))
         XCTAssertFalse(noEnterCmd.contains("Enter"))
 
         // Special key commands quote target and strip control newlines from key names.
         let escCmd = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: session, key: "Escape")
         XCTAssertTrue(escCmd.hasPrefix("sh -c '"))
-        XCTAssertTrue(escCmd.contains("tmux -S \"$sock\" send-keys -t \"$target\" \"$key\""))
-        XCTAssertTrue(escCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'Escape'"))
+        XCTAssertTrue(escCmd.contains("tmux -S \"$sock\" send-keys -t \"$_pid\" \"$key\""))
+        XCTAssertTrue(escCmd.hasSuffix(" _ 'termapp-ai-claude-repo' 'Escape'"))
 
         let ctrlCCmd = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: session, key: "C-c\n")
-        XCTAssertTrue(ctrlCCmd.hasSuffix(" _ '=termapp-ai-claude-repo' 'C-c'"))
+        XCTAssertTrue(ctrlCCmd.hasSuffix(" _ 'termapp-ai-claude-repo' 'C-c'"))
 
         let btabCmd = TMuxSessionHelper.sendSpecialKeyCommand(sessionName: "s'1\n", key: "BTab")
-        XCTAssertTrue(btabCmd.hasSuffix(" _ '=s'\\''1' 'BTab'"))
+        XCTAssertTrue(btabCmd.hasSuffix(" _ 's'\\''1' 'BTab'"))
     }
 
     // MARK: - Deduplicated Tab Badge Count
@@ -404,6 +404,8 @@ final class AgentInboxTests: XCTestCase {
         liveA.agentActivityState = .waitingForApproval(prompt: "Approve on Host A?")
 
         // Host A also has a plain non-AI live session waiting for approval (no aiAgentContext).
+        // Because AgentsDashboardView.allInboxItems only includes AI sessions, plain live sessions
+        // must NOT inflate the Agents tab badge count.
         let stubPlain = InboxStubSession()
         let livePlain = manager.open(
             hostID: hostA,
@@ -418,7 +420,8 @@ final class AgentInboxTests: XCTestCase {
             manager.close(livePlain.id)
         }
 
-        // Host B has a cached blocked session with the EXACT same `sharedSessionName` (plus a duplicate cache entry).
+        // Host B has a cached blocked session with the EXACT same `sharedSessionName` (plus a duplicate cache entry
+        // and a non-AI cached entry that should be ignored).
         let cached: [CachedAISession] = [
             CachedAISession(
                 hostID: hostB,
@@ -438,17 +441,26 @@ final class AgentInboxTests: XCTestCase {
                 lastInboxStatus: .blocked,
                 previewSnippet: "Duplicate cache entry"
             ),
+            CachedAISession(
+                hostID: hostB,
+                hostLabel: "Host B",
+                sessionName: "ops-shell",
+                agentSlug: "",
+                projectSlug: "ops-shell",
+                isTermAppManaged: false,
+                lastInboxStatus: .blocked,
+                previewSnippet: "Continue? [y/n]"
+            ),
         ]
 
-        // liveA (hostA) + livePlain (hostA, non-AI) + cached (hostB, deduplicated) = 3.
+        // liveA (hostA) + cached AI (hostB, deduplicated) = 2; livePlain and non-AI cache entry are excluded.
         XCTAssertEqual(
             AgentInboxReducer.blockedCount(liveSessions: manager.sessions, cachedSessions: cached),
-            3
+            2
         )
 
         // If liveA transitions to `.running`, Host B's cached session with the same name remains counted.
         liveA.agentActivityState = .running
-        livePlain.agentActivityState = .idle
         XCTAssertEqual(
             AgentInboxReducer.blockedCount(liveSessions: manager.sessions, cachedSessions: cached),
             1
@@ -821,6 +833,433 @@ final class AgentInboxTests: XCTestCase {
         XCTAssertNil(generalTarget.liveSessionID)
         XCTAssertEqual(generalTarget.discoveredID, discovered.id)
         XCTAssertTrue(AgentsDashboardView.matchingLiveSessionIDs(for: generalTarget, in: manager.sessions).isEmpty)
+    }
+
+    func testShouldSkipRemoteTmuxKillForNonTmuxBackedLiveSessions() {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+
+        let hostA = UUID()
+        let manager = SessionManager(cacheDefaults: defaults)
+        let claude = AIAgentDescriptor(builtIn: .claude)
+
+        // 1. Single non-tmux-backed live AI session -> skip remote tmux kill.
+        let stubNoTmux1 = InboxStubSession()
+        let liveNoTmux1 = manager.open(
+            hostID: hostA,
+            title: "Claude · Direct",
+            session: stubNoTmux1,
+            bridge: SessionBridge(session: stubNoTmux1),
+            aiAgentContext: AIAgentLaunchContext(
+                agent: claude,
+                sessionName: "termapp-ai-claude-direct",
+                workingDirectory: "~/direct",
+                hostID: hostA,
+                isTmuxBacked: false
+            ),
+            isTmuxBacked: false
+        )
+
+        // 2. Second tab matching the same non-tmux-backed session -> still skip remote tmux kill.
+        let stubNoTmux2 = InboxStubSession()
+        let liveNoTmux2 = manager.open(
+            hostID: hostA,
+            title: "Claude · Direct (2)",
+            session: stubNoTmux2,
+            bridge: SessionBridge(session: stubNoTmux2),
+            aiAgentContext: AIAgentLaunchContext(
+                agent: claude,
+                sessionName: "termapp-ai-claude-direct",
+                workingDirectory: "~/direct",
+                hostID: hostA,
+                isTmuxBacked: false
+            ),
+            isTmuxBacked: false
+        )
+
+        // 3. Standard tmux-backed live AI session -> do NOT skip remote tmux kill.
+        let stubTmux = InboxStubSession()
+        let liveTmux = manager.open(
+            hostID: hostA,
+            title: "Claude · Tmux",
+            session: stubTmux,
+            bridge: SessionBridge(session: stubTmux),
+            aiAgentContext: AIAgentLaunchContext(
+                agent: claude,
+                sessionName: "termapp-ai-claude-tmux",
+                workingDirectory: "~/tmux",
+                hostID: hostA,
+                isTmuxBacked: true
+            ),
+            isTmuxBacked: true
+        )
+
+        defer {
+            manager.close(liveNoTmux1.id)
+            manager.close(liveNoTmux2.id)
+            manager.close(liveTmux.id)
+        }
+
+        let directTarget = AgentsDashboardView.KillTarget(
+            hostID: hostA,
+            hostLabel: "linux-no-tmux",
+            sessionName: "termapp-ai-claude-direct",
+            isAISession: true,
+            liveSessionID: liveNoTmux1.id
+        )
+        XCTAssertTrue(AgentsDashboardView.shouldSkipRemoteTmuxKill(for: directTarget, in: manager.sessions))
+
+        let tmuxTarget = AgentsDashboardView.KillTarget(
+            hostID: hostA,
+            hostLabel: "mac-mini",
+            sessionName: "termapp-ai-claude-tmux",
+            isAISession: true,
+            liveSessionID: liveTmux.id
+        )
+        XCTAssertFalse(AgentsDashboardView.shouldSkipRemoteTmuxKill(for: tmuxTarget, in: manager.sessions))
+
+        // Remote-only target with no matching live sessions -> must execute remote tmux kill.
+        let remoteOnlyTarget = AgentsDashboardView.KillTarget(
+            hostID: hostA,
+            hostLabel: "mac-mini",
+            sessionName: "termapp-ai-claude-detached",
+            isAISession: true
+        )
+        XCTAssertFalse(AgentsDashboardView.shouldSkipRemoteTmuxKill(for: remoteOnlyTarget, in: manager.sessions))
+
+        // Mixed matching sessions (one tmux-backed, one not) -> must NOT skip remote tmux kill.
+        let stubMixed = InboxStubSession()
+        let liveMixed = manager.open(
+            hostID: hostA,
+            title: "Claude · Direct (tmux)",
+            session: stubMixed,
+            bridge: SessionBridge(session: stubMixed),
+            aiAgentContext: AIAgentLaunchContext(
+                agent: claude,
+                sessionName: "termapp-ai-claude-direct",
+                workingDirectory: "~/direct",
+                hostID: hostA,
+                isTmuxBacked: true
+            ),
+            isTmuxBacked: true
+        )
+        defer { manager.close(liveMixed.id) }
+        XCTAssertFalse(AgentsDashboardView.shouldSkipRemoteTmuxKill(for: directTarget, in: manager.sessions))
+    }
+
+    func testEvaluatePeekScanResultPreservesRealTmuxMetadataAndNilActivity() {
+        let hostID = UUID()
+        let target = AgentHostTarget(
+            id: hostID,
+            label: "mac-mini-devbox",
+            hostname: "devbox.local",
+            authMethod: "key"
+        )
+        let createdEpoch = 1_700_000_100
+        let activityEpoch = 1_700_000_900
+
+        // Session 1 has full 8-field tmux metadata; session 2 uses legacy 3-field header (nil timestamps).
+        let rawOutput = """
+        \(TMuxSessionHelper.peekSessionBeginMarker)termapp-ai-claude-ambertty\t/Users/dev/ambertty\tclaude\t2\t1\t3\t\(createdEpoch)\t\(activityEpoch)
+        ⠋ Implementing fixes...
+        (esc to interrupt)
+        \(TMuxSessionHelper.peekSessionEndMarker)
+        \(TMuxSessionHelper.peekSessionBeginMarker)termapp-ai-codex-legacy\t/Users/dev/legacy\tcodex
+        > Ready
+        \(TMuxSessionHelper.peekSessionEndMarker)
+        """
+
+        let outcome = AgentsDashboardView.evaluatePeekScanResult(
+            SSHExecResult(stdout: rawOutput, stderr: "", exitCode: 0),
+            target: target,
+            knownCommands: [:]
+        )
+
+        XCTAssertNotNil(outcome)
+        XCTAssertEqual(outcome?.sessions.count, 2)
+
+        let rich = outcome?.sessions.first { $0.sessionName == "termapp-ai-claude-ambertty" }
+        XCTAssertEqual(rich?.isAttached, true)
+        XCTAssertEqual(rich?.windowCount, 3)
+        XCTAssertEqual(rich?.paneCount, 2)
+        XCTAssertEqual(rich?.createdAt, Date(timeIntervalSince1970: TimeInterval(createdEpoch)))
+        XCTAssertEqual(rich?.lastActivityAt, Date(timeIntervalSince1970: TimeInterval(activityEpoch)))
+
+        let legacy = outcome?.sessions.first { $0.sessionName == "termapp-ai-codex-legacy" }
+        XCTAssertEqual(legacy?.isAttached, false)
+        XCTAssertEqual(legacy?.windowCount, 1)
+        XCTAssertEqual(legacy?.paneCount, 1)
+        XCTAssertNil(legacy?.createdAt)
+        XCTAssertNil(legacy?.lastActivityAt, "evaluatePeekScanResult must not substitute Date() when entry.lastActivityAt is nil")
+    }
+
+    func testEvaluatePeekScanResultSmartDetectsNonManagedAISessionsAndIgnoresPlainShells() {
+        let hostID = UUID()
+        let target = AgentHostTarget(
+            id: hostID,
+            label: "mac-mini-devbox",
+            hostname: "devbox.local",
+            authMethod: "key"
+        )
+        let createdEpoch = 1_700_000_100
+        let activityEpoch = 1_700_000_900
+
+        let rawOutput = """
+        \(TMuxSessionHelper.peekSessionBeginMarker)dev-work\t/Users/dev/ambertty\tnode\t1\t1\t1\t\(createdEpoch)\t\(activityEpoch)\t✳ Claude Code
+        > Ready for your next prompt
+        \(TMuxSessionHelper.peekSessionEndMarker)
+        \(TMuxSessionHelper.peekSessionBeginMarker)sprint-2\t/Users/dev/api\t2.1.45\t1\t0\t1\t\(createdEpoch)\t\(activityEpoch)\t
+        Claude Code v2.1.45 · shift+tab to cycle
+        > Ready
+        \(TMuxSessionHelper.peekSessionEndMarker)
+        \(TMuxSessionHelper.peekSessionBeginMarker)ops-shell\t/Users/dev/infra\tzsh\t1\t0\t1\t\(createdEpoch)\t\(activityEpoch)\tdev@mac-mini: ~/infra
+        dev@mac-mini ~/infra % ls -la
+        total 16
+        \(TMuxSessionHelper.peekSessionEndMarker)
+        """
+
+        let outcome = AgentsDashboardView.evaluatePeekScanResult(
+            SSHExecResult(stdout: rawOutput, stderr: "", exitCode: 0),
+            target: target,
+            knownCommands: [:]
+        )
+
+        XCTAssertNotNil(outcome)
+        XCTAssertEqual(outcome?.sessions.count, 3)
+
+        let nodeClaude = outcome?.sessions.first { $0.sessionName == "dev-work" }
+        XCTAssertEqual(nodeClaude?.agentSlug, "claude")
+        XCTAssertEqual(nodeClaude?.isAISession, true)
+        XCTAssertEqual(nodeClaude?.isTermAppManaged, false)
+
+        let semverClaude = outcome?.sessions.first { $0.sessionName == "sprint-2" }
+        XCTAssertEqual(semverClaude?.agentSlug, "claude")
+        XCTAssertEqual(semverClaude?.isAISession, true)
+        XCTAssertEqual(semverClaude?.isTermAppManaged, false)
+
+        let plainShell = outcome?.sessions.first { $0.sessionName == "ops-shell" }
+        XCTAssertEqual(plainShell?.agentSlug, "")
+        XCTAssertEqual(plainShell?.isAISession, false)
+        XCTAssertEqual(plainShell?.isTermAppManaged, false)
+    }
+
+    func testEmptyPreviewReadAcknowledgmentDoesNotSuppressFutureDoneAfterWorkingOrBlocked() {
+        let (defaults, cleanup) = makeIsolatedDefaults()
+        defer { cleanup() }
+
+        XCTAssertTrue(AgentInboxReducer.shouldClearReadState(for: .working))
+        XCTAssertTrue(AgentInboxReducer.shouldClearReadState(for: .blocked))
+        XCTAssertFalse(AgentInboxReducer.shouldClearReadState(for: .done))
+        XCTAssertFalse(AgentInboxReducer.shouldClearReadState(for: .idle))
+
+        let hostID = UUID()
+        let sessionName = "termapp-ai-claude-repo"
+        let ackDate = Date(timeIntervalSince1970: 1_700_005_000)
+
+        // Seed cache with a `.done` session that was open in-app and acknowledged while preview was empty (lastPreviewHash == nil).
+        let initialCached = CachedAISession(
+            hostID: hostID,
+            hostLabel: "devbox",
+            sessionName: sessionName,
+            agentSlug: "claude",
+            projectSlug: "repo",
+            lastSeenAt: ackDate,
+            wasOpenInApp: true,
+            lastInboxStatus: .done,
+            previewSnippet: nil,
+            acknowledgedAt: ackDate,
+            lastPreviewHash: nil
+        )
+        AISessionCacheStore.upsert(initialCached, defaults: defaults)
+
+        let remoteSession = TMuxSessionHelper.RemoteAISession(
+            sessionName: sessionName,
+            agentSlug: "claude",
+            projectSlug: "repo",
+            isAttached: true,
+            windowCount: 1,
+            createdAt: ackDate,
+            lastActivityAt: ackDate,
+            currentPath: "/Users/dev/repo",
+            isTermAppManaged: true,
+            detectedCommand: "claude"
+        )
+
+        // 1. While still on the same `.done` turn with empty preview, acknowledgment demotes it to `.idle`.
+        let sameDoneOutcome = AgentsDashboardView.HostScanOutcome(
+            hostID: hostID,
+            hostLabel: "devbox",
+            sessions: [remoteSession],
+            status: .ok(sessionCount: 1),
+            peeksBySessionName: [
+                sessionName: AgentPanePeekResult(status: .done, previewLines: [], blockedPrompt: nil)
+            ]
+        )
+        let firstPass = AgentsDashboardView.applyScanOutcomes([sameDoneOutcome], cacheDefaults: defaults)
+        XCTAssertEqual(firstPass.first?.inboxStatus, .idle)
+        XCTAssertEqual(firstPass.first?.acknowledgedAt, ackDate)
+
+        // 2. Session starts new work (`.working`) -> read state must be cleared in both DiscoveredSession and AISessionCacheStore,
+        //    while preserving `wasOpenInApp == true`.
+        let workingOutcome = AgentsDashboardView.HostScanOutcome(
+            hostID: hostID,
+            hostLabel: "devbox",
+            sessions: [remoteSession],
+            status: .ok(sessionCount: 1),
+            peeksBySessionName: [
+                sessionName: AgentPanePeekResult(status: .working, previewLines: ["⠋ Working..."], blockedPrompt: nil)
+            ]
+        )
+        let workingPass = AgentsDashboardView.applyScanOutcomes([workingOutcome], cacheDefaults: defaults)
+        XCTAssertEqual(workingPass.first?.inboxStatus, .working)
+        XCTAssertNil(workingPass.first?.acknowledgedAt)
+        XCTAssertNil(workingPass.first?.lastPreviewHash)
+
+        let cachedAfterWorking = AISessionCacheStore.load(defaults: defaults).first { $0.sessionName == sessionName }
+        XCTAssertNil(cachedAfterWorking?.acknowledgedAt)
+        XCTAssertNil(cachedAfterWorking?.lastPreviewHash)
+        XCTAssertEqual(cachedAfterWorking?.wasOpenInApp, true)
+
+        // 3. Subsequent `.done` with empty preview must show `.done` (NOT suppressed to `.idle`).
+        let nextDonePass = AgentsDashboardView.applyScanOutcomes([sameDoneOutcome], cacheDefaults: defaults)
+        XCTAssertEqual(nextDonePass.first?.inboxStatus, .done)
+        XCTAssertNil(nextDonePass.first?.acknowledgedAt)
+
+        // 4. Repeat with `.blocked` transition after an empty-preview acknowledgment.
+        AISessionCacheStore.markAcknowledged(
+            hostID: hostID,
+            sessionName: sessionName,
+            previewSnippet: nil,
+            at: ackDate,
+            defaults: defaults
+        )
+        let blockedOutcome = AgentsDashboardView.HostScanOutcome(
+            hostID: hostID,
+            hostLabel: "devbox",
+            sessions: [remoteSession],
+            status: .ok(sessionCount: 1),
+            peeksBySessionName: [
+                sessionName: AgentPanePeekResult(
+                    status: .blocked,
+                    previewLines: ["Do you want to proceed? [y/n]"],
+                    blockedPrompt: "Do you want to proceed? [y/n]"
+                )
+            ]
+        )
+        let blockedPass = AgentsDashboardView.applyScanOutcomes([blockedOutcome], cacheDefaults: defaults)
+        XCTAssertEqual(blockedPass.first?.inboxStatus, .blocked)
+        XCTAssertNil(blockedPass.first?.acknowledgedAt)
+
+        let doneAfterBlocked = AgentsDashboardView.applyScanOutcomes([sameDoneOutcome], cacheDefaults: defaults)
+        XCTAssertEqual(doneAfterBlocked.first?.inboxStatus, .done)
+    }
+
+    // MARK: - Post-Kill Verification
+
+    func testSurvivingKillErrorMessageDetectsLiveSurvivorAndIgnoresGoneOrCached() {
+        let hostA = UUID()
+        let hostB = UUID()
+        let sessionName = "termapp-ai-claude-repo"
+        let target = AgentsDashboardView.KillTarget(
+            hostID: hostA,
+            hostLabel: "mac-mini",
+            sessionName: sessionName,
+            isAISession: true
+        )
+
+        let matchingRemote = TMuxSessionHelper.RemoteAISession(
+            sessionName: sessionName,
+            agentSlug: "claude",
+            projectSlug: "repo",
+            isAttached: false,
+            windowCount: 1,
+            isTermAppManaged: true,
+            detectedCommand: "claude"
+        )
+        let otherRemote = TMuxSessionHelper.RemoteAISession(
+            sessionName: "termapp-ai-codex-other",
+            agentSlug: "codex",
+            projectSlug: "other",
+            isAttached: false,
+            windowCount: 1,
+            isTermAppManaged: true,
+            detectedCommand: "codex"
+        )
+
+        // 1. Session gone (empty list or only unrelated sessions / different host) -> nil.
+        XCTAssertNil(
+            AgentsDashboardView.survivingKillErrorMessage(
+                for: target,
+                in: [],
+                remoteOutput: ""
+            )
+        )
+        let unrelatedSessions = [
+            AgentsDashboardView.DiscoveredSession(
+                hostID: hostA,
+                hostLabel: "mac-mini",
+                session: otherRemote,
+                isCached: false
+            ),
+            AgentsDashboardView.DiscoveredSession(
+                hostID: hostB,
+                hostLabel: "linux-box",
+                session: matchingRemote,
+                isCached: false
+            ),
+        ]
+        XCTAssertNil(
+            AgentsDashboardView.survivingKillErrorMessage(
+                for: target,
+                in: unrelatedSessions,
+                remoteOutput: "can't find session"
+            )
+        )
+
+        // 2. Matching session is only cached -> nil.
+        let cachedOnly = [
+            AgentsDashboardView.DiscoveredSession(
+                hostID: hostA,
+                hostLabel: "mac-mini",
+                session: matchingRemote,
+                isCached: true
+            ),
+        ]
+        XCTAssertNil(
+            AgentsDashboardView.survivingKillErrorMessage(
+                for: target,
+                in: cachedOnly,
+                remoteOutput: ""
+            )
+        )
+
+        // 3. Non-cached matching session survives rescan without remoteOutput.
+        let liveSurvivor = [
+            AgentsDashboardView.DiscoveredSession(
+                hostID: hostA,
+                hostLabel: "mac-mini",
+                session: matchingRemote,
+                isCached: false
+            ),
+        ]
+        XCTAssertEqual(
+            AgentsDashboardView.survivingKillErrorMessage(
+                for: target,
+                in: liveSurvivor,
+                remoteOutput: "   \n  "
+            ),
+            "Session \"termapp-ai-claude-repo\" is still running on mac-mini."
+        )
+
+        // 4. Non-cached matching session survives rescan with remoteOutput.
+        XCTAssertEqual(
+            AgentsDashboardView.survivingKillErrorMessage(
+                for: target,
+                in: liveSurvivor,
+                remoteOutput: "  can't find session: termapp-ai-claude-repo\n"
+            ),
+            "Session \"termapp-ai-claude-repo\" is still running on mac-mini: can't find session: termapp-ai-claude-repo"
+        )
     }
 }
 

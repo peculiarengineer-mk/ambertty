@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "SSHKit",
-    platforms: [.iOS(.v18)],
+    platforms: [.iOS(.v18), .macCatalyst(.v18)],
     products: [.library(name: "SSHKit", targets: ["SSHKit"])],
     targets: [
         .binaryTarget(name: "CLibSSH2", path: "Vendor/CLibSSH2.xcframework"),

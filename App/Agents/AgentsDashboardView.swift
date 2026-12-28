@@ -4,6 +4,83 @@ import SSHKit
 import Store
 import TermUI
 
+/// Pure, unit-testable `UserDefaults` persistence and partitioning helper for pinned agent sessions.
+enum AgentPinnedSessionsStore {
+    static let pinnedKeysDefaultsKey = "agents.inbox.pinnedKeys"
+
+    static func sessionKey(hostID: UUID, sessionName: String) -> String {
+        AgentInboxReducer.deduplicationKey(hostID: hostID, sessionName: sessionName)
+    }
+
+    static func sessionKey(for item: AgentInboxItem) -> String {
+        sessionKey(hostID: item.hostID, sessionName: item.sessionName)
+    }
+
+    static func loadPinnedKeys(defaults: UserDefaults = .standard) -> Set<String> {
+        let raw = defaults.stringArray(forKey: pinnedKeysDefaultsKey) ?? []
+        var cleaned: Set<String> = []
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                cleaned.insert(trimmed)
+            }
+        }
+        return cleaned
+    }
+
+    static func savePinnedKeys(_ keys: Set<String>, defaults: UserDefaults = .standard) {
+        let sanitized = keys
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .sorted()
+        defaults.set(sanitized, forKey: pinnedKeysDefaultsKey)
+    }
+
+    @discardableResult
+    static func togglePin(key: String, defaults: UserDefaults = .standard) -> Set<String> {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        var current = loadPinnedKeys(defaults: defaults)
+        guard !trimmed.isEmpty else { return current }
+        if current.contains(trimmed) {
+            current.remove(trimmed)
+        } else {
+            current.insert(trimmed)
+        }
+        savePinnedKeys(current, defaults: defaults)
+        return current
+    }
+
+    static func isPinned(_ item: AgentInboxItem, in pinnedKeys: Set<String>) -> Bool {
+        pinnedKeys.contains(sessionKey(for: item)) || pinnedKeys.contains(item.id)
+    }
+
+    /// Splits visible inbox items into priority-ordered `pinned` items (for the top `PINNED` section)
+    /// and remaining `unpinned` items (for status or workspace sections below without row duplication).
+    static func partitionPinnedItems(
+        _ items: [AgentInboxItem],
+        pinnedKeys: Set<String>
+    ) -> (pinned: [AgentInboxItem], unpinned: [AgentInboxItem]) {
+        guard !pinnedKeys.isEmpty else {
+            return (pinned: [], unpinned: items)
+        }
+        var rawPinned: [AgentInboxItem] = []
+        var unpinned: [AgentInboxItem] = []
+        rawPinned.reserveCapacity(min(items.count, pinnedKeys.count))
+        unpinned.reserveCapacity(items.count)
+
+        for item in items {
+            if isPinned(item, in: pinnedKeys) {
+                rawPinned.append(item)
+            } else {
+                unpinned.append(item)
+            }
+        }
+
+        let orderedPinned = AgentInboxReducer.groupedSections(from: rawPinned).flatMap(\.items)
+        return (pinned: orderedPinned, unpinned: unpinned)
+    }
+}
+
 /// Priority-sorted Agent Inbox listing open AI sessions and live/detached remote `tmux` sessions across saved hosts.
 struct AgentsDashboardView: View {
     struct KillTarget: Identifiable, Hashable {
@@ -85,6 +162,13 @@ struct AgentsDashboardView: View {
         let initialHost: Host?
     }
 
+    private struct ArtifactsSheetTarget: Identifiable {
+        let id = UUID()
+        let host: Host
+        let workingDirectory: String
+        var item: AgentInboxItem? = nil
+    }
+
     enum HostScanStatus: Sendable, Equatable {
         case ok(sessionCount: Int)
         case tmuxMissing
@@ -122,6 +206,7 @@ struct AgentsDashboardView: View {
         let sessions: [TMuxSessionHelper.RemoteAISession]
         let status: HostScanStatus
         var peeksBySessionName: [String: AgentPanePeekResult] = [:]
+        var paneOutputsBySessionName: [String: String] = [:]
         var herdrDetected: Bool? = nil
         var herdrEnrichmentsBySessionName: [String: HerdrEnrichment] = [:]
 
@@ -136,9 +221,11 @@ struct AgentsDashboardView: View {
     @Environment(\.runTerminalCommand) private var runTerminalCommand
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @AppStorage("agents.inbox.groupingMode") private var groupingModeRaw: String = AgentInboxGroupingMode.byPriority.rawValue
     @AppStorage("agents.inbox.autoRefreshEnabled") private var autoRefreshEnabled: Bool = true
+    @AppStorage("agents.workspace.showArtifactsInspector") private var showArtifactsInspector: Bool = true
     @Query(sort: \Host.label) private var hosts: [Host]
 
     @State private var remoteSessions: [DiscoveredSession] = []
@@ -148,21 +235,45 @@ struct AgentsDashboardView: View {
     @State private var hasScannedOnce = false
     @State private var scanGeneration = 0
     @State private var selectedFilter: AgentInboxFilter = .all
+    @State private var searchText = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var collapsedWorkspaces: Set<String> = []
     @State private var previousInboxSnapshot: [AgentInboxItem] = []
     @State private var hasInitializedTransitionBaseline = false
+    @State private var previousPaneOutputByKey: [String: String] = [:]
+    @State private var lastPaneChangedAtByKey: [String: Date] = [:]
     @State private var hostHasHerdr: [UUID: Bool] = [:]
     @State private var localReadState: [String: (acknowledgedAt: Date, lastPreviewHash: String?)] = [:]
     @State private var dispatchingActions: [String: AgentInboxQuickAction] = [:]
     @State private var replyTarget: AgentInboxItem?
+    @State private var remoteControlItem: AgentInboxItem?
+    @State private var pendingRemoteControlAfterLaunch: AgentInboxItem?
+    @State private var selectedSplitItemID: String?
+    @State private var newlyLaunchedFallbackItem: AgentInboxItem?
+    @State private var artifactsSheetTarget: ArtifactsSheetTarget?
+    @State private var focusedArtifactFilePath: String? = nil
+    @State private var broadcastWorkspaceGroup: AgentWorkspaceGroup?
+    @State private var batchActionWorkspaceIDs: Set<String> = []
     @State private var killingTarget: KillTarget?
     @State private var killingSessionIDs: Set<String> = []
     @State private var killError: String?
     @State private var launchSheetTarget: LaunchSheetTarget?
     @State private var showingPaywall = false
+    @State private var showingCommandPalette = false
+    @State private var showingMacroManager = false
+    @State private var pendingDraftPromptForPush = ""
+    @State private var pinnedSessionKeys: Set<String> = AgentPinnedSessionsStore.loadPinnedKeys()
+    @State private var macroStore = AgentPromptMacroStore.shared
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var isRegularWorkspace: Bool { horizontalSizeClass == .regular }
+    private var sidebarSurface: Color {
+        P3PhosphorPalette(isDark: palette.isDark).smokedCarbon
+    }
+    private var inspectorSurface: Color {
+        P3PhosphorPalette(isDark: palette.isDark).smokedCarbon
+    }
     private var doneBlue: Color {
         palette.isDark
             ? Color(red: 0x0A / 255.0, green: 0x84 / 255.0, blue: 0xFF / 255.0)
@@ -173,19 +284,21 @@ struct AgentsDashboardView: View {
         AgentInboxGroupingMode(rawValue: groupingModeRaw) ?? .byPriority
     }
 
-    private var groupingModeBinding: Binding<AgentInboxGroupingMode> {
-        Binding(
-            get: { AgentInboxGroupingMode(rawValue: groupingModeRaw) ?? .byPriority },
-            set: { groupingModeRaw = $0.rawValue }
-        )
-    }
-
     private var liveSessions: [LiveSession] {
         sessionManager.sessions
     }
 
     private var plainLiveSessions: [LiveSession] {
         liveSessions.filter { $0.aiAgentContext == nil }
+    }
+
+    private var activeLiveAIReadResetKeys: [String] {
+        liveSessions.compactMap { live in
+            guard let ctx = live.aiAgentContext else { return nil }
+            let rawStatus = AgentInboxReducer.inboxStatus(for: live.agentActivityState)
+            guard AgentInboxReducer.shouldClearReadState(for: rawStatus) else { return nil }
+            return AgentInboxReducer.deduplicationKey(hostID: live.hostID, sessionName: ctx.sessionName)
+        }
     }
 
     private var deduplicatedRemoteSessions: [DiscoveredSession] {
@@ -315,16 +428,127 @@ struct AgentsDashboardView: View {
         return items
     }
 
+    private var trimmedSearchQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var filteredInboxItems: [AgentInboxItem] {
-        AgentInboxReducer.filter(allInboxItems, by: selectedFilter)
+        let statusFiltered = AgentInboxReducer.filter(allInboxItems, by: selectedFilter)
+        let query = trimmedSearchQuery
+        guard !query.isEmpty else { return statusFiltered }
+        return statusFiltered.filter { Self.matchesSearch($0, query: query) }
+    }
+
+    private var filteredPlainLiveSessions: [LiveSession] {
+        let query = trimmedSearchQuery
+        guard !query.isEmpty else { return plainLiveSessions }
+        return plainLiveSessions.filter { live in
+            if live.title.localizedCaseInsensitiveContains(query) { return true }
+            if liveSessionSubtitle(for: live).localizedCaseInsensitiveContains(query) { return true }
+            return false
+        }
+    }
+
+    private var filteredOtherTmuxSessions: [DiscoveredSession] {
+        let query = trimmedSearchQuery
+        guard !query.isEmpty else { return otherTmuxSessions }
+        return otherTmuxSessions.filter { item in
+            if item.session.sessionName.localizedCaseInsensitiveContains(query) { return true }
+            if item.hostLabel.localizedCaseInsensitiveContains(query) { return true }
+            if let path = item.session.currentPath, path.localizedCaseInsensitiveContains(query) { return true }
+            if let cmd = item.session.detectedCommand, cmd.localizedCaseInsensitiveContains(query) { return true }
+            return false
+        }
+    }
+
+    private static func matchesSearch(_ item: AgentInboxItem, query: String) -> Bool {
+        if let override = item.workspaceNameOverride, override.localizedCaseInsensitiveContains(query) {
+            return true
+        }
+        if item.projectSlug.localizedCaseInsensitiveContains(query) { return true }
+        if item.displayTitle.localizedCaseInsensitiveContains(query) { return true }
+        if item.hostLabel.localizedCaseInsensitiveContains(query) { return true }
+        if item.agentName.localizedCaseInsensitiveContains(query) { return true }
+        if item.agentSlug.localizedCaseInsensitiveContains(query) { return true }
+        if item.sessionName.localizedCaseInsensitiveContains(query) { return true }
+        if let path = item.currentPath, path.localizedCaseInsensitiveContains(query) { return true }
+        if let prompt = item.blockedPrompt, prompt.localizedCaseInsensitiveContains(query) { return true }
+        if item.previewLines.contains(where: { $0.localizedCaseInsensitiveContains(query) }) { return true }
+        return false
+    }
+
+    private var pinnedPartition: (pinned: [AgentInboxItem], unpinned: [AgentInboxItem]) {
+        AgentPinnedSessionsStore.partitionPinnedItems(filteredInboxItems, pinnedKeys: pinnedSessionKeys)
+    }
+
+    private var pinnedInboxItems: [AgentInboxItem] {
+        pinnedPartition.pinned
+    }
+
+    private var unpinnedInboxItems: [AgentInboxItem] {
+        pinnedPartition.unpinned
     }
 
     private var inboxSections: [AgentInboxSection] {
-        AgentInboxReducer.groupedSections(from: filteredInboxItems)
+        AgentInboxReducer.groupedSections(from: unpinnedInboxItems)
     }
 
     private var workspaceGroups: [AgentWorkspaceGroup] {
-        AgentInboxReducer.groupedWorkspaces(from: filteredInboxItems)
+        AgentInboxReducer.groupedWorkspaces(from: unpinnedInboxItems)
+    }
+
+    private var firstDisplayableInboxItem: AgentInboxItem? {
+        if let firstPinned = pinnedInboxItems.first {
+            return firstPinned
+        }
+        switch groupingMode {
+        case .byPriority:
+            return inboxSections.first?.items.first ?? allInboxItems.first
+        case .byWorkspace:
+            return workspaceGroups.first?.items.first ?? allInboxItems.first
+        }
+    }
+
+    private var selectedSplitItem: AgentInboxItem? {
+        if let selectedSplitItemID {
+            if let match = allInboxItems.first(where: { $0.id == selectedSplitItemID }) {
+                return match
+            }
+            if let fallback = newlyLaunchedFallbackItem, fallback.id == selectedSplitItemID {
+                return fallback
+            }
+        }
+        return nil
+    }
+
+    private func resolvedHost(for item: AgentInboxItem) -> Host? {
+        hosts.first(where: { $0.id == item.hostID })
+            ?? item.liveSessionID.flatMap { sessionManager.session(id: $0)?.ephemeralHost }
+    }
+
+    private func resolvedWorkingDirectory(for item: AgentInboxItem) -> String {
+        let trimmed = (item.currentPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "~" : trimmed
+    }
+
+    private func syncSplitSelectionIfNeeded() {
+        if let fallback = newlyLaunchedFallbackItem,
+           allInboxItems.contains(where: { $0.id == fallback.id }) {
+            newlyLaunchedFallbackItem = nil
+        }
+
+        guard isRegularWorkspace else { return }
+
+        if let pushed = remoteControlItem {
+            newlyLaunchedFallbackItem = pushed
+            selectedSplitItemID = pushed.id
+            remoteControlItem = nil
+            return
+        }
+
+        if selectedSplitItem == nil {
+            selectedSplitItemID = firstDisplayableInboxItem?.id
+        }
     }
 
     private func isAlreadyOpen(_ item: DiscoveredSession) -> Bool {
@@ -347,305 +571,875 @@ struct AgentsDashboardView: View {
     }
 
     var body: some View {
-        Group {
-            if proStore.isProUnlocked {
-                dashboardList
-            } else {
-                proPromptView
+        rootContent
+            .background { workspaceKeyboardShortcuts }
+            .navigationTitle("Agents")
+            .toolbar { agentsToolbarContent }
+            .navigationDestination(item: $remoteControlItem) { item in
+                pushedRemoteControlDestination(for: item)
             }
-        }
-        .navigationTitle("Agents")
-        .toolbar {
-            if proStore.isProUnlocked {
-                ToolbarItem(placement: .topBarLeading) {
-                    if isScanning {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("Syncing…")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel("Syncing remote tmux sessions")
-                    } else if !hosts.isEmpty {
-                        autoRefreshToolbarMenu
-                    }
+            .sheet(item: $launchSheetTarget, onDismiss: handleLaunchSheetDismiss) { target in
+                launchAgentSheet(for: target)
+            }
+            .sheet(isPresented: $showingPaywall) {
+                ProPaywallView()
+                    .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                    .tint(palette.accent)
+            }
+            .sheet(item: $replyTarget) { item in
+                AgentQuickReplySheet(item: item, theme: theme) { text in
+                    Task { await performQuickAction(.reply, on: item, replyText: text) }
                 }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
+            .sheet(item: $broadcastWorkspaceGroup) { group in
+                WorkspaceBroadcastPromptSheet(
+                    group: group,
+                    targetCount: AgentWorkspaceBatchPlanner.broadcastTargets(in: group.items).count,
+                    theme: theme
+                ) { prompt in
+                    Task { await broadcastPrompt(prompt, in: group) }
+                }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
+            .sheet(isPresented: $showingCommandPalette) {
+                AgentCommandPaletteView(
+                    agents: allInboxItems,
+                    hosts: hosts.map {
+                        AgentCommandPaletteHostEntry(
+                            id: $0.id,
+                            label: $0.label,
+                            hostname: $0.hostname,
+                            username: $0.username
+                        )
+                    },
+                    macros: macroStore.allMacros,
+                    theme: theme,
+                    onSelectAgent: { item in
+                        jumpToAgentFromPalette(item)
+                    },
+                    onSelectAction: { action in
+                        handleCommandPaletteAction(action)
+                    },
+                    onSelectMacro: { macro in
+                        insertMacroIntoActiveAgent(macro)
+                    },
+                    onSelectHost: { hostEntry in
+                        if let host = hosts.first(where: { $0.id == hostEntry.id }) {
+                            launchSheetTarget = LaunchSheetTarget(initialHost: host)
+                        }
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
+            .sheet(isPresented: $showingMacroManager) {
+                AgentPromptMacroManagerSheet(theme: theme) { macro in
+                    insertMacroIntoActiveAgent(macro)
+                }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
+            .sheet(item: $artifactsSheetTarget) { target in
+                AgentArtifactsView(
+                    host: target.host,
+                    workingDirectory: target.workingDirectory,
+                    isEmbeddedInspector: false,
+                    focusFilePath: focusedArtifactFilePath,
+                    targetAgentItemID: target.item?.id ?? remoteControlItem?.id,
+                    onSendDraftPrompt: { prompt in
+                        if !isRegularWorkspace,
+                           let targetItem = target.item,
+                           remoteControlItem?.id != targetItem.id {
+                            pendingDraftPromptForPush = prompt
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                remoteControlItem = targetItem
+                            }
+                        }
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
+            .confirmationDialog(
+                "Kill remote tmux session?",
+                isPresented: Binding(get: { killingTarget != nil }, set: { if !$0 { killingTarget = nil } }),
+                titleVisibility: .visible,
+                presenting: killingTarget
+            ) { target in
+                Button("Kill Session", role: .destructive) {
+                    Task { await killSession(target) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { target in
+                let detail = target.isAISession
+                    ? "Unsaved agent state in that tmux session will stop."
+                    : "Running processes in that tmux session will stop."
+                Text("This terminates \"\(target.sessionName)\" on \(target.hostLabel). \(detail)")
+            }
+            .alert(
+                "Action Failed",
+                isPresented: Binding(get: { killError != nil }, set: { if !$0 { killError = nil } })
+            ) {
+                Button("OK") {}
+            } message: {
+                Text(killError ?? "")
+            }
+            .onAppear {
+                pinnedSessionKeys = AgentPinnedSessionsStore.loadPinnedKeys()
+                guard proStore.isProUnlocked else { return }
+                loadCachedSessionsIfNeeded()
+                syncSplitSelectionIfNeeded()
+                drainPendingNotificationActions()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .termAgentNotificationAction)) { notification in
+                guard proStore.isProUnlocked else { return }
+                let queued = AgentNotificationManager.shared.consumePendingNotificationActions()
+                if !queued.isEmpty {
+                    for action in queued {
+                        Task { await handleAgentNotificationAction(action) }
+                    }
+                } else if let action = notification.userInfo?[AgentNotificationManager.actionPayloadKey] as? AgentNotificationAction {
+                    Task { await handleAgentNotificationAction(action) }
+                }
+            }
+            .onChange(of: remoteControlItem) { _, newValue in
+                if newValue == nil {
+                    pendingDraftPromptForPush = ""
+                }
+            }
+            .onChange(of: allInboxItems.map(\.id)) { _, _ in
+                syncSplitSelectionIfNeeded()
+            }
+            .onChange(of: horizontalSizeClass) { _, _ in
+                syncSplitSelectionIfNeeded()
+            }
+            .onChange(of: activeLiveAIReadResetKeys) { _, activeKeys in
+                clearReadState(forKeys: activeKeys)
+            }
+            .task(id: ScanTaskID(hostIDs: hosts.map(\.id), isProUnlocked: proStore.isProUnlocked)) {
+                guard proStore.isProUnlocked else { return }
+                loadCachedSessionsIfNeeded()
+                AgentNotificationManager.shared.requestAuthorizationIfNeeded()
+                await scanAllHosts()
+            }
+            .task(id: AutoPollTaskID(
+                isProUnlocked: proStore.isProUnlocked,
+                autoRefreshEnabled: autoRefreshEnabled,
+                scenePhase: scenePhase,
+                hostCount: hosts.count
+            )) {
+                await runAutoPollLoop()
+            }
+    }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
+    @ViewBuilder
+    private var rootContent: some View {
+        if proStore.isProUnlocked {
+            if isRegularWorkspace {
+                regularWorkspaceSplitView
+            } else {
+                dashboardList
+            }
+        } else {
+            proPromptView
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var agentsToolbarContent: some ToolbarContent {
+        if proStore.isProUnlocked {
+            ToolbarItem(placement: .topBarLeading) {
+                if isScanning {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Syncing…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Syncing remote tmux sessions")
+                }
+            }
+
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    Section("Group By") {
+                        Button {
+                            AppHaptics.impact(.light)
+                            groupingModeRaw = AgentInboxGroupingMode.byPriority.rawValue
+                        } label: {
+                            if groupingMode == .byPriority {
+                                Label("Group by Status", systemImage: "checkmark")
+                            } else {
+                                Text("Group by Status")
+                            }
+                        }
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            groupingModeRaw = AgentInboxGroupingMode.byWorkspace.rawValue
+                        } label: {
+                            if groupingMode == .byWorkspace {
+                                Label("Group by Workspace", systemImage: "checkmark")
+                            } else {
+                                Text("Group by Workspace")
+                            }
+                        }
+                    }
+
+                    Menu {
+                        ForEach(AgentInboxFilter.allCases) { filter in
+                            let title = filter == .blocked ? "Waiting" : filter.title
+                            Button {
+                                AppHaptics.impact(.light)
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    selectedFilter = filter
+                                }
+                            } label: {
+                                if selectedFilter == filter {
+                                    Label(title, systemImage: "checkmark")
+                                } else {
+                                    Text(title)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            selectedFilter == .all
+                                ? "Filter Status"
+                                : "Filter: \(selectedFilter == .blocked ? "Waiting" : selectedFilter.title)",
+                            systemImage: "line.3.horizontal.decrease.circle"
+                        )
+                    }
+
+                    Divider()
+
                     Button {
                         AppHaptics.impact(.light)
                         Task { await scanAllHosts() }
                     } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .minTapTarget()
+                        Label("Refresh Now", systemImage: "arrow.clockwise")
                     }
-                    .accessibilityLabel("Refresh sessions")
                     .disabled(hosts.isEmpty || isScanning)
 
                     Button {
                         AppHaptics.impact(.light)
-                        launchSheetTarget = LaunchSheetTarget(initialHost: nil)
+                        autoRefreshEnabled.toggle()
                     } label: {
-                        Image(systemName: "plus")
+                        Label(
+                            autoRefreshEnabled ? "Pause Auto-Refresh" : "Resume Auto-Refresh (15s)",
+                            systemImage: autoRefreshEnabled ? "pause.circle" : "play.circle"
+                        )
                     }
-                    .accessibilityLabel("Launch AI Agent")
-                    .disabled(hosts.isEmpty)
+
+                    Divider()
+
+                    Button {
+                        AppHaptics.impact(.light)
+                        showingCommandPalette = true
+                    } label: {
+                        Label("Command Palette (⌘K)", systemImage: "command")
+                    }
+
+                    Button {
+                        AppHaptics.impact(.light)
+                        showingMacroManager = true
+                    } label: {
+                        Label("Prompt Macros", systemImage: "text.quote")
+                    }
+
+                    if isRegularWorkspace {
+                        Divider()
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showArtifactsInspector.toggle()
+                            }
+                        } label: {
+                            Label(
+                                showArtifactsInspector ? "Hide Artifacts Inspector" : "Show Artifacts Inspector",
+                                systemImage: "sidebar.right"
+                            )
+                        }
+                        .disabled(selectedSplitItem == nil)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(palette.proBrandAmber)
                 }
-            }
-        }
-        .sheet(item: $launchSheetTarget) { target in
-            LaunchAIAgentSheet(
-                initialHost: target.initialHost,
-                onTmuxInstalled: { hostID in
-                    Task { await rescanHost(id: hostID) }
+                .accessibilityLabel("Agents View Options")
+
+                Button {
+                    AppHaptics.impact(.light)
+                    launchSheetTarget = LaunchSheetTarget(initialHost: nil)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(palette.proBrandAmber)
                 }
-            )
-            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
-            .tint(palette.accent)
-        }
-        .sheet(isPresented: $showingPaywall) {
-            ProPaywallView()
-                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
-                .tint(palette.accent)
-        }
-        .sheet(item: $replyTarget) { item in
-            AgentQuickReplySheet(item: item, theme: theme) { text in
-                Task { await performQuickAction(.reply, on: item, replyText: text) }
-            }
-            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
-            .tint(palette.accent)
-        }
-        .confirmationDialog(
-            "Kill remote tmux session?",
-            isPresented: Binding(get: { killingTarget != nil }, set: { if !$0 { killingTarget = nil } }),
-            titleVisibility: .visible,
-            presenting: killingTarget
-        ) { target in
-            Button("Kill Session", role: .destructive) {
-                Task { await killSession(target) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { target in
-            let detail = target.isAISession
-                ? "Unsaved agent state in that tmux session will stop."
-                : "Running processes in that tmux session will stop."
-            Text("This terminates \"\(target.sessionName)\" on \(target.hostLabel). \(detail)")
-        }
-        .alert(
-            "Action Failed",
-            isPresented: Binding(get: { killError != nil }, set: { if !$0 { killError = nil } })
-        ) {
-            Button("OK") {}
-        } message: {
-            Text(killError ?? "")
-        }
-        .onAppear {
-            guard proStore.isProUnlocked else { return }
-            loadCachedSessionsIfNeeded()
-        }
-        .task(id: ScanTaskID(hostIDs: hosts.map(\.id), isProUnlocked: proStore.isProUnlocked)) {
-            guard proStore.isProUnlocked else { return }
-            loadCachedSessionsIfNeeded()
-            AgentNotificationManager.shared.requestAuthorizationIfNeeded()
-            await scanAllHosts()
-        }
-        .task(id: AutoPollTaskID(
-            isProUnlocked: proStore.isProUnlocked,
-            autoRefreshEnabled: autoRefreshEnabled,
-            scenePhase: scenePhase,
-            hostCount: hosts.count
-        )) {
-            guard proStore.isProUnlocked,
-                  autoRefreshEnabled,
-                  scenePhase == .active,
-                  hosts.count > 0 else { return }
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .seconds(15))
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled,
-                      scenePhase == .active,
-                      autoRefreshEnabled,
-                      proStore.isProUnlocked else { return }
-                guard !isScanning, !isBackgroundPolling, dispatchingActions.isEmpty, killingSessionIDs.isEmpty else { continue }
-                await scanAllHosts(silent: true)
+                .accessibilityLabel("Launch AI Agent")
+                .disabled(hosts.isEmpty)
             }
         }
     }
 
-    private var autoRefreshToolbarMenu: some View {
-        let isLive = autoRefreshEnabled && scenePhase == .active
-        return Menu {
-            Section(autoRefreshEnabled ? "Auto-Refresh: Every 15s" : "Auto-Refresh: Paused") {
-                Button {
-                    AppHaptics.impact(.light)
-                    autoRefreshEnabled.toggle()
-                } label: {
-                    Label(
-                        autoRefreshEnabled ? "Pause Auto-Refresh" : "Resume Auto-Refresh (15s)",
-                        systemImage: autoRefreshEnabled ? "pause.circle" : "play.circle"
-                    )
+    private func pushedRemoteControlDestination(for item: AgentInboxItem) -> some View {
+        let currentItem = allInboxItems.first(where: { $0.id == item.id }) ?? item
+        let host = resolvedHost(for: currentItem)
+        let workingDir = resolvedWorkingDirectory(for: currentItem)
+        let openArtifactsAction: (() -> Void)? = host.map { resolved in
+            {
+                focusedArtifactFilePath = nil
+                artifactsSheetTarget = ArtifactsSheetTarget(
+                    host: resolved,
+                    workingDirectory: workingDir,
+                    item: currentItem
+                )
+            }
+        }
+        let openArtifactFileAction: ((String) -> Void)? = host.map { resolved in
+            { path in
+                focusedArtifactFilePath = path
+                artifactsSheetTarget = ArtifactsSheetTarget(
+                    host: resolved,
+                    workingDirectory: workingDir,
+                    item: currentItem
+                )
+            }
+        }
+        return AgentRemoteControlView(
+            item: currentItem,
+            host: host,
+            theme: theme,
+            embeddedInSplitView: false,
+            presentationStyle: .pushed,
+            initialDraftPrompt: pendingDraftPromptForPush,
+            onOpenArtifacts: openArtifactsAction,
+            onOpenArtifactFile: openArtifactFileAction,
+            onOpenTerminal: {
+                openInboxItem(currentItem, forceNewTab: false)
+            },
+            onKillSession: {
+                Task { await killSession(KillTarget(inboxItem: currentItem)) }
+            },
+            onDidSendAction: {
+                Task { await rescanHost(id: currentItem.hostID) }
+            }
+        )
+    }
+
+    private func handleLaunchSheetDismiss() {
+        if let pending = pendingRemoteControlAfterLaunch {
+            pendingRemoteControlAfterLaunch = nil
+            if isRegularWorkspace {
+                newlyLaunchedFallbackItem = pending
+                selectedSplitItemID = pending.id
+            } else {
+                remoteControlItem = pending
+            }
+        }
+    }
+
+    private func launchAgentSheet(for target: LaunchSheetTarget) -> some View {
+        LaunchAIAgentSheet(
+            initialHost: target.initialHost,
+            onTmuxInstalled: { hostID in
+                Task { await rescanHost(id: hostID) }
+            },
+            onLaunchedDetached: { host, context in
+                let trimmedLabel = host.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hostLabel = trimmedLabel.isEmpty ? host.hostname : trimmedLabel
+                let item = AgentInboxItem(
+                    id: AgentInboxReducer.deduplicationKey(hostID: host.id, sessionName: context.sessionName),
+                    hostID: host.id,
+                    hostLabel: hostLabel,
+                    sessionName: context.sessionName,
+                    agentSlug: context.agent.slug,
+                    agentName: context.agent.name,
+                    agentSymbol: AgentVisuals.agentSymbol(for: context.agent),
+                    agentColorToken: context.agent.colorToken,
+                    projectSlug: TMuxSessionHelper.projectSlug(from: context.workingDirectory),
+                    currentPath: context.workingDirectory,
+                    status: .working,
+                    previewLines: [],
+                    blockedPrompt: nil,
+                    lastActivityAt: Date(),
+                    source: .remote(isCached: false),
+                    isConnected: true
+                )
+                pendingRemoteControlAfterLaunch = item
+                Task { await rescanHost(id: host.id) }
+            }
+        )
+        .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+        .tint(palette.accent)
+    }
+
+    private func runAutoPollLoop() async {
+        guard proStore.isProUnlocked,
+              autoRefreshEnabled,
+              scenePhase == .active,
+              hosts.count > 0 else { return }
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .seconds(15))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  scenePhase == .active,
+                  autoRefreshEnabled,
+                  proStore.isProUnlocked else { return }
+            guard !isScanning, !isBackgroundPolling, dispatchingActions.isEmpty, killingSessionIDs.isEmpty else { continue }
+            await scanAllHosts(silent: true)
+        }
+    }
+
+    @ViewBuilder
+    private var workspaceKeyboardShortcuts: some View {
+        if proStore.isProUnlocked {
+            ZStack {
+                SessionShortcutButton(
+                    "Toggle Artifacts Inspector",
+                    key: "i",
+                    modifiers: [.command, .option]
+                ) {
+                    if isRegularWorkspace {
+                        AppHaptics.impact(.light)
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showArtifactsInspector.toggle()
+                        }
+                    } else if let current = remoteControlItem,
+                              let host = resolvedHost(for: current) {
+                        AppHaptics.impact(.light)
+                        if artifactsSheetTarget != nil {
+                            artifactsSheetTarget = nil
+                        } else {
+                            artifactsSheetTarget = ArtifactsSheetTarget(
+                                host: host,
+                                workingDirectory: resolvedWorkingDirectory(for: current),
+                                item: current
+                            )
+                        }
+                    }
                 }
 
+                SessionShortcutButton(
+                    "Command Palette",
+                    key: "k",
+                    modifiers: .command
+                ) {
+                    AppHaptics.impact(.light)
+                    showingCommandPalette.toggle()
+                }
+
+                SessionShortcutButton(
+                    "Launch New Agent",
+                    key: "n",
+                    modifiers: .command
+                ) {
+                    guard !hosts.isEmpty else { return }
+                    AppHaptics.impact(.light)
+                    launchSheetTarget = LaunchSheetTarget(initialHost: nil)
+                }
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private var regularWorkspaceSplitView: some View {
+        HStack(spacing: 0) {
+            dashboardList
+                .scrollContentBackground(.hidden)
+                .background(sidebarSurface)
+                .frame(minWidth: 290, idealWidth: 310, maxWidth: 320)
+                .frame(maxHeight: .infinity)
+
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(width: 0.5)
+
+            Group {
+                if let selected = selectedSplitItem {
+                    let host = resolvedHost(for: selected)
+                    AgentRemoteControlView(
+                        item: selected,
+                        host: host,
+                        theme: theme,
+                        embeddedInSplitView: true,
+                        presentationStyle: .splitPane,
+                        onOpenArtifacts: host != nil ? {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showArtifactsInspector.toggle()
+                            }
+                        } : nil,
+                        onOpenArtifactFile: host != nil ? { path in
+                            focusedArtifactFilePath = path
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showArtifactsInspector = true
+                            }
+                        } : nil,
+                        onOpenTerminal: {
+                            openInboxItem(selected, forceNewTab: false)
+                        },
+                        onKillSession: {
+                            Task { await killSession(KillTarget(inboxItem: selected)) }
+                        },
+                        onDidSendAction: {
+                            Task { await rescanHost(id: selected.hostID) }
+                        }
+                    )
+                    .id(selected.id)
+                } else {
+                    splitWorkspaceEmptyState
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showArtifactsInspector,
+               let selected = selectedSplitItem,
+               let host = resolvedHost(for: selected) {
+                let workingDir = resolvedWorkingDirectory(for: selected)
+
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: 0.5)
+
+                AgentArtifactsView(
+                    host: host,
+                    workingDirectory: workingDir,
+                    isEmbeddedInspector: true,
+                    focusFilePath: focusedArtifactFilePath,
+                    targetAgentItemID: selected.id
+                )
+                .id("\(host.id.uuidString)::\(workingDir)")
+                .frame(minWidth: 340, idealWidth: 356, maxWidth: 370)
+                .frame(maxHeight: .infinity)
+                .background(inspectorSurface)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: showArtifactsInspector)
+    }
+
+    private var splitWorkspaceEmptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: hosts.isEmpty ? "server.rack" : "sparkles")
+                .font(.system(size: 38, weight: .medium))
+                .foregroundStyle(hosts.isEmpty ? Color.secondary : palette.proBrandAmber)
+
+            VStack(spacing: 6) {
+                Text(hosts.isEmpty ? "No Saved Hosts" : (allInboxItems.isEmpty ? "No Active AI Agents" : "Select an Agent"))
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                Text(
+                    hosts.isEmpty
+                        ? "Add an SSH host in the Hosts tab to launch and control remote AI agents."
+                        : "Pick an agent from the inbox or launch a new Claude Code, Codex, Aider, or OpenCode session."
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            }
+
+            if !hosts.isEmpty {
                 Button {
                     AppHaptics.impact(.light)
-                    Task { await scanAllHosts() }
+                    launchSheetTarget = LaunchSheetTarget(initialHost: nil)
                 } label: {
-                    Label("Refresh Now", systemImage: "arrow.clockwise")
+                    Label("Launch Agent", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
                 }
-                .disabled(isScanning)
+                .buttonStyle(.borderedProminent)
+                .tint(palette.proBrandAmber)
+                .foregroundStyle(palette.proBrandAmberButtonInk)
             }
-        } label: {
-            HStack(spacing: 5) {
-                if isLive {
-                    ProStatusLED(color: palette.healthy, size: 6, glow: true)
-                    Text("15s")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    Image(systemName: "pause.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(palette.neutral)
-                    Text("Paused")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(palette.inputFill, in: Capsule())
-            .fixedSize(horizontal: true, vertical: false)
         }
-        .accessibilityLabel(autoRefreshEnabled ? "Auto-Refresh: 15s" : "Auto-Refresh: Paused")
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.backgroundColor)
+    }
+
+    private var calmSearchBar: some View {
+        let p3 = P3PhosphorPalette(isDark: palette.isDark)
+        let borderColor: Color = isSearchFocused
+            ? palette.proBrandAmber.opacity(0.65)
+            : (palette.isDark
+                ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+                : palette.borderSubtle)
+        let fillColor: Color = palette.isDark ? p3.machinedGraphite : palette.inputFill
+        let iconColor: Color = palette.isDark
+            ? Color(red: 0x94 / 255.0, green: 0xA3 / 255.0, blue: 0xB8 / 255.0).opacity(0.8)
+            : .secondary
+
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
+
+            TextField(
+                "Search agents or jump to session…",
+                text: $searchText
+            )
+            .font(.subheadline)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled(true)
+            .focused($isSearchFocused)
+            .submitLabel(.search)
+
+            if !searchText.isEmpty {
+                Button {
+                    AppHaptics.impact(.light)
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(fillColor, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+        .padding(.horizontal, isRegularWorkspace ? 10 : 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .background(palette.isDark ? P3PhosphorPalette.dark.smokedCarbon : sidebarSurface)
     }
 
     private var dashboardList: some View {
-        let hasDisplayedInboxItems = groupingMode == .byPriority
-            ? !inboxSections.isEmpty
-            : !workspaceGroups.isEmpty
+        let hasDisplayedInboxItems = !pinnedInboxItems.isEmpty
+            || (groupingMode == .byPriority ? !inboxSections.isEmpty : !workspaceGroups.isEmpty)
+        let hasAnySearchableContent = !allInboxItems.isEmpty
+            || !plainLiveSessions.isEmpty
+            || !otherTmuxSessions.isEmpty
+            || !searchText.isEmpty
+        let rowHorizontalInset: CGFloat = isRegularWorkspace ? 10 : 16
 
         return List {
+            if !pinnedInboxItems.isEmpty {
+                let items = pinnedInboxItems
+                Section {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        inboxCardRow(
+                            item,
+                            position: AgentInboxRowPosition.forIndex(index, count: items.count)
+                        )
+                    }
+                } header: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.proBrandAmber.opacity(0.9))
+                            .accessibilityHidden(true)
+                        calmSectionTitle("PINNED")
+                        if isScanning {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                    }
+                }
+                .listSectionSeparator(.hidden)
+            }
+
             switch groupingMode {
             case .byPriority:
                 ForEach(inboxSections) { section in
+                    let items = section.items
                     Section {
-                        ForEach(section.items) { item in
-                            inboxCardRow(item)
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            inboxCardRow(
+                                item,
+                                position: AgentInboxRowPosition.forIndex(index, count: items.count)
+                            )
                         }
                     } header: {
                         inboxSectionHeader(section)
                     }
+                    .listSectionSeparator(.hidden)
                 }
 
             case .byWorkspace:
                 ForEach(workspaceGroups) { group in
                     let isCollapsed = collapsedWorkspaces.contains(group.id)
+                    let items = group.items
                     Section {
                         if !isCollapsed {
-                            ForEach(group.items) { item in
-                                inboxCardRow(item)
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                inboxCardRow(
+                                    item,
+                                    position: AgentInboxRowPosition.forIndex(index, count: items.count)
+                                )
                             }
                         }
                     } header: {
                         workspaceSectionHeader(group, isCollapsed: isCollapsed)
                     }
+                    .listSectionSeparator(.hidden)
                 }
             }
 
-            if !allInboxItems.isEmpty && !hasDisplayedInboxItems {
+            if !allInboxItems.isEmpty
+                && !hasDisplayedInboxItems
+                && filteredPlainLiveSessions.isEmpty
+                && filteredOtherTmuxSessions.isEmpty {
                 Section {
                     VStack(spacing: 10) {
-                        Text("No \(selectedFilter.title.lowercased()) agents right now.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Button("Show All") {
-                            AppHaptics.impact(.light)
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                selectedFilter = .all
+                        if !trimmedSearchQuery.isEmpty {
+                            Text("No agents or sessions matching \"\(trimmedSearchQuery)\".")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            Button("Clear Search") {
+                                AppHaptics.impact(.light)
+                                searchText = ""
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(palette.proBrandAmber)
+                        } else {
+                            Text("No \(selectedFilter == .blocked ? "waiting" : selectedFilter.title.lowercased()) agents right now.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Button("Show All") {
+                                AppHaptics.impact(.light)
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    selectedFilter = .all
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(palette.proBrandAmber)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(palette.accent)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
+                    .padding(.vertical, 18)
+                    .padding(.horizontal, 14)
+                    .background(
+                        AgentInboxGroupedRowBackground(
+                            position: .single,
+                            theme: theme,
+                            dividerLeadingInset: 16
+                        )
+                    )
+                    .listRowInsets(EdgeInsets(top: 0, leading: rowHorizontalInset, bottom: 0, trailing: rowHorizontalInset))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 }
+                .listSectionSeparator(.hidden)
             }
 
-            if !plainLiveSessions.isEmpty {
-                Section("Live Terminal Sessions") {
-                    ForEach(plainLiveSessions) { live in
-                        liveSessionRow(live)
-                    }
-                }
-            }
-
-            if !otherTmuxSessions.isEmpty {
+            if !filteredPlainLiveSessions.isEmpty {
+                let items = filteredPlainLiveSessions
                 Section {
-                    ForEach(otherTmuxSessions) { item in
-                        otherTmuxSessionRow(item)
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, live in
+                        liveSessionRow(live)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(
+                                AgentInboxGroupedRowBackground(
+                                    position: AgentInboxRowPosition.forIndex(index, count: items.count),
+                                    theme: theme,
+                                    dividerLeadingInset: 60
+                                )
+                            )
+                            .listRowInsets(EdgeInsets(top: 0, leading: rowHorizontalInset, bottom: 0, trailing: rowHorizontalInset))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     }
                 } header: {
-                    sectionHeader("Other tmux Sessions", showSpinner: isScanning && allInboxItems.isEmpty)
+                    calmSectionTitle("LIVE TERMINALS")
+                }
+                .listSectionSeparator(.hidden)
+            }
+
+            if !filteredOtherTmuxSessions.isEmpty {
+                let items = filteredOtherTmuxSessions
+                Section {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        otherTmuxSessionRow(item)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(
+                                AgentInboxGroupedRowBackground(
+                                    position: AgentInboxRowPosition.forIndex(index, count: items.count),
+                                    theme: theme,
+                                    dividerLeadingInset: 60
+                                )
+                            )
+                            .listRowInsets(EdgeInsets(top: 0, leading: rowHorizontalInset, bottom: 0, trailing: rowHorizontalInset))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                } header: {
+                    sectionHeader("OTHER TMUX SESSIONS", showSpinner: isScanning && allInboxItems.isEmpty)
                 } footer: {
                     if hostScanIssues.isEmpty {
                         Text("Tap to attach in a terminal tab, or swipe to kill a session.")
                     }
                 }
+                .listSectionSeparator(.hidden)
             }
 
-            if !hostScanIssues.isEmpty {
+            if !hostScanIssues.isEmpty && trimmedSearchQuery.isEmpty {
+                let items = hostScanIssues
                 Section {
-                    ForEach(hostScanIssues) { outcome in
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, outcome in
                         hostScanStatusRow(outcome)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(
+                                AgentInboxGroupedRowBackground(
+                                    position: AgentInboxRowPosition.forIndex(index, count: items.count),
+                                    theme: theme,
+                                    dividerLeadingInset: 56
+                                )
+                            )
+                            .listRowInsets(EdgeInsets(top: 0, leading: rowHorizontalInset, bottom: 0, trailing: rowHorizontalInset))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     }
                 } header: {
                     sectionHeader(
-                        "Host Scan Status",
+                        "HOST SCAN STATUS",
                         showSpinner: isScanning && allInboxItems.isEmpty && otherTmuxSessions.isEmpty
                     )
                 } footer: {
                     Text("Connect once to trust host keys or sign in, then pull down to refresh.")
                 }
+                .listSectionSeparator(.hidden)
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.isDark ? P3PhosphorPalette.dark.smokedCarbon : sidebarSurface)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if !allInboxItems.isEmpty {
-                VStack(spacing: 0) {
-                    Picker("Group By", selection: groupingModeBinding) {
-                        ForEach(AgentInboxGroupingMode.allCases) { mode in
-                            Text(mode.title)
-                                .tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 2)
-                    .background(.bar)
-
-                    AgentInboxFilterBar(
-                        selectedFilter: $selectedFilter,
-                        totalCount: allInboxItems.count,
-                        blockedCount: AgentInboxReducer.count(of: .blocked, in: allInboxItems),
-                        workingCount: AgentInboxReducer.count(of: .working, in: allInboxItems),
-                        doneCount: AgentInboxReducer.count(of: .done, in: allInboxItems),
-                        idleCount: AgentInboxReducer.count(of: .idle, in: allInboxItems),
-                        theme: theme
-                    )
-                }
+            if hasAnySearchableContent {
+                calmSearchBar
             }
         }
         .refreshable {
@@ -653,7 +1447,17 @@ struct AgentsDashboardView: View {
         }
         .overlay {
             if allInboxItems.isEmpty && plainLiveSessions.isEmpty && otherTmuxSessions.isEmpty && hostScanIssues.isEmpty && !isScanning {
-                if hosts.isEmpty {
+                if isRegularWorkspace {
+                    VStack(spacing: 8) {
+                        Image(systemName: hosts.isEmpty ? "server.rack" : "tray")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                        Text(hosts.isEmpty ? "No Saved Hosts" : "Inbox Empty")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(20)
+                } else if hosts.isEmpty {
                     ContentUnavailableView(
                         "No Saved Hosts",
                         systemImage: "server.rack",
@@ -679,19 +1483,29 @@ struct AgentsDashboardView: View {
         }
     }
 
+    private func calmSectionTitle(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .tracking(0.6)
+            .foregroundStyle(
+                palette.isDark
+                    ? Color(red: 0x8B / 255.0, green: 0x95 / 255.0, blue: 0xA5 / 255.0)
+                    : .secondary
+            )
+            .textCase(nil)
+    }
+
     private func inboxSectionHeader(_ section: AgentInboxSection) -> some View {
-        HStack(spacing: 6) {
-            if section.status == .blocked {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.proBrandAmber)
-                    .accessibilityHidden(true)
-            }
-            Text(section.title)
-                .foregroundStyle(section.status == .blocked ? palette.proBrandAmber : .secondary)
-            Text("(\(section.items.count))")
-                .foregroundStyle(.secondary)
-            if isScanning && section.status == inboxSections.first?.status {
+        let title: String = switch section.status {
+        case .blocked: "WAITING"
+        case .working: "WORKING"
+        case .done: "DONE"
+        case .idle: "IDLE"
+        }
+
+        return HStack(spacing: 6) {
+            calmSectionTitle(title)
+            if isScanning && pinnedInboxItems.isEmpty && section.status == inboxSections.first?.status {
                 ProgressView()
                     .controlSize(.mini)
             }
@@ -706,67 +1520,109 @@ struct AgentsDashboardView: View {
             return palette.neutral
         }()
 
-        return Button {
-            AppHaptics.impact(.light)
-            withAnimation(.easeInOut(duration: 0.18)) {
-                if isCollapsed {
-                    collapsedWorkspaces.remove(group.id)
-                } else {
-                    collapsedWorkspaces.insert(group.id)
+        let eligibleBlocked = AgentWorkspaceBatchPlanner.approveBlockedTargets(in: group.items)
+        let eligibleBroadcast = AgentWorkspaceBatchPlanner.broadcastTargets(in: group.items)
+        let isRunningBatch = batchActionWorkspaceIDs.contains(group.id)
+
+        return HStack(spacing: 8) {
+            Button {
+                AppHaptics.impact(.light)
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if isCollapsed {
+                        collapsedWorkspaces.remove(group.id)
+                    } else {
+                        collapsedWorkspaces.insert(group.id)
+                    }
                 }
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 12)
-                    .accessibilityHidden(true)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                        .accessibilityHidden(true)
 
-                Image(systemName: "folder.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(folderTint)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(group.title)
+                    Image(systemName: "folder.fill")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        .foregroundStyle(folderTint)
+                        .accessibilityHidden(true)
 
-                    if let subtitle = group.subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(group.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
-                            .truncationMode(.middle)
+                            .truncationMode(.tail)
+
+                        if let subtitle = group.subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 4) {
+                        if group.blockedCount > 0 {
+                            workspaceStatusPill("\(group.blockedCount) Waiting", tint: palette.proBrandAmber)
+                        }
+                        if group.workingCount > 0 {
+                            workspaceStatusPill("\(group.workingCount) Working", tint: palette.healthy)
+                        }
+                        if group.doneCount > 0 {
+                            workspaceStatusPill("\(group.doneCount) Done", tint: doneBlue)
+                        }
+                        if group.blockedCount == 0 && group.workingCount == 0 && group.doneCount == 0 && group.idleCount > 0 {
+                            workspaceStatusPill("\(group.idleCount) Idle", tint: palette.neutral)
+                        }
                     }
                 }
+                .textCase(nil)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(group.title) workspace, \(group.items.count) sessions, \(isCollapsed ? "collapsed" : "expanded")")
 
-                Spacer(minLength: 6)
+            if !group.items.isEmpty {
+                if isRunningBatch {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .padding(.horizontal, 4)
+                } else {
+                    Menu {
+                        if group.blockedCount > 0, !eligibleBlocked.isEmpty {
+                            Button {
+                                AppHaptics.impact(.medium)
+                                Task { await approveAllBlocked(in: group) }
+                            } label: {
+                                Label("Approve All Waiting (\(eligibleBlocked.count))", systemImage: "checkmark.circle.fill")
+                            }
+                        }
 
-                HStack(spacing: 4) {
-                    if group.blockedCount > 0 {
-                        workspaceStatusPill("\(group.blockedCount) Blocked", tint: palette.proBrandAmber)
+                        Button {
+                            AppHaptics.impact(.light)
+                            broadcastWorkspaceGroup = group
+                        } label: {
+                            Label("Broadcast Prompt…", systemImage: "paperplane")
+                        }
+                        .disabled(eligibleBroadcast.isEmpty)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 28, minHeight: 28)
+                            .contentShape(Rectangle())
                     }
-                    if group.workingCount > 0 {
-                        workspaceStatusPill("\(group.workingCount) Working", tint: palette.healthy)
-                    }
-                    if group.doneCount > 0 {
-                        workspaceStatusPill("\(group.doneCount) Done", tint: doneBlue)
-                    }
-                    if group.blockedCount == 0 && group.workingCount == 0 && group.doneCount == 0 && group.idleCount > 0 {
-                        workspaceStatusPill("\(group.idleCount) Idle", tint: palette.neutral)
-                    }
+                    .textCase(nil)
+                    .disabled(eligibleBroadcast.isEmpty)
+                    .accessibilityLabel("Workspace actions for \(group.title)")
                 }
             }
-            .textCase(nil)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(group.title) workspace, \(group.items.count) sessions, \(isCollapsed ? "collapsed" : "expanded")")
     }
 
     private func workspaceStatusPill(_ text: String, tint: Color) -> some View {
@@ -785,28 +1641,29 @@ struct AgentsDashboardView: View {
             .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func inboxCardRow(_ item: AgentInboxItem) -> some View {
+    private func togglePin(for item: AgentInboxItem) {
+        AppHaptics.impact(.light)
+        let key = AgentPinnedSessionsStore.sessionKey(for: item)
+        withAnimation(.easeInOut(duration: 0.18)) {
+            pinnedSessionKeys = AgentPinnedSessionsStore.togglePin(key: key)
+        }
+    }
+
+    private func inboxCardRow(_ item: AgentInboxItem, position: AgentInboxRowPosition) -> some View {
         let isKilling = killingSessionIDs.contains(item.id)
+        let isPinned = AgentPinnedSessionsStore.isPinned(item, in: pinnedSessionKeys)
+        let host = resolvedHost(for: item)
 
         return AgentInboxCardView(
             item: item,
             theme: theme,
             activeAction: dispatchingActions[item.id],
-            onApprove: {
-                Task { await performQuickAction(.approve, on: item) }
-            },
-            onDeny: {
-                Task { await performQuickAction(.deny, on: item) }
-            },
-            onReply: {
-                replyTarget = item
-            },
+            position: position,
             onOpen: {
-                openInboxItem(item, forceNewTab: false)
+                openRemoteControl(item)
             },
-            onMarkRead: {
-                markInboxItemRead(item)
-            }
+            isSelected: isRegularWorkspace && selectedSplitItem?.id == item.id,
+            isPinned: isPinned
         )
         .opacity(isKilling ? 0.55 : 1.0)
         .overlay(alignment: .center) {
@@ -824,25 +1681,60 @@ struct AgentsDashboardView: View {
             }
         }
         .allowsHitTesting(!isKilling)
-        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowInsets(EdgeInsets(
+            top: 0,
+            leading: isRegularWorkspace ? 10 : 16,
+            bottom: 0,
+            trailing: isRegularWorkspace ? 10 : 16
+        ))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .contextMenu {
-            Button(item.isLive ? "Open" : (item.isCached ? "Reattach" : "Attach"), systemImage: "terminal") {
+            Button(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash" : "pin.fill") {
+                togglePin(for: item)
+            }
+            Divider()
+            Button("Open Control", systemImage: "slider.horizontal.3") {
+                AppHaptics.impact(.light)
+                openRemoteControl(item)
+            }
+            Button(item.isCached ? "Reattach Terminal" : "Open Terminal", systemImage: "terminal") {
                 AppHaptics.impact(.light)
                 openInboxItem(item, forceNewTab: !item.isLive)
+            }
+            if let host {
+                Button("Artifacts", systemImage: "doc.text.magnifyingglass") {
+                    AppHaptics.impact(.light)
+                    openArtifacts(for: item, host: host)
+                }
+            }
+            if item.status == .blocked {
+                Divider()
+                Button("Approve", systemImage: "checkmark.circle.fill") {
+                    AppHaptics.impact(.medium)
+                    Task { await performQuickAction(.approve, on: item) }
+                }
+                Button("Deny", systemImage: "xmark.circle.fill") {
+                    AppHaptics.impact(.light)
+                    Task { await performQuickAction(.deny, on: item) }
+                }
+                Button("Reply…", systemImage: "text.bubble") {
+                    AppHaptics.impact(.light)
+                    replyTarget = item
+                }
             }
             if item.status == .done {
                 Button("Mark Read", systemImage: "checkmark.circle") {
                     markInboxItemRead(item)
                 }
             }
+            Divider()
             if item.isCached {
                 Button("Forget", systemImage: "trash", role: .destructive) {
                     forgetCachedSession(hostID: item.hostID, sessionName: item.sessionName, id: item.id)
                 }
             } else {
-                Button("Kill Session", systemImage: "xmark.octagon", role: .destructive) {
+                Button("Close / Kill Session", systemImage: "xmark.octagon", role: .destructive) {
                     killingTarget = KillTarget(inboxItem: item)
                 }
                 .disabled(isKilling)
@@ -863,13 +1755,33 @@ struct AgentsDashboardView: View {
                 }
                 .disabled(isKilling)
             }
+
+            if let host {
+                Button {
+                    AppHaptics.impact(.light)
+                    openArtifacts(for: item, host: host)
+                } label: {
+                    Label("Artifacts", systemImage: "doc.text.magnifyingglass")
+                }
+                .tint(doneBlue)
+            }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                togglePin(for: item)
+            } label: {
+                Label(
+                    isPinned ? "Unpin" : "Pin",
+                    systemImage: isPinned ? "pin.slash" : "pin.fill"
+                )
+            }
+            .tint(palette.proBrandAmber)
+
             Button {
                 AppHaptics.impact(.light)
                 openInboxItem(item, forceNewTab: false)
             } label: {
-                Label(item.isLive ? "Open" : (item.isCached ? "Reattach" : "Attach"), systemImage: "terminal")
+                Label(item.isCached ? "Reattach" : "Terminal", systemImage: "terminal")
             }
             .tint(palette.healthy)
 
@@ -881,6 +1793,23 @@ struct AgentsDashboardView: View {
                 }
                 .tint(doneBlue)
             }
+        }
+    }
+
+    private func openArtifacts(for item: AgentInboxItem, host: Host) {
+        focusedArtifactFilePath = nil
+        if isRegularWorkspace {
+            newlyLaunchedFallbackItem = item
+            selectedSplitItemID = item.id
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showArtifactsInspector = true
+            }
+        } else {
+            artifactsSheetTarget = ArtifactsSheetTarget(
+                host: host,
+                workingDirectory: resolvedWorkingDirectory(for: item),
+                item: item
+            )
         }
     }
 
@@ -916,6 +1845,18 @@ struct AgentsDashboardView: View {
         }
     }
 
+    private func openRemoteControl(_ item: AgentInboxItem) {
+        if item.status == .done {
+            markInboxItemRead(item, haptic: false)
+        }
+        if isRegularWorkspace {
+            newlyLaunchedFallbackItem = item
+            selectedSplitItemID = item.id
+        } else {
+            remoteControlItem = item
+        }
+    }
+
     private func openInboxItem(_ item: AgentInboxItem, forceNewTab: Bool) {
         if item.status == .done {
             markInboxItemRead(item, haptic: false)
@@ -926,6 +1867,11 @@ struct AgentsDashboardView: View {
         }
         if let remoteMatch = aiSessions.first(where: { $0.id == item.id }) {
             attach(remoteMatch, forceNewTab: forceNewTab)
+            return
+        }
+        if item.agentSlug.isEmpty,
+           let otherMatch = otherTmuxSessions.first(where: { $0.id == item.id }) {
+            attachGeneralSession(otherMatch)
             return
         }
         guard let host = hosts.first(where: { $0.id == item.hostID }) else { return }
@@ -1008,9 +1954,221 @@ struct AgentsDashboardView: View {
         }
     }
 
+    private func drainPendingNotificationActions() {
+        let queued = AgentNotificationManager.shared.consumePendingNotificationActions()
+        for action in queued {
+            Task { await handleAgentNotificationAction(action) }
+        }
+    }
+
+    private func handleAgentNotificationAction(_ action: AgentNotificationAction) async {
+        let textToSend: String
+        switch action.kind {
+        case .approve:
+            textToSend = "y"
+        case .reply(let replyText):
+            let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            textToSend = trimmed
+        }
+
+        guard let host = hosts.first(where: { $0.id == action.hostID }) else { return }
+        let command = TMuxSessionHelper.sendKeysCommand(
+            sessionName: action.sessionName,
+            text: textToSend,
+            pressEnter: true
+        )
+        let target = AgentHostTarget(host: host, sessionManager: sessionManager, allHosts: hosts)
+        do {
+            let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
+            guard result.exitCode == 0 else {
+                AppHaptics.notify(.error)
+                return
+            }
+            AppHaptics.notify(.success)
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            await rescanHost(id: action.hostID)
+        } catch {
+            AppHaptics.notify(.error)
+        }
+    }
+
+    private func jumpToAgentFromPalette(_ item: AgentInboxItem) {
+        if isRegularWorkspace {
+            selectedSplitItemID = item.id
+        } else {
+            pendingDraftPromptForPush = ""
+            remoteControlItem = item
+        }
+    }
+
+    private func handleCommandPaletteAction(_ action: AgentCommandPaletteQuickAction) {
+        switch action {
+        case .launchNewAgent:
+            guard !hosts.isEmpty else { return }
+            launchSheetTarget = LaunchSheetTarget(initialHost: nil)
+        case .toggleArtifactsInspector:
+            if isRegularWorkspace {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showArtifactsInspector.toggle()
+                }
+            } else if let current = remoteControlItem ?? allInboxItems.first,
+                      let host = resolvedHost(for: current) {
+                artifactsSheetTarget = ArtifactsSheetTarget(
+                    host: host,
+                    workingDirectory: resolvedWorkingDirectory(for: current),
+                    item: current
+                )
+            }
+        case .refreshAllHosts:
+            guard !hosts.isEmpty, !isScanning else { return }
+            Task { await scanAllHosts() }
+        case .managePromptMacros:
+            showingMacroManager = true
+        }
+    }
+
+    private func insertMacroIntoActiveAgent(_ macro: AgentPromptMacro) {
+        let targetItem: AgentInboxItem? = isRegularWorkspace
+            ? (selectedSplitItem ?? allInboxItems.first)
+            : (remoteControlItem ?? allInboxItems.first)
+        guard let targetItem else { return }
+
+        if isRegularWorkspace {
+            selectedSplitItemID = targetItem.id
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                NotificationCenter.default.post(
+                    name: .termInsertAgentDraftPrompt,
+                    object: nil,
+                    userInfo: [
+                        "itemID": targetItem.id,
+                        "prompt": macro.prompt,
+                    ]
+                )
+            }
+        } else {
+            pendingDraftPromptForPush = macro.prompt
+            if remoteControlItem?.id == targetItem.id {
+                NotificationCenter.default.post(
+                    name: .termInsertAgentDraftPrompt,
+                    object: nil,
+                    userInfo: [
+                        "itemID": targetItem.id,
+                        "prompt": macro.prompt,
+                    ]
+                )
+            } else {
+                remoteControlItem = targetItem
+            }
+        }
+    }
+
+    private func approveAllBlocked(in group: AgentWorkspaceGroup) async {
+        let targets = AgentWorkspaceBatchPlanner.approveBlockedTargets(in: group.items)
+        guard !targets.isEmpty, !batchActionWorkspaceIDs.contains(group.id) else { return }
+
+        batchActionWorkspaceIDs.insert(group.id)
+        defer { batchActionWorkspaceIDs.remove(group.id) }
+
+        var firstError: String?
+        var succeededCount = 0
+
+        for item in targets {
+            guard !Task.isCancelled else { return }
+            if let error = await dispatchWorkspaceText("y", to: item) {
+                if firstError == nil {
+                    firstError = error
+                }
+            } else {
+                succeededCount += 1
+            }
+        }
+
+        if let firstError, succeededCount == 0 {
+            AppHaptics.notify(.error)
+            killError = firstError
+            return
+        }
+
+        AppHaptics.notify(.success)
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled else { return }
+        for hostID in AgentWorkspaceBatchPlanner.uniqueHostIDs(for: targets) {
+            await rescanHost(id: hostID)
+        }
+    }
+
+    private func broadcastPrompt(_ prompt: String, in group: AgentWorkspaceGroup) async {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targets = AgentWorkspaceBatchPlanner.broadcastTargets(in: group.items)
+        guard !trimmed.isEmpty, !targets.isEmpty, !batchActionWorkspaceIDs.contains(group.id) else { return }
+
+        batchActionWorkspaceIDs.insert(group.id)
+        defer { batchActionWorkspaceIDs.remove(group.id) }
+
+        var firstError: String?
+        var succeededCount = 0
+
+        for item in targets {
+            guard !Task.isCancelled else { return }
+            if let error = await dispatchWorkspaceText(trimmed, to: item) {
+                if firstError == nil {
+                    firstError = error
+                }
+            } else {
+                succeededCount += 1
+            }
+        }
+
+        if let firstError, succeededCount == 0 {
+            AppHaptics.notify(.error)
+            killError = firstError
+            return
+        }
+
+        AppHaptics.notify(.success)
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled else { return }
+        for hostID in AgentWorkspaceBatchPlanner.uniqueHostIDs(for: targets) {
+            await rescanHost(id: hostID)
+        }
+    }
+
+    private func dispatchWorkspaceText(_ text: String, to item: AgentInboxItem) async -> String? {
+        if let liveID = item.liveSessionID,
+           let live = sessionManager.session(id: liveID),
+           live.connectionStatus == .connected {
+            if text == "y" {
+                live.sendQuickAction(Array("y\r".utf8))
+            } else {
+                let payload = TMuxSessionHelper.bracketedPastePayload(for: text, submit: true)
+                live.bridge.send(Array(payload))
+            }
+            return nil
+        }
+
+        guard let host = hosts.first(where: { $0.id == item.hostID }) else {
+            return "Host unavailable for \(item.displayTitle)."
+        }
+
+        let target = AgentHostTarget(host: host, sessionManager: sessionManager, allHosts: hosts)
+        let command = TMuxSessionHelper.sendKeysCommand(sessionName: item.sessionName, text: text, pressEnter: true)
+        do {
+            let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
+            guard result.exitCode == 0 else {
+                let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                return stderr.isEmpty ? "Failed to send to \(item.displayTitle) (exit \(result.exitCode))." : stderr
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     private func sectionHeader(_ title: String, showSpinner: Bool) -> some View {
         HStack(spacing: 8) {
-            Text(title)
+            calmSectionTitle(title)
             if showSpinner {
                 ProgressView()
                     .controlSize(.mini)
@@ -1022,6 +2180,13 @@ struct AgentsDashboardView: View {
         let context = live.aiAgentContext
         let tint = context.map { AgentVisuals.agentTint(for: $0.agent) } ?? palette.accent
         let symbol = context.map { AgentVisuals.agentSymbol(for: $0.agent) } ?? "terminal.fill"
+        let customAsset = context.flatMap {
+            AgentCustomIcons.assetName(
+                forSlug: $0.agent.slug,
+                fallbackName: $0.agent.name,
+                sessionName: $0.sessionName
+            )
+        }
         let subtitle = liveSessionSubtitle(for: live)
 
         return Button {
@@ -1029,12 +2194,22 @@ struct AgentsDashboardView: View {
             openSessionTab(live.id)
         } label: {
             HStack(spacing: 12) {
-                ProSquircleIcon(
-                    symbolName: symbol,
-                    tint: tint,
-                    size: .row,
-                    theme: theme
-                )
+                if let customAsset {
+                    AgentBadgeImageView(
+                        assetName: customAsset,
+                        fallbackSymbol: symbol,
+                        tint: tint,
+                        size: ProSquircleIcon.Size.row.rawValue,
+                        isDark: palette.isDark
+                    )
+                } else {
+                    ProSquircleIcon(
+                        symbolName: symbol,
+                        tint: tint,
+                        size: .row,
+                        theme: theme
+                    )
+                }
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -1131,6 +2306,11 @@ struct AgentsDashboardView: View {
     ) -> some View {
         let session = item.session
         let isKilling = killingSessionIDs.contains(item.id)
+        let customAsset = AgentCustomIcons.assetName(
+            forSlug: session.agentSlug,
+            fallbackName: session.detectedCommand,
+            sessionName: session.sessionName
+        )
         let ledColor = item.isCached
             ? palette.neutral
             : (session.isAttached ? palette.healthy : palette.proBrandAmber)
@@ -1141,12 +2321,22 @@ struct AgentsDashboardView: View {
             onAttach(false)
         } label: {
             HStack(spacing: 12) {
-                ProSquircleIcon(
-                    symbolName: iconSymbol,
-                    tint: iconTint,
-                    size: .row,
-                    theme: theme
-                )
+                if let customAsset {
+                    AgentBadgeImageView(
+                        assetName: customAsset,
+                        fallbackSymbol: iconSymbol,
+                        tint: iconTint,
+                        size: ProSquircleIcon.Size.row.rawValue,
+                        isDark: palette.isDark
+                    )
+                } else {
+                    ProSquircleIcon(
+                        symbolName: iconSymbol,
+                        tint: iconTint,
+                        size: .row,
+                        theme: theme
+                    )
+                }
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -1241,6 +2431,10 @@ struct AgentsDashboardView: View {
                     forgetCachedSession(item)
                 }
             } else {
+                Button("Remote Control", systemImage: "slider.horizontal.3") {
+                    AppHaptics.impact(.light)
+                    openRemoteControl(makeRemoteControlItem(from: item))
+                }
                 Button("Attach", systemImage: "terminal") {
                     AppHaptics.impact(.light)
                     onAttach(true)
@@ -1403,6 +2597,43 @@ struct AgentsDashboardView: View {
         runTerminalCommand?(host, command)
     }
 
+    private func makeRemoteControlItem(from discovered: DiscoveredSession) -> AgentInboxItem {
+        let session = discovered.session
+        let hasAgentSlug = !session.agentSlug.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let descriptor = hasAgentSlug ? AgentVisuals.agentDescriptor(forSlug: session.agentSlug) : nil
+        let agentName: String = {
+            if let descriptor {
+                return descriptor.name
+            }
+            if let cmd = session.detectedCommand, !cmd.isEmpty {
+                return cmd
+            }
+            return "tmux"
+        }()
+        return AgentInboxItem(
+            id: discovered.id,
+            hostID: discovered.hostID,
+            hostLabel: discovered.hostLabel,
+            sessionName: session.sessionName,
+            agentSlug: session.agentSlug,
+            agentName: agentName,
+            agentSymbol: descriptor.map { AgentVisuals.agentSymbol(for: $0) } ?? "terminal",
+            agentColorToken: descriptor?.colorToken ?? "slate",
+            projectSlug: session.projectSlug.isEmpty ? session.sessionName : session.projectSlug,
+            currentPath: session.currentPath,
+            status: discovered.inboxStatus,
+            previewLines: discovered.previewLines,
+            blockedPrompt: discovered.blockedPrompt,
+            lastActivityAt: session.lastActivityAt ?? session.createdAt,
+            source: .remote(isCached: discovered.isCached),
+            isConnected: !discovered.isCached,
+            acknowledgedAt: discovered.acknowledgedAt,
+            lastPreviewHash: discovered.lastPreviewHash,
+            workspaceNameOverride: discovered.workspaceNameOverride,
+            paneCount: session.paneCount
+        )
+    }
+
     private func forgetCachedSession(_ item: DiscoveredSession) {
         forgetCachedSession(hostID: item.hostID, sessionName: item.session.sessionName, id: item.id)
     }
@@ -1431,8 +2662,77 @@ struct AgentsDashboardView: View {
         }
     }
 
+    static func shouldSkipRemoteTmuxKill(
+        for target: KillTarget,
+        in sessions: [LiveSession]
+    ) -> Bool {
+        let matchingIDs = Set(matchingLiveSessionIDs(for: target, in: sessions))
+        guard !matchingIDs.isEmpty else { return false }
+        let matchingSessions = sessions.filter { matchingIDs.contains($0.id) }
+        return !matchingSessions.isEmpty && matchingSessions.allSatisfy { !$0.isTmuxBacked }
+    }
+
+    static func survivingKillErrorMessage(
+        for target: KillTarget,
+        in sessions: [DiscoveredSession],
+        remoteOutput: String
+    ) -> String? {
+        let isStillRunning = sessions.contains {
+            $0.hostID == target.hostID
+                && $0.session.sessionName == target.sessionName
+                && !$0.isCached
+        }
+        guard isStillRunning else { return nil }
+        let trimmedOutput = remoteOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedOutput.isEmpty {
+            return "Session \"\(target.sessionName)\" is still running on \(target.hostLabel): \(trimmedOutput)"
+        }
+        return "Session \"\(target.sessionName)\" is still running on \(target.hostLabel)."
+    }
+
     private func killSession(_ target: KillTarget) async {
         guard !killingSessionIDs.contains(target.id) else { return }
+
+        if Self.shouldSkipRemoteTmuxKill(for: target, in: sessionManager.sessions) {
+            killingSessionIDs.insert(target.id)
+            defer { killingSessionIDs.remove(target.id) }
+
+            scanGeneration += 1
+            isScanning = false
+            isBackgroundPolling = false
+
+            let matchingLiveIDs = Self.matchingLiveSessionIDs(
+                for: target,
+                in: sessionManager.sessions
+            )
+            for liveID in matchingLiveIDs {
+                sessionManager.close(liveID)
+            }
+
+            let dedupKey = AgentInboxReducer.deduplicationKey(hostID: target.hostID, sessionName: target.sessionName)
+            if newlyLaunchedFallbackItem?.id == dedupKey || newlyLaunchedFallbackItem?.id == target.id {
+                newlyLaunchedFallbackItem = nil
+            }
+            if selectedSplitItemID == dedupKey || selectedSplitItemID == target.id {
+                selectedSplitItemID = nil
+            }
+            remoteSessions.removeAll {
+                $0.hostID == target.hostID && $0.session.sessionName == target.sessionName
+            }
+            AISessionCacheStore.remove(
+                hostID: target.hostID,
+                sessionName: target.sessionName,
+                defaults: sessionManager.cacheDefaults
+            )
+            localReadState.removeValue(forKey: target.id)
+            localReadState.removeValue(forKey: dedupKey)
+
+            sessionManager.noteCacheChanged()
+            syncSplitSelectionIfNeeded()
+            AppHaptics.notify(.success)
+            return
+        }
+
         let resolvedHost = hosts.first(where: { $0.id == target.hostID })
             ?? target.liveSessionID.flatMap { sessionManager.session(id: $0)?.ephemeralHost }
         guard let host = resolvedHost else { return }
@@ -1458,6 +2758,10 @@ struct AgentsDashboardView: View {
                 return
             }
 
+            scanGeneration += 1
+            isScanning = false
+            isBackgroundPolling = false
+
             let matchingLiveIDs = Self.matchingLiveSessionIDs(
                 for: target,
                 in: sessionManager.sessions
@@ -1467,6 +2771,12 @@ struct AgentsDashboardView: View {
             }
 
             let dedupKey = AgentInboxReducer.deduplicationKey(hostID: target.hostID, sessionName: target.sessionName)
+            if newlyLaunchedFallbackItem?.id == dedupKey || newlyLaunchedFallbackItem?.id == target.id {
+                newlyLaunchedFallbackItem = nil
+            }
+            if selectedSplitItemID == dedupKey || selectedSplitItemID == target.id {
+                selectedSplitItemID = nil
+            }
             remoteSessions.removeAll {
                 $0.hostID == target.hostID && $0.session.sessionName == target.sessionName
             }
@@ -1479,8 +2789,19 @@ struct AgentsDashboardView: View {
             localReadState.removeValue(forKey: dedupKey)
 
             sessionManager.noteCacheChanged()
-            AppHaptics.notify(.success)
+            syncSplitSelectionIfNeeded()
             await rescanHost(id: target.hostID)
+
+            if let stillAliveError = Self.survivingKillErrorMessage(
+                for: target,
+                in: remoteSessions,
+                remoteOutput: combinedOutput
+            ) {
+                AppHaptics.notify(.error)
+                killError = stillAliveError
+            } else {
+                AppHaptics.notify(.success)
+            }
         } catch {
             AppHaptics.notify(.error)
             killError = error.localizedDescription
@@ -1607,22 +2928,102 @@ struct AgentsDashboardView: View {
         applyStreamingOutcome(outcome)
     }
 
+    private func clearReadState(forKeys keys: [String]) {
+        guard !keys.isEmpty else { return }
+        let keySet = Set(keys)
+        for key in keySet {
+            localReadState.removeValue(forKey: key)
+        }
+        var cacheChanged = false
+        for var entry in AISessionCacheStore.load(defaults: sessionManager.cacheDefaults) {
+            let key = AgentInboxReducer.deduplicationKey(hostID: entry.hostID, sessionName: entry.sessionName)
+            guard keySet.contains(key), entry.acknowledgedAt != nil || entry.lastPreviewHash != nil else { continue }
+            entry.acknowledgedAt = nil
+            entry.lastPreviewHash = nil
+            AISessionCacheStore.upsert(entry, defaults: sessionManager.cacheDefaults)
+            cacheChanged = true
+        }
+        if cacheChanged {
+            sessionManager.noteCacheChanged()
+        }
+    }
+
+    static func applyPaneActivityPromotion(
+        to outcome: HostScanOutcome,
+        previousPaneOutputByKey: inout [String: String],
+        lastPaneChangedAtByKey: inout [String: Date],
+        now: Date = .now
+    ) -> HostScanOutcome {
+        guard !outcome.paneOutputsBySessionName.isEmpty else { return outcome }
+
+        var adjusted = outcome
+        let paneActivityWindow: TimeInterval = 8.0
+
+        for (sessionName, paneOutput) in outcome.paneOutputsBySessionName {
+            let key = AgentInboxReducer.deduplicationKey(hostID: outcome.hostID, sessionName: sessionName)
+            if let previousOutput = previousPaneOutputByKey[key], previousOutput != paneOutput {
+                lastPaneChangedAtByKey[key] = now
+            }
+            previousPaneOutputByKey[key] = paneOutput
+
+            guard let lastChangedAt = lastPaneChangedAtByKey[key] else { continue }
+            let elapsed = now.timeIntervalSince(lastChangedAt)
+            guard elapsed >= 0, elapsed <= paneActivityWindow else { continue }
+
+            if let peek = adjusted.peeksBySessionName[sessionName],
+               peek.status == .idle || peek.status == .done {
+                adjusted.peeksBySessionName[sessionName] = AgentPanePeekResult(
+                    status: .working,
+                    previewLines: peek.previewLines,
+                    blockedPrompt: peek.blockedPrompt
+                )
+            }
+            if let enrichment = adjusted.herdrEnrichmentsBySessionName[sessionName],
+               enrichment.status == .idle || enrichment.status == .done {
+                adjusted.herdrEnrichmentsBySessionName[sessionName] = HerdrEnrichment(
+                    workspaceName: enrichment.workspaceName,
+                    status: .working,
+                    agentName: enrichment.agentName,
+                    path: enrichment.path
+                )
+            }
+        }
+
+        return adjusted
+    }
+
     private func applyStreamingOutcome(_ outcome: HostScanOutcome) {
-        if let detected = outcome.herdrDetected {
-            hostHasHerdr[outcome.hostID] = detected
+        let adjustedOutcome = Self.applyPaneActivityPromotion(
+            to: outcome,
+            previousPaneOutputByKey: &previousPaneOutputByKey,
+            lastPaneChangedAtByKey: &lastPaneChangedAtByKey
+        )
+
+        if let detected = adjustedOutcome.herdrDetected {
+            hostHasHerdr[adjustedOutcome.hostID] = detected
+        }
+
+        for session in adjustedOutcome.sessions {
+            let rawStatus = adjustedOutcome.herdrEnrichmentsBySessionName[session.sessionName]?.status
+                ?? adjustedOutcome.peeksBySessionName[session.sessionName]?.status
+                ?? .idle
+            if AgentInboxReducer.shouldClearReadState(for: rawStatus) {
+                let key = AgentInboxReducer.deduplicationKey(hostID: adjustedOutcome.hostID, sessionName: session.sessionName)
+                localReadState.removeValue(forKey: key)
+            }
         }
 
         let hostSessions = Self.applyScanOutcomes(
-            [outcome],
+            [adjustedOutcome],
             cacheDefaults: sessionManager.cacheDefaults
         )
-        if let existingIndex = scanOutcomes.firstIndex(where: { $0.hostID == outcome.hostID }) {
-            scanOutcomes[existingIndex] = outcome
+        if let existingIndex = scanOutcomes.firstIndex(where: { $0.hostID == adjustedOutcome.hostID }) {
+            scanOutcomes[existingIndex] = adjustedOutcome
         } else {
-            scanOutcomes.append(outcome)
+            scanOutcomes.append(adjustedOutcome)
         }
 
-        var updatedSessions = remoteSessions.filter { $0.hostID != outcome.hostID }
+        var updatedSessions = remoteSessions.filter { $0.hostID != adjustedOutcome.hostID }
         updatedSessions.append(contentsOf: hostSessions)
         remoteSessions = Self.sortedSessions(updatedSessions)
 
@@ -1655,13 +3056,12 @@ struct AgentsDashboardView: View {
         for outcome in outcomes {
             switch outcome.status {
             case .ok:
-                let existingReadBySession: [String: (acknowledgedAt: Date?, lastPreviewHash: String?)] = Dictionary(
-                    (cachedByHost[outcome.hostID] ?? []).map {
-                        ($0.sessionName, ($0.acknowledgedAt, $0.lastPreviewHash))
-                    },
+                let existingCachedBySession: [String: CachedAISession] = Dictionary(
+                    (cachedByHost[outcome.hostID] ?? []).map { ($0.sessionName, $0) },
                     uniquingKeysWith: { first, _ in first }
                 )
 
+                var sessionsToClearReadState: [CachedAISession] = []
                 let discoveredCached = outcome.sessions
                     .filter(\.isAISession)
                     .map { session in
@@ -1669,7 +3069,8 @@ struct AgentsDashboardView: View {
                         let enrichment = outcome.herdrEnrichmentsBySessionName[session.sessionName]
                         let snippet = peek.flatMap { $0.previewSnippet.isEmpty ? nil : $0.previewSnippet }
                         let rawStatus = enrichment?.status ?? peek?.status
-                        return CachedAISession(
+                        let existing = existingCachedBySession[session.sessionName]
+                        let entry = CachedAISession(
                             hostID: outcome.hostID,
                             hostLabel: outcome.hostLabel,
                             sessionName: session.sessionName,
@@ -1679,29 +3080,41 @@ struct AgentsDashboardView: View {
                             isTermAppManaged: session.isTermAppManaged,
                             detectedCommand: session.detectedCommand,
                             lastSeenAt: session.lastActivityAt ?? session.createdAt ?? now,
-                            wasOpenInApp: false,
+                            wasOpenInApp: existing?.wasOpenInApp ?? false,
                             lastInboxStatus: rawStatus,
                             previewSnippet: snippet
                         )
+                        if let rawStatus,
+                           AgentInboxReducer.shouldClearReadState(for: rawStatus),
+                           existing?.acknowledgedAt != nil || existing?.lastPreviewHash != nil {
+                            sessionsToClearReadState.append(entry)
+                        }
+                        return entry
                     }
                 AISessionCacheStore.replaceRemoteSessions(
                     for: outcome.hostID,
                     with: discoveredCached,
                     defaults: cacheDefaults
                 )
+                for cleared in sessionsToClearReadState {
+                    AISessionCacheStore.upsert(cleared, defaults: cacheDefaults)
+                }
                 for session in outcome.sessions {
                     let peek = outcome.peeksBySessionName[session.sessionName]
                     let enrichment = outcome.herdrEnrichmentsBySessionName[session.sessionName]
                     let previewLines = peek?.previewLines ?? []
                     let snippet = peek.flatMap { $0.previewSnippet.isEmpty ? nil : $0.previewSnippet }
                         ?? previewSnippet(from: previewLines)
-                    let readState = existingReadBySession[session.sessionName]
                     let rawStatus = enrichment?.status ?? peek?.status ?? .idle
+                    let existing = existingCachedBySession[session.sessionName]
+                    let shouldClearRead = AgentInboxReducer.shouldClearReadState(for: rawStatus)
+                    let acknowledgedAt = shouldClearRead ? nil : existing?.acknowledgedAt
+                    let lastPreviewHash = shouldClearRead ? nil : existing?.lastPreviewHash
                     let effectiveStatus = AgentInboxReducer.effectiveStatus(
                         rawStatus: rawStatus,
-                        acknowledgedAt: readState?.acknowledgedAt,
+                        acknowledgedAt: acknowledgedAt,
                         previewSnippet: snippet,
-                        lastPreviewHash: readState?.lastPreviewHash
+                        lastPreviewHash: lastPreviewHash
                     )
                     discovered.append(
                         DiscoveredSession(
@@ -1712,8 +3125,8 @@ struct AgentsDashboardView: View {
                             inboxStatus: effectiveStatus,
                             previewLines: previewLines,
                             blockedPrompt: peek?.blockedPrompt,
-                            acknowledgedAt: readState?.acknowledgedAt,
-                            lastPreviewHash: readState?.lastPreviewHash,
+                            acknowledgedAt: acknowledgedAt,
+                            lastPreviewHash: lastPreviewHash,
                             workspaceNameOverride: enrichment?.workspaceName
                         )
                     )
@@ -1903,6 +3316,7 @@ struct AgentsDashboardView: View {
         let commandLookup = buildNormalizedCommandLookup(knownCommands: knownCommands)
         var sessions: [TMuxSessionHelper.RemoteAISession] = []
         var peeksByName: [String: AgentPanePeekResult] = [:]
+        var paneOutputsByName: [String: String] = [:]
 
         for entry in peeked {
             let trimmedCmd = entry.currentCommand.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1916,6 +3330,7 @@ struct AgentsDashboardView: View {
                 detectedCommand: normalizedCmd
             )
             peeksByName[entry.sessionName] = classified
+            paneOutputsByName[entry.sessionName] = AgentInboxClassifier.stripANSI(entry.paneOutput)
 
             let agentSlug: String
             let projectSlug: String
@@ -1923,11 +3338,18 @@ struct AgentsDashboardView: View {
                 let parsed = parseManagedSessionSlugs(entry.sessionName)
                 agentSlug = parsed.agentSlug
                 projectSlug = parsed.projectSlug
-            } else if let cmd = normalizedCmd, let matchedSlug = commandLookup[cmd] {
-                agentSlug = matchedSlug
-                projectSlug = resolvedPath.map { TMuxSessionHelper.projectSlug(from: $0) } ?? entry.sessionName
             } else {
-                agentSlug = ""
+                if let detectedSlug = AgentInboxClassifier.detectAgentSlug(
+                    sessionName: entry.sessionName,
+                    detectedCommand: normalizedCmd,
+                    paneTitle: entry.paneTitle,
+                    paneOutput: entry.paneOutput,
+                    knownCommands: commandLookup
+                ) {
+                    agentSlug = detectedSlug
+                } else {
+                    agentSlug = ""
+                }
                 projectSlug = resolvedPath.map { TMuxSessionHelper.projectSlug(from: $0) } ?? entry.sessionName
             }
 
@@ -1936,10 +3358,10 @@ struct AgentsDashboardView: View {
                     sessionName: entry.sessionName,
                     agentSlug: agentSlug,
                     projectSlug: projectSlug,
-                    isAttached: false,
-                    windowCount: 1,
-                    createdAt: nil,
-                    lastActivityAt: Date(),
+                    isAttached: entry.isAttached,
+                    windowCount: entry.windowCount,
+                    createdAt: entry.createdAt,
+                    lastActivityAt: entry.lastActivityAt,
                     currentPath: resolvedPath,
                     isTermAppManaged: isManaged,
                     detectedCommand: normalizedCmd,
@@ -1953,7 +3375,8 @@ struct AgentsDashboardView: View {
             hostLabel: target.displayName,
             sessions: sessions,
             status: .ok(sessionCount: sessions.count),
-            peeksBySessionName: peeksByName
+            peeksBySessionName: peeksByName,
+            paneOutputsBySessionName: paneOutputsByName
         )
     }
 
@@ -2155,5 +3578,92 @@ struct AgentsDashboardView: View {
             theme: theme,
             onUnlock: { showingPaywall = true }
         )
+    }
+}
+
+/// Compact sheet for broadcasting a single prompt to all active sessions in a workspace.
+private struct WorkspaceBroadcastPromptSheet: View {
+    let group: AgentWorkspaceGroup
+    let targetCount: Int
+    let theme: TerminalTheme
+    let onSend: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var promptText = ""
+    @FocusState private var isFocused: Bool
+
+    private var palette: ProDesign.Palette {
+        ProDesign.Palette(theme: theme)
+    }
+
+    private var canSend: Bool {
+        targetCount > 0 && !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.proBrandAmber)
+                    Text("Sending to \(targetCount) active \(targetCount == 1 ? "session" : "sessions") in \(group.title)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                TextField("Broadcast a prompt to all workspace agents…", text: $promptText, axis: .vertical)
+                    .lineLimit(2...6)
+                    .textInputAutocapitalization(.sentences)
+                    .focused($isFocused)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        palette.inputFill,
+                        in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                            .strokeBorder(
+                                isFocused ? palette.proBrandAmber.opacity(0.75) : palette.borderSubtle,
+                                lineWidth: isFocused ? 1.5 : 1
+                            )
+                    )
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .navigationTitle("Broadcast · \(group.title)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        AppHaptics.impact(.medium)
+                        onSend(trimmed)
+                        dismiss()
+                    } label: {
+                        Label("Send All", systemImage: "paperplane.fill")
+                            .fontWeight(.semibold)
+                    }
+                    .tint(palette.proBrandAmber)
+                    .disabled(!canSend)
+                }
+            }
+        }
+        .presentationDetents([.height(260), .medium])
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            DispatchQueue.main.async {
+                isFocused = true
+            }
+        }
     }
 }

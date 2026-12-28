@@ -2,6 +2,7 @@ import SwiftUI
 import SSHKit
 import Store
 import TermUI
+import UIKit
 
 /// Sheet for managing local SSH port forwards (`-L`) for a specific host and active `SSHConnection`.
 struct PortForwardsView: View {
@@ -45,6 +46,9 @@ struct PortForwardsView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     private var activeByID: [UUID: ActivePortForward] {
         Dictionary(activeForwards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -75,6 +79,7 @@ struct PortForwardsView: View {
                             activeForwardRow(active)
                         }
                     }
+                    .listRowBackground(listRowFill)
                 }
 
                 if !savedRules.isEmpty {
@@ -83,9 +88,12 @@ struct PortForwardsView: View {
                             savedRuleRow(rule)
                         }
                     }
+                    .listRowBackground(listRowFill)
                 }
             }
             .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(palette.surfaceCanvas)
             .overlay {
                 if isLoading && activeForwards.isEmpty && savedRules.isEmpty {
                     ProgressView("Loading Port Forwards…")
@@ -404,12 +412,19 @@ private struct PortForwardEditorView: View {
     let onSave: (SavedPortForward) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @State private var name: String
     @State private var localPortText: String
     @State private var remoteHost: String
     @State private var remotePortText: String
     @State private var autoStart: Bool
     @FocusState private var focusedField: Field?
+
+    private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     init(hostID: UUID, existing: SavedPortForward?, onSave: @escaping (SavedPortForward) -> Void) {
         self.hostID = hostID
@@ -456,6 +471,7 @@ private struct PortForwardEditorView: View {
                     TextField("Name (e.g. Proxmox, Grafana)", text: $name)
                         .focused($focusedField, equals: .name)
                 }
+                .listRowBackground(listRowFill)
 
                 Section {
                     HStack {
@@ -494,11 +510,15 @@ private struct PortForwardEditorView: View {
                 } footer: {
                     Text("Local port 0 automatically picks an available port on 127.0.0.1.")
                 }
+                .listRowBackground(listRowFill)
 
                 Section {
                     Toggle("Auto-start on connect", isOn: $autoStart)
                 }
+                .listRowBackground(listRowFill)
             }
+            .scrollContentBackground(.hidden)
+            .background(palette.surfaceCanvas)
             .navigationTitle(existing == nil ? "New Port Forward" : "Edit Port Forward")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

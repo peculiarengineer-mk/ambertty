@@ -47,9 +47,6 @@ final class ProStore {
     @ObservationIgnored
     nonisolated(unsafe) private var updatesTask: Task<Void, Never>?
 
-    @ObservationIgnored
-    private var isRefreshingEnvironment = false
-
     var isProUnlocked: Bool {
         if isPurchased { return true }
         #if DEBUG
@@ -88,16 +85,12 @@ final class ProStore {
         }
     }
 
-    func refreshAppEnvironment() async {
-        guard !isRefreshingEnvironment else { return }
-        isRefreshingEnvironment = true
-        defer { isRefreshingEnvironment = false }
+    nonisolated static func isSandboxReceipt(receiptURL: URL? = Bundle.main.appStoreReceiptURL) -> Bool {
+        receiptURL?.lastPathComponent == "sandboxReceipt"
+    }
 
-        if case .verified(let tx) = try? await AppTransaction.shared {
-            isTestFlight = (tx.environment == .sandbox)
-        } else {
-            isTestFlight = false
-        }
+    func refreshAppEnvironment() async {
+        isTestFlight = Self.isSandboxReceipt()
     }
 
     func refreshEntitlements() async {

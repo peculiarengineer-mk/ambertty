@@ -29,6 +29,7 @@ struct VNCViewerView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.displayScale) private var displayScale
     @Query private var hosts: [Host]
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
@@ -40,6 +41,10 @@ struct VNCViewerView: View {
     @State private var isDetectingPorts: Bool = false
     @State private var fitToScreenTrigger: Int = 0
     @State private var interactionMode: VNCInteractionMode = .trackpad
+    @State private var displayScaleMode: VNCDisplayScaleMode = .fit
+    @State private var isImmersiveFullscreen: Bool = false
+    @State private var showingGesturesGuide: Bool = false
+    @State private var canvasViewportSize: CGSize = .zero
     @State private var isKeyboardActive: Bool = false
     @State private var showingSettingsPopover: Bool = false
     @State private var usernameInput: String = ""
@@ -49,7 +54,34 @@ struct VNCViewerView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var p3: P3PhosphorPalette { P3PhosphorPalette(isDark: palette.isDark) }
     private var isDirectMode: Bool { connection == nil }
+
+    private var dockBorderColor: Color {
+        palette.isDark
+            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+            : palette.hairline
+    }
+
+    private var dockPillFill: Color {
+        palette.isDark
+            ? Color.white.opacity(0.06)
+            : Color.black.opacity(0.05)
+    }
+
+    private var transportIndicatorColor: Color {
+        if !isDirectMode && session.isPostQuantumTunnel {
+            return palette.healthy
+        }
+        return palette.proBrandAmber
+    }
+
+    private var transportAccessibilityLabel: String {
+        if isDirectMode {
+            return "Direct VNC Connection"
+        }
+        return session.isPostQuantumTunnel ? "Post-Quantum SSH Tunnel" : "Encrypted SSH Tunnel"
+    }
 
     private var isConnected: Bool {
         if case .connected = session.state { return true }
@@ -61,18 +93,6 @@ struct VNCViewerView: View {
             return "\(width)×\(height)"
         }
         return nil
-    }
-
-    private var optionalDesktopName: String? {
-        if case .connected(let desktopName, _, _) = session.state {
-            let trimmed = desktopName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trimmedHost = hostTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && trimmed.caseInsensitiveCompare(trimmedHost) != .orderedSame {
-                return trimmed
-            }
-            return nil
-        }
-        return "\(session.remoteHost):\(session.remotePort)"
     }
 
     private var isCompactWidth: Bool {
@@ -91,22 +111,72 @@ struct VNCViewerView: View {
             theme.backgroundColor.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topBar
+                if !(isConnected && isImmersiveFullscreen) {
+                    topBar
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
 
                 ZStack {
                     if isConnected {
-                        VNCCanvasView(
-                            image: session.currentImage,
-                            viewOnly: session.viewOnly,
-                            interactionMode: interactionMode,
-                            fitToScreenTrigger: fitToScreenTrigger,
-                            onPointer: { x, y, mask in
-                                session.sendPointer(x: x, y: y, buttonMask: mask)
+                        GeometryReader { proxy in
+                            VNCCanvasView(
+                                image: session.currentImage,
+                                viewOnly: session.viewOnly,
+                                interactionMode: interactionMode,
+                                displayScaleMode: displayScaleMode,
+                                fitToScreenTrigger: fitToScreenTrigger,
+                                onPointer: { x, y, mask in
+                                    session.sendPointer(x: x, y: y, buttonMask: mask)
+                                },
+                                onGestureAction: { action in
+                                    handleGestureAction(action)
+                                }
+                            )
+                            .onAppear {
+                                canvasViewportSize = proxy.size
                             }
+                            .onChange(of: proxy.size) { _, newSize in
+                                canvasViewportSize = newSize
+                            }
+                        }
+                        .ignoresSafeArea(
+                            .container,
+                            edges: isImmersiveFullscreen ? .all : [.leading, .trailing]
                         )
-                        .ignoresSafeArea(.container, edges: [.leading, .trailing])
                     } else {
                         preConnectView
+                    }
+
+                    // Subtle floating pill to exit immersive fullscreen.
+                    if isConnected && isImmersiveFullscreen {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    AppHaptics.impact(.light)
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        isImmersiveFullscreen = false
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                            .font(.caption.weight(.semibold))
+                                        Text("Exit Fullscreen")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .foregroundStyle(theme.foregroundColor)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+                                }
+                                .accessibilityLabel("Exit Immersive Fullscreen")
+                                .padding(.top, 10)
+                                .padding(.trailing, 12)
+                            }
+                            Spacer()
+                        }
+                        .transition(.opacity)
                     }
 
                     // Hidden UIKeyInput proxy for software & hardware keyboard forwarding.
@@ -145,10 +215,16 @@ struct VNCViewerView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if isConnected && !session.viewOnly {
+                if isConnected && !session.viewOnly && !isImmersiveFullscreen {
                     bottomToolbar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
+        }
+        .statusBarHidden(isConnected && isImmersiveFullscreen)
+        .sheet(isPresented: $showingGesturesGuide) {
+            fingerGesturesGuideSheet
+                .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: Binding(
             get: { session.state == .awaitingPassword },
@@ -188,7 +264,7 @@ struct VNCViewerView: View {
     // MARK: - Top Bar
 
     private var topBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Button {
                 AppHaptics.impact(.light)
                 isKeyboardActive = false
@@ -204,146 +280,169 @@ struct VNCViewerView: View {
             }
             .accessibilityLabel("Disconnect and Close VNC")
 
-            VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(transportIndicatorColor)
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel(transportAccessibilityLabel)
+
                 Text(hostTitle)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(theme.foregroundColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                HStack(spacing: 6) {
-                    transportBadge
-
-                    if let resolution = connectedResolutionText {
-                        Text(resolution)
-                            .font(.caption2.monospacedDigit().weight(.medium))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(theme.secondaryForegroundColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(palette.cardFill, in: Capsule())
-                    }
-
-                    if let subtitle = optionalDesktopName {
-                        Text(subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(theme.secondaryForegroundColor)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .layoutPriority(-1)
-                    }
+                if let resolution = connectedResolutionText {
+                    Text(resolution)
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(theme.secondaryForegroundColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(p3.machinedGraphite, in: Capsule())
+                        .overlay(Capsule().strokeBorder(dockBorderColor, lineWidth: 0.5))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 2) {
                 if isConnected {
-                    Button {
-                        AppHaptics.impact(.light)
-                        fitToScreenTrigger += 1
+                    Menu {
+                        Section("Display Scaling") {
+                            ForEach(VNCDisplayScaleMode.allCases, id: \.self) { mode in
+                                Button {
+                                    AppHaptics.impact(.light)
+                                    displayScaleMode = mode
+                                    showToast("Display: \(displayScaleMenuTitle(for: mode))")
+                                } label: {
+                                    if displayScaleMode == mode {
+                                        Label(displayScaleMenuTitle(for: mode), systemImage: "checkmark")
+                                    } else {
+                                        Label(displayScaleMenuTitle(for: mode), systemImage: mode.symbolName)
+                                    }
+                                }
+                            }
+                        }
+
+                        Section {
+                            Button {
+                                AppHaptics.impact(.light)
+                                fitToScreenTrigger += 1
+                            } label: {
+                                Label("Reset Zoom / Fit", systemImage: "viewfinder")
+                            }
+
+                            Button {
+                                AppHaptics.impact(.light)
+                                requestMatchWindowSize()
+                            } label: {
+                                Label(
+                                    session.supportsRemoteResize
+                                        ? "Match Window Size"
+                                        : "Match Window Size (Fixed Remote)",
+                                    systemImage: "macwindow.on.rectangle"
+                                )
+                            }
+                        }
                     } label: {
-                        topBarActionIcon("viewfinder", foreground: theme.foregroundColor)
+                        topBarActionIcon(displayScaleMode.symbolName, foreground: theme.foregroundColor)
                     }
-                    .accessibilityLabel("Fit to Screen")
+                    .accessibilityLabel("Display Mode and Scaling")
 
                     Button {
                         AppHaptics.impact(.light)
-                        session.requestFullRefresh()
-                        showToast("Refreshed framebuffer")
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            isImmersiveFullscreen.toggle()
+                        }
                     } label: {
-                        topBarActionIcon("arrow.clockwise", foreground: theme.foregroundColor)
+                        topBarActionIcon(
+                            isImmersiveFullscreen
+                                ? "arrow.down.right.and.arrow.up.left"
+                                : "arrow.up.left.and.arrow.down.right",
+                            foreground: isImmersiveFullscreen ? palette.proBrandAmber : theme.foregroundColor
+                        )
                     }
-                    .accessibilityLabel("Refresh Framebuffer")
+                    .accessibilityLabel(isImmersiveFullscreen ? "Exit Immersive Fullscreen" : "Immersive Fullscreen")
 
-                    if !isCompactWidth {
+                    Menu {
                         Button {
                             AppHaptics.impact(.light)
-                            session.viewOnly.toggle()
-                            viewOnlyToggle = session.viewOnly
-                            if session.viewOnly {
-                                isKeyboardActive = false
-                            }
-                            persistCurrentPreferences()
-                            showToast(session.viewOnly ? "View-Only enabled" : "Interactive mode")
+                            session.requestFullRefresh()
+                            showToast("Refreshed framebuffer")
                         } label: {
-                            topBarActionIcon(
-                                session.viewOnly ? "eye.fill" : "hand.tap.fill",
-                                foreground: session.viewOnly ? palette.proBrandAmber : theme.foregroundColor
-                            )
+                            Label("Refresh Framebuffer", systemImage: "arrow.clockwise")
                         }
-                        .accessibilityLabel(session.viewOnly ? "Disable View-Only Mode" : "Enable View-Only Mode")
-                    }
-                }
 
-                Button {
-                    AppHaptics.impact(.light)
-                    showingSettingsPopover = true
-                } label: {
-                    topBarActionIcon(
-                        "slider.horizontal.3",
-                        foreground: (isCompactWidth && session.viewOnly) ? palette.proBrandAmber : theme.foregroundColor
-                    )
-                }
-                .accessibilityLabel("VNC Connection Settings")
-                .popover(isPresented: $showingSettingsPopover) {
-                    settingsPopoverContent
-                        .presentationCompactAdaptation(.popover)
+                        Toggle(isOn: Binding(
+                            get: { session.viewOnly },
+                            set: { newValue in
+                                AppHaptics.impact(.light)
+                                session.viewOnly = newValue
+                                viewOnlyToggle = newValue
+                                if newValue {
+                                    isKeyboardActive = false
+                                }
+                                persistCurrentPreferences()
+                                showToast(newValue ? "View-Only enabled" : "Interactive mode")
+                            }
+                        )) {
+                            Label("View-Only Mode", systemImage: session.viewOnly ? "eye.fill" : "eye")
+                        }
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            showingGesturesGuide = true
+                        } label: {
+                            Label("Finger Gestures Guide", systemImage: "hand.draw")
+                        }
+
+                        Divider()
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            showingSettingsPopover = true
+                        } label: {
+                            Label("Connection Settings", systemImage: "slider.horizontal.3")
+                        }
+                    } label: {
+                        topBarActionIcon(
+                            "ellipsis.circle",
+                            foreground: session.viewOnly ? palette.proBrandAmber : theme.foregroundColor
+                        )
+                    }
+                    .accessibilityLabel("More VNC Options")
+                } else {
+                    Button {
+                        AppHaptics.impact(.light)
+                        showingSettingsPopover = true
+                    } label: {
+                        topBarActionIcon("slider.horizontal.3", foreground: theme.foregroundColor)
+                    }
+                    .accessibilityLabel("VNC Connection Settings")
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
+            .popover(isPresented: $showingSettingsPopover) {
+                settingsPopoverContent
+                    .presentationCompactAdaptation(.popover)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(theme.backgroundColor)
+        .background(p3.smokedCarbon)
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(palette.hairline)
+                .fill(dockBorderColor)
                 .frame(height: 0.5)
         }
     }
 
-    @ViewBuilder
-    private var transportBadge: some View {
-        if isDirectMode {
-            HStack(spacing: 3) {
-                Image(systemName: "network")
-                Text("Direct")
-            }
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(palette.proBrandAmber)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(palette.pillFill(for: palette.proBrandAmber), in: Capsule())
-            .accessibilityLabel("Direct VNC Connection")
-        } else if session.isPostQuantumTunnel {
-            HStack(spacing: 3) {
-                Image(systemName: "lock.shield.fill")
-                Text("PQ SSH")
-            }
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(palette.healthy)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(palette.pillFill(for: palette.healthy), in: Capsule())
-            .accessibilityLabel("Post-Quantum SSH Tunnel")
-        } else {
-            HStack(spacing: 3) {
-                Image(systemName: "lock.fill")
-                Text("SSH")
-            }
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(palette.proBrandAmber)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(palette.pillFill(for: palette.proBrandAmber), in: Capsule())
-            .accessibilityLabel("Encrypted SSH Tunnel")
+    private func displayScaleMenuTitle(for mode: VNCDisplayScaleMode) -> String {
+        switch mode {
+        case .fit: return "Match Machine (Fit)"
+        case .fill: return "Fill Screen"
+        case .native: return "1:1 Native"
         }
     }
 
@@ -547,11 +646,11 @@ struct VNCViewerView: View {
         }
     }
 
-    // MARK: - Bottom Docked Toolbar
+    // MARK: - Floating Smoked-Graphite Bottom Pill Dock
 
     private var bottomToolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     AppHaptics.impact(.light)
                     interactionMode = interactionMode == .trackpad ? .directTouch : .trackpad
@@ -562,10 +661,10 @@ struct VNCViewerView: View {
                         .foregroundStyle(
                             interactionMode == .trackpad ? palette.proBrandAmberButtonInk : theme.foregroundColor
                         )
-                        .frame(minWidth: ProDesign.Layout.minTapTarget, minHeight: ProDesign.Layout.minTapTarget)
+                        .frame(minWidth: 38, minHeight: 36)
                         .background(
-                            interactionMode == .trackpad ? palette.proBrandAmber : palette.cardFill,
-                            in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                            interactionMode == .trackpad ? palette.proBrandAmber : dockPillFill,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                 }
                 .accessibilityLabel(interactionMode == .trackpad ? "Trackpad Mode" : "Touch Mode")
@@ -577,30 +676,22 @@ struct VNCViewerView: View {
                     Image(systemName: isKeyboardActive ? "keyboard.chevron.compact.down" : "keyboard")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(isKeyboardActive ? palette.proBrandAmberButtonInk : theme.foregroundColor)
-                        .frame(minWidth: ProDesign.Layout.minTapTarget, minHeight: ProDesign.Layout.minTapTarget)
+                        .frame(minWidth: 38, minHeight: 36)
                         .background(
-                            isKeyboardActive ? palette.proBrandAmber : palette.cardFill,
-                            in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                            isKeyboardActive ? palette.proBrandAmber : dockPillFill,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                 }
                 .accessibilityLabel(isKeyboardActive ? "Hide Keyboard" : "Show Keyboard")
 
+                Rectangle()
+                    .fill(dockBorderColor)
+                    .frame(width: 1, height: 22)
+                    .padding(.horizontal, 2)
+
                 modifierPill("Ctrl", isActive: $session.ctrlLatched)
                 modifierPill("Alt", isActive: $session.altLatched)
                 modifierPill("Cmd", isActive: $session.cmdLatched)
-
-                quickKeyButton("Esc") {
-                    session.sendSpecialKey(.escape)
-                }
-
-                quickKeyButton("Tab") {
-                    session.sendSpecialKey(.tab)
-                }
-
-                quickKeyButton("Ctrl+Alt+Del") {
-                    session.sendCtrlAltDel()
-                    showToast("Sent Ctrl+Alt+Del")
-                }
 
                 Menu {
                     Button("Send iOS Clipboard to Remote", systemImage: "arrow.up.doc") {
@@ -623,23 +714,96 @@ struct VNCViewerView: View {
                     Image(systemName: "doc.on.clipboard")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(theme.foregroundColor)
-                        .frame(minWidth: ProDesign.Layout.minTapTarget, minHeight: ProDesign.Layout.minTapTarget)
+                        .frame(minWidth: 38, minHeight: 36)
                         .background(
-                            palette.cardFill,
-                            in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                            dockPillFill,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                 }
                 .accessibilityLabel("Clipboard Sync")
+
+                Menu {
+                    Section("Special Keys") {
+                        Button {
+                            AppHaptics.impact(.light)
+                            session.sendSpecialKey(.escape)
+                        } label: {
+                            Label("Esc", systemImage: "escape")
+                        }
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            session.sendSpecialKey(.tab)
+                        } label: {
+                            Label("Tab", systemImage: "arrow.right.to.line")
+                        }
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            session.sendCtrlAltDel()
+                            showToast("Sent Ctrl+Alt+Del")
+                        } label: {
+                            Label("Ctrl+Alt+Del", systemImage: "command.square")
+                        }
+                    }
+
+                    Section("Spaces & Desktop") {
+                        Button {
+                            AppHaptics.impact(.light)
+                            handleGestureAction(.missionControl)
+                        } label: {
+                            Label("Mission Control (Ctrl+↑)", systemImage: "rectangle.3.group")
+                        }
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            handleGestureAction(.switchSpaceLeft)
+                        } label: {
+                            Label("Previous Space (Ctrl+←)", systemImage: "rectangle.lefthalf.inset.filled.arrow.left")
+                        }
+
+                        Button {
+                            AppHaptics.impact(.light)
+                            handleGestureAction(.switchSpaceRight)
+                        } label: {
+                            Label("Next Space (Ctrl+→)", systemImage: "rectangle.righthalf.inset.filled.arrow.right")
+                        }
+                    }
+
+                    Section {
+                        Button {
+                            AppHaptics.impact(.light)
+                            showingGesturesGuide = true
+                        } label: {
+                            Label("Finger Gestures Guide", systemImage: "hand.draw")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.foregroundColor)
+                        .frame(minWidth: 38, minHeight: 36)
+                        .background(
+                            dockPillFill,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                }
+                .accessibilityLabel("Special Keys and Gestures")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
         }
-        .background(theme.backgroundColor)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.5)
-        }
+        .background(
+            p3.machinedGraphite,
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(dockBorderColor, lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
     }
 
     private func modifierPill(_ title: String, isActive: Binding<Bool>) -> some View {
@@ -652,30 +816,11 @@ struct VNCViewerView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isActive.wrappedValue ? palette.proBrandAmberButtonInk : theme.foregroundColor)
-                .padding(.horizontal, 12)
-                .frame(minWidth: ProDesign.Layout.minTapTarget, minHeight: ProDesign.Layout.minTapTarget)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 38, minHeight: 36)
                 .background(
-                    isActive.wrappedValue ? palette.proBrandAmber : palette.cardFill,
-                    in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
-                )
-        }
-    }
-
-    private func quickKeyButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button {
-            AppHaptics.impact(.light)
-            action()
-        } label: {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(theme.foregroundColor)
-                .padding(.horizontal, 12)
-                .frame(minWidth: ProDesign.Layout.minTapTarget, minHeight: ProDesign.Layout.minTapTarget)
-                .background(
-                    palette.cardFill,
-                    in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                    isActive.wrappedValue ? palette.proBrandAmber : dockPillFill,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
         }
     }
@@ -819,6 +964,54 @@ struct VNCViewerView: View {
                     persistCurrentPreferences()
                 }
 
+            if isConnected {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Display Scaling")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.secondaryForegroundColor)
+
+                    Picker("Display Scaling", selection: $displayScaleMode) {
+                        ForEach(VNCDisplayScaleMode.allCases, id: \.self) { mode in
+                            Text(mode.shortTitle).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(displayScaleMode.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(theme.secondaryForegroundColor)
+
+                    Button {
+                        showingSettingsPopover = false
+                        requestMatchWindowSize()
+                    } label: {
+                        Label("Match Window Size", systemImage: "macwindow.on.rectangle")
+                            .font(.footnote.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!session.supportsRemoteResize)
+
+                    if !session.supportsRemoteResize {
+                        Text("Remote server uses a fixed resolution (e.g. macOS Screen Sharing).")
+                            .font(.caption2)
+                            .foregroundStyle(theme.secondaryForegroundColor)
+                    }
+
+                    Toggle("Immersive Fullscreen", isOn: Binding(
+                        get: { isImmersiveFullscreen },
+                        set: { newValue in
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isImmersiveFullscreen = newValue
+                            }
+                        }
+                    ))
+                    .font(.subheadline)
+                }
+            }
+
             Button {
                 showingSettingsPopover = false
                 startConnection()
@@ -843,7 +1036,166 @@ struct VNCViewerView: View {
             }
         }
         .padding(16)
-        .frame(width: 280)
+        .frame(width: 296)
+    }
+
+    // MARK: - Finger Gestures Guide Sheet
+
+    private var fingerGesturesGuideSheet: some View {
+        NavigationStack {
+            List {
+                Section("1-Finger Gestures") {
+                    gestureGuideRow(
+                        symbol: "hand.tap",
+                        title: "Tap",
+                        detail: "Left click at cursor or touch point"
+                    )
+                    gestureGuideRow(
+                        symbol: "hand.tap.fill",
+                        title: "Double-Tap",
+                        detail: "Double click"
+                    )
+                    gestureGuideRow(
+                        symbol: "cursorarrow.motionlines",
+                        title: "Drag",
+                        detail: "Move cursor smoothly (Trackpad) or pan zoomed view (Touch)"
+                    )
+                    gestureGuideRow(
+                        symbol: "hand.point.up.left.fill",
+                        title: "Long-Press & Drag",
+                        detail: "Click-and-drag selection or window movement"
+                    )
+                }
+
+                Section("2-Finger Gestures") {
+                    gestureGuideRow(
+                        symbol: "hand.point.up.braille",
+                        title: "2-Finger Tap",
+                        detail: "Right click (context menu)"
+                    )
+                    gestureGuideRow(
+                        symbol: "viewfinder",
+                        title: "2-Finger Double-Tap",
+                        detail: "Reset zoom and fit remote display"
+                    )
+                    gestureGuideRow(
+                        symbol: "arrow.up.and.down.and.arrow.left.and.right",
+                        title: "2-Finger Pan",
+                        detail: "Scroll vertically and horizontally on remote machine"
+                    )
+                    gestureGuideRow(
+                        symbol: "arrow.up.left.and.arrow.down.right",
+                        title: "2-Finger Pinch",
+                        detail: "Smoothly zoom in past 1:1 Retina pixels or zoom out"
+                    )
+                }
+
+                Section("3-Finger Gestures") {
+                    gestureGuideRow(
+                        symbol: "keyboard",
+                        title: "3-Finger Tap",
+                        detail: "Show or hide the remote keyboard"
+                    )
+                    gestureGuideRow(
+                        symbol: "rectangle.lefthalf.inset.filled.arrow.left",
+                        title: "3-Finger Swipe Left / Right",
+                        detail: "Switch remote Spaces / Desktops (Ctrl+Left / Ctrl+Right)"
+                    )
+                    gestureGuideRow(
+                        symbol: "rectangle.3.group",
+                        title: "3-Finger Swipe Up",
+                        detail: "Open Mission Control / Overview (Ctrl+Up)"
+                    )
+                    gestureGuideRow(
+                        symbol: "arrow.up.left.and.arrow.down.right.circle",
+                        title: "3-Finger Swipe Down",
+                        detail: "Toggle Immersive Fullscreen"
+                    )
+                }
+            }
+            .navigationTitle("Finger Gestures")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        showingGesturesGuide = false
+                    }
+                }
+            }
+        }
+        .tint(palette.proBrandAmber)
+    }
+
+    private func gestureGuideRow(symbol: String, title: String, detail: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(palette.proBrandAmber)
+                .frame(width: 28, alignment: .center)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.foregroundColor)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(theme.secondaryForegroundColor)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Gesture & Display Helpers
+
+    private func handleGestureAction(_ action: VNCGestureAction) {
+        switch action {
+        case .toggleKeyboard:
+            guard !session.viewOnly else { return }
+            isKeyboardActive.toggle()
+            showToast(isKeyboardActive ? "Keyboard shown" : "Keyboard hidden")
+
+        case .toggleFullscreen:
+            withAnimation(.easeInOut(duration: 0.22)) {
+                isImmersiveFullscreen.toggle()
+            }
+            showToast(isImmersiveFullscreen ? "Immersive Fullscreen" : "Exited Fullscreen")
+
+        case .switchSpaceLeft:
+            guard !session.viewOnly else { return }
+            session.sendModifiedSpecialKey(.left, modifiers: [.controlLeft])
+            showToast("Switch Space Left")
+
+        case .switchSpaceRight:
+            guard !session.viewOnly else { return }
+            session.sendModifiedSpecialKey(.right, modifiers: [.controlLeft])
+            showToast("Switch Space Right")
+
+        case .missionControl:
+            guard !session.viewOnly else { return }
+            session.sendModifiedSpecialKey(.up, modifiers: [.controlLeft])
+            showToast("Mission Control")
+
+        case .fitDisplay:
+            showToast("Display fitted")
+        }
+    }
+
+    private func requestMatchWindowSize() {
+        guard session.supportsRemoteResize else {
+            showToast("Remote server uses fixed resolution")
+            return
+        }
+        let scale = displayScale > 0 ? displayScale : 2.0
+        let width = Int((canvasViewportSize.width * scale).rounded())
+        let height = Int((canvasViewportSize.height * scale).rounded())
+        guard width >= 320, height >= 320 else {
+            showToast("Window size unavailable")
+            return
+        }
+        let clampedW = min(max(width, 320), 7680) & ~1
+        let clampedH = min(max(height, 320), 7680) & ~1
+        session.requestDesktopSize(width: clampedW, height: clampedH)
+        showToast("Requested \(clampedW)×\(clampedH)")
     }
 
     // MARK: - Helpers

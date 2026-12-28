@@ -2,6 +2,7 @@ import SwiftUI
 import SwiftData
 import Store
 import TermUI
+import UIKit
 
 /// Observable cache of local cloud API token presence so Cloud, Keys, and Settings stay in sync.
 @MainActor @Observable
@@ -128,13 +129,14 @@ struct CloudTokenOnboardingCard: View {
     @FocusState private var isTokenFieldFocused: Bool
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
 
     private var cardFill: Color {
-        theme.isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.04)
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
     }
 
     private var cardStroke: Color {
-        theme.isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.10)
+        palette.borderSubtle
     }
 
     private var canSubmit: Bool {
@@ -194,13 +196,13 @@ struct CloudTokenOnboardingCard: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 11)
                         .background(
-                            theme.isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.05),
+                            palette.inputFill,
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(
-                                    isTokenFieldFocused ? theme.accentColor.opacity(0.75) : cardStroke,
+                                    isTokenFieldFocused ? palette.borderFocus : cardStroke,
                                     lineWidth: 1
                                 )
                         )
@@ -253,6 +255,8 @@ struct CloudTokenOnboardingCard: View {
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity)
         }
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .scrollDismissesKeyboard(.interactively)
     }
 }

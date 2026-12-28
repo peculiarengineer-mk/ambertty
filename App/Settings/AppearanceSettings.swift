@@ -9,6 +9,7 @@ enum AppearanceSettings {
     static let fontFamilyKey = "terminal.fontFamily"
     static let cursorStyleKey = "terminal.cursorStyle"
     static let hapticsKey = "terminal.haptics"
+    static let keepScreenAwakeKey = "appearance.keepScreenAwake"
 
     static let defaultThemeName = TerminalTheme.appleProDark.name
     static let defaultFontSize: Double = 14.0
@@ -17,6 +18,7 @@ enum AppearanceSettings {
     static let defaultFontFamilyRaw = TerminalFontFamily.sfMono.rawValue
     static let defaultCursorStyleRaw = TerminalCursorStyle.block.rawValue
     static let defaultHapticsEnabled = true
+    static let defaultKeepScreenAwake = true
 
     static func currentTheme(defaults: UserDefaults = .standard) -> TerminalTheme {
         let name = defaults.string(forKey: themeKey) ?? defaultThemeName
@@ -51,6 +53,11 @@ enum AppearanceSettings {
     static func hapticsEnabled(defaults: UserDefaults = .standard) -> Bool {
         guard defaults.object(forKey: hapticsKey) != nil else { return defaultHapticsEnabled }
         return defaults.bool(forKey: hapticsKey)
+    }
+
+    static func keepScreenAwake(defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: keepScreenAwakeKey) != nil else { return defaultKeepScreenAwake }
+        return defaults.bool(forKey: keepScreenAwakeKey)
     }
 
     static func preferredColorScheme(for theme: TerminalTheme) -> ColorScheme {

@@ -249,6 +249,12 @@ enum AgentInboxReducer {
         return items.filter { $0.status == targetStatus }
     }
 
+    /// Returns `true` when a session's raw status represents new active work (`.working` or `.blocked`),
+    /// invalidating any prior `.done` read acknowledgment (including empty-preview acknowledgments).
+    static func shouldClearReadState(for rawStatus: AgentInboxStatus) -> Bool {
+        rawStatus == .working || rawStatus == .blocked
+    }
+
     /// Computes the effective display status after applying read-state acknowledgment.
     ///
     /// Only demotes `.done` → `.idle` when `acknowledgedAt != nil` and the current preview
@@ -438,19 +444,16 @@ enum AgentInboxReducer {
         var blockedKeys: Set<String> = []
 
         for live in liveSessions {
-            let key: String
-            if let ctx = live.aiAgentContext {
-                key = deduplicationKey(hostID: live.hostID, sessionName: ctx.sessionName)
-                liveKeys.insert(key)
-            } else {
-                key = "live:\(live.id.uuidString)"
-            }
+            guard let ctx = live.aiAgentContext else { continue }
+            let key = deduplicationKey(hostID: live.hostID, sessionName: ctx.sessionName)
+            liveKeys.insert(key)
             if case .waitingForApproval = live.agentActivityState {
                 blockedKeys.insert(key)
             }
         }
 
         for cached in cachedSessions {
+            guard cached.isAISession else { continue }
             let key = deduplicationKey(hostID: cached.hostID, sessionName: cached.sessionName)
             guard !liveKeys.contains(key) else { continue }
             if cached.lastInboxStatus == .blocked {

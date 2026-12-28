@@ -28,6 +28,7 @@ final class VNCTunnelSession {
     var viewOnly: Bool = false
     private(set) var isPostQuantumTunnel: Bool = false
     private(set) var isDirectConnection: Bool = false
+    private(set) var supportsRemoteResize: Bool = false
     private(set) var lastClipboardText: String?
 
     var ctrlLatched: Bool = false
@@ -125,6 +126,7 @@ final class VNCTunnelSession {
         self.viewOnly = viewOnly
         isPostQuantumTunnel = false
         isDirectConnection = true
+        supportsRemoteResize = false
         currentImage = nil
         state = .connecting
 
@@ -162,6 +164,7 @@ final class VNCTunnelSession {
         currentImage = nil
         isPostQuantumTunnel = false
         isDirectConnection = false
+        supportsRemoteResize = false
         authRequiresUsername = false
         if state != .idle {
             state = .idle
@@ -266,6 +269,23 @@ final class VNCTunnelSession {
         }
     }
 
+    /// Sends a special key chord with explicit modifiers (e.g. `Ctrl+Left` for switching Spaces)
+    /// without altering latched toolbar modifier keys.
+    func sendModifiedSpecialKey(_ key: VNCSpecialKey, modifiers: [VNCSpecialKey]) {
+        guard !viewOnly, let client = activeClient else { return }
+
+        Task {
+            for mod in modifiers {
+                await client.sendKeyEvent(keysym: mod.keysym, down: true)
+            }
+            await client.sendKeyEvent(keysym: key.keysym, down: true)
+            await client.sendKeyEvent(keysym: key.keysym, down: false)
+            for mod in modifiers.reversed() {
+                await client.sendKeyEvent(keysym: mod.keysym, down: false)
+            }
+        }
+    }
+
     func sendCtrlAltDel() {
         guard !viewOnly, let client = activeClient else { return }
         clearModifierLatches()
@@ -291,6 +311,13 @@ final class VNCTunnelSession {
         guard let client = activeClient else { return }
         Task {
             await client.requestFullRefresh()
+        }
+    }
+
+    func requestDesktopSize(width: Int, height: Int) {
+        guard let client = activeClient else { return }
+        Task {
+            await client.requestDesktopSize(width: width, height: height)
         }
     }
 
@@ -355,6 +382,7 @@ final class VNCTunnelSession {
         authRequiresUsername = false
         viewOnly = config.viewOnly
         isDirectConnection = false
+        supportsRemoteResize = false
         currentImage = nil
         state = .tunneling
 
@@ -465,6 +493,7 @@ final class VNCTunnelSession {
         self.viewOnly = viewOnly
         isPostQuantumTunnel = false
         isDirectConnection = true
+        supportsRemoteResize = false
         currentImage = nil
         state = .connecting
 
@@ -540,6 +569,13 @@ final class VNCTunnelSession {
                 }
             case .connected(let desktopName, let width, let height):
                 state = .connected(desktopName: desktopName, width: width, height: height)
+                if let client = activeClient {
+                    Task { @MainActor [weak self] in
+                        let supported = await client.supportsRemoteResize
+                        guard let self, self.activeClient === client else { return }
+                        self.supportsRemoteResize = supported
+                    }
+                }
             case .failed(let message):
                 state = .failed(message)
             }

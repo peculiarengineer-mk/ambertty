@@ -2,6 +2,7 @@ import SwiftUI
 import SwiftData
 import Store
 import TermUI
+import UIKit
 
 /// DigitalOcean Droplet dashboard, 1-tap SSH launchpad, host sync, and droplet lifecycle sheet.
 struct DigitalOceanView: View {
@@ -23,6 +24,9 @@ struct DigitalOceanView: View {
     private var authState: CloudAuthState { CloudAuthState.shared }
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     @State private var tokenInput = ""
     @State private var isConnectingToken = false
@@ -46,7 +50,9 @@ struct DigitalOceanView: View {
         VStack(spacing: 0) {
             if showsInlineHeaderActions {
                 inlinePaneHeader
-                Divider()
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(height: 0.5)
             }
 
             Group {
@@ -71,6 +77,7 @@ struct DigitalOceanView: View {
                 }
             }
         }
+        .background(palette.surfaceCanvas)
         .toolbar {
             if !showsInlineHeaderActions && authState.hasDigitalOceanToken {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -158,6 +165,7 @@ struct DigitalOceanView: View {
                         .accessibilityLabel("Dismiss notice")
                     }
                 }
+                .listRowBackground(listRowFill)
             }
 
             if let loadError {
@@ -185,6 +193,7 @@ struct DigitalOceanView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .listRowBackground(listRowFill)
             }
 
             if let sshKeysError {
@@ -208,6 +217,7 @@ struct DigitalOceanView: View {
                         .accessibilityLabel("Dismiss SSH key warning")
                     }
                 }
+                .listRowBackground(listRowFill)
             }
 
             if !droplets.isEmpty {
@@ -218,9 +228,12 @@ struct DigitalOceanView: View {
                 } header: {
                     Text("Droplets")
                 }
+                .listRowBackground(listRowFill)
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .refreshable {
             await loadDroplets(showSpinner: false)
         }
@@ -282,7 +295,13 @@ struct DigitalOceanView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, isConnected ? 4 : 10)
         .frame(minHeight: 52)
-        .background(.bar)
+        .background {
+            if palette.isDark {
+                palette.surfaceCanvas
+            } else {
+                Rectangle().fill(.bar)
+            }
+        }
     }
 
     private var syncDropletsButton: some View {
@@ -654,7 +673,13 @@ struct CreateDropletSheet: View {
     let onCreated: (DODroplet) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     private var authState: CloudAuthState { CloudAuthState.shared }
+    private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     @State private var name = ""
     @State private var regions: [DORegion] = []
@@ -736,6 +761,7 @@ struct CreateDropletSheet: View {
                         }
                         .padding(.vertical, 6)
                     }
+                    .listRowBackground(listRowFill)
                 } else if let loadError {
                     Section {
                         VStack(alignment: .leading, spacing: 10) {
@@ -749,6 +775,7 @@ struct CreateDropletSheet: View {
                             .controlSize(.small)
                         }
                     }
+                    .listRowBackground(listRowFill)
                 } else {
                     configurationSections
                     sshKeysSection
@@ -778,6 +805,7 @@ struct CreateDropletSheet: View {
                             }
                         }
                     }
+                    .listRowBackground(listRowFill)
                 }
 
                 if let errorMessage {
@@ -787,8 +815,11 @@ struct CreateDropletSheet: View {
                             .foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    .listRowBackground(listRowFill)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(palette.surfaceCanvas)
             .navigationTitle("Create Droplet")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -864,6 +895,7 @@ struct CreateDropletSheet: View {
             }
             .disabled(isCreating)
         }
+        .listRowBackground(listRowFill)
     }
 
     private var sshKeysSection: some View {
@@ -951,6 +983,7 @@ struct CreateDropletSheet: View {
         } footer: {
             Text("Selected SSH keys are injected into root@droplet on first boot.")
         }
+        .listRowBackground(listRowFill)
     }
 
     private var cloudflareDNSSection: some View {
@@ -1022,6 +1055,7 @@ struct CreateDropletSheet: View {
                 Text("Creates an A record automatically once DigitalOcean assigns the Droplet's IPv4 address.")
             }
         }
+        .listRowBackground(listRowFill)
     }
 
     private func loadOptions() async {

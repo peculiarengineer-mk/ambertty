@@ -5,8 +5,12 @@ public enum TMuxSessionHelper {
     public static let sessionPrefix = "termapp-ai-"
     public static let tmuxMissingMarker = "TERMAPP_TMUX_MISSING"
     public static let panesBeginMarker = "TERMAPP_PANES_BEGIN"
+    public static let launchedSessionNameMarker = "TERMAPP_SESSION_NAME:"
     public static let peekSessionBeginMarker = "___AMBERTTY_SESSION_BEGIN___"
     public static let peekSessionEndMarker = "___AMBERTTY_SESSION_END___"
+    /// Printable ASCII field delimiter used in `tmux -F` format strings so `LC_ALL=C` / `LC_CTYPE=C`
+    /// never sanitizes control characters (such as `\t`) into `_`.
+    public static let fieldSeparator = "|@|"
 
     private static let standardPATH = "$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
     private static let scanPATH = "$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/home/linuxbrew/.linuxbrew/bin:$PATH"
@@ -152,19 +156,67 @@ public enum TMuxSessionHelper {
         public let currentCommand: String
         public let paneOutput: String
         public let paneCount: Int
+        public let isAttached: Bool
+        public let windowCount: Int
+        public let createdAt: Date?
+        public let lastActivityAt: Date?
+        public let paneCommands: [String]
+        public let paneTitle: String?
 
         public init(
             sessionName: String,
             currentPath: String,
             currentCommand: String,
             paneOutput: String,
-            paneCount: Int = 1
+            paneCount: Int = 1,
+            isAttached: Bool = false,
+            windowCount: Int = 1,
+            createdAt: Date? = nil,
+            lastActivityAt: Date? = nil,
+            paneCommands: [String] = [],
+            paneTitle: String? = nil
         ) {
             self.sessionName = sessionName
             self.currentPath = currentPath
             self.currentCommand = currentCommand
             self.paneOutput = paneOutput
             self.paneCount = max(1, paneCount)
+            self.isAttached = isAttached
+            self.windowCount = max(1, windowCount)
+            self.createdAt = createdAt
+            self.lastActivityAt = lastActivityAt
+            self.paneCommands = paneCommands
+            self.paneTitle = paneTitle
+        }
+    }
+
+    /// Parsed metadata for a single `tmux` pane returned by `listSessionPanesCommand(sessionName:)`.
+    public struct TMuxPaneInfo: Identifiable, Codable, Sendable, Hashable {
+        public var id: String { paneID }
+        public let paneID: String
+        public let windowIndex: Int
+        public let paneIndex: Int
+        public let currentCommand: String
+        public let currentPath: String?
+        public let isActive: Bool
+        public let title: String?
+
+        public init(
+            paneID: String,
+            windowIndex: Int,
+            paneIndex: Int,
+            currentCommand: String,
+            currentPath: String? = nil,
+            isActive: Bool = false,
+            title: String? = nil
+        ) {
+            self.paneID = paneID
+            self.windowIndex = windowIndex
+            self.paneIndex = paneIndex
+            self.currentCommand = currentCommand
+            self.currentPath = currentPath
+            self.isActive = isActive
+            self.title = title
         }
     }
 
@@ -233,6 +285,12 @@ public enum TMuxSessionHelper {
     private static func quotedSessionTarget(_ sessionName: String) -> String {
         let clean = stripControlNewlines(sessionName)
         return shellQuote("=\(clean)")
+    }
+
+    private static func sanitizedPaneID(_ paneID: String?) -> String? {
+        guard let paneID else { return nil }
+        let clean = stripControlNewlines(paneID).trimmingCharacters(in: .whitespaces)
+        return clean.isEmpty ? nil : clean
     }
 
     /// Sanitizes an arbitrary string into a lowercase `[a-z0-9-]` slug bounded to `maxLength`.
@@ -305,29 +363,27 @@ public enum TMuxSessionHelper {
     /// fallback message before running directly if `tmux` is not installed on the host.
     /// When `forceNewSession` is `true`, probes `tmux has-session` and increments `-2`, `-3`, ...
     /// so a brand-new parallel session is always created without reattaching to an existing one.
-    public static func launchOrAttachCommand(
+    private static func resolveSessionName(
         agent: AIAgentDescriptor,
         workingDirectory: String,
-        extraArgs: String = "",
-        sessionName: String? = nil,
-        forceNewSession: Bool = false
+        sessionName: String?
     ) -> String {
-        let resolvedName: String = {
-            if let sessionName {
-                let trimmed = sessionName
-                    .replacingOccurrences(of: "\r", with: "")
-                    .replacingOccurrences(of: "\n", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return trimmed
-                }
+        if let sessionName {
+            let trimmed = sessionName
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
             }
-            return Self.sessionName(agentSlug: agent.slug, workingDirectory: workingDirectory)
-        }()
+        }
+        return Self.sessionName(agentSlug: agent.slug, workingDirectory: workingDirectory)
+    }
 
-        let quotedSession = shellQuote(resolvedName)
-        let dirExpr = shellPathExpression(for: workingDirectory)
-
+    private static func buildAgentCommandScripts(
+        agent: AIAgentDescriptor,
+        extraArgs: String
+    ) -> (innerCommand: String, fallbackScript: String) {
         let commandParts = [agent.command, agent.defaultArgs, extraArgs]
             .map {
                 $0.replacingOccurrences(of: "\0", with: "")
@@ -339,13 +395,35 @@ public enum TMuxSessionHelper {
         let agentCmd = commandParts.isEmpty ? "\"${SHELL:-sh}\"" : commandParts.joined(separator: " ")
 
         let pathExport = "export PATH=\"\(standardPATH):$PATH\""
-        let guardedPathExport = "case \":$PATH:\" in *\":\(standardPATH):\"*) ;; *) \(pathExport);; esac"
-
         let innerPathPrefix = agentCmd.contains("export PATH=") ? "" : "\(pathExport); "
         let innerScript =
             "\(innerPathPrefix)\(agentCmd); _st=$?; printf \"\\n[agent exited (%s) - starting shell]\\n\" \"$_st\"; exec \"${SHELL:-sh}\" -l"
-        let quotedInnerCmd = shellQuote("sh -lc \(shellQuote(innerScript))")
         let fallbackScript = "\(innerPathPrefix)\(agentCmd)"
+        return (innerCommand: "sh -lc \(shellQuote(innerScript))", fallbackScript: fallbackScript)
+    }
+
+    public static func launchOrAttachCommand(
+        agent: AIAgentDescriptor,
+        workingDirectory: String,
+        extraArgs: String = "",
+        sessionName: String? = nil,
+        forceNewSession: Bool = false
+    ) -> String {
+        let resolvedName = resolveSessionName(
+            agent: agent,
+            workingDirectory: workingDirectory,
+            sessionName: sessionName
+        )
+
+        let quotedSession = shellQuote(resolvedName)
+        let dirExpr = shellPathExpression(for: workingDirectory)
+        let scripts = buildAgentCommandScripts(agent: agent, extraArgs: extraArgs)
+
+        let pathExport = "export PATH=\"\(standardPATH):$PATH\""
+        let guardedPathExport = "case \":$PATH:\" in *\":\(standardPATH):\"*) ;; *) \(pathExport);; esac"
+
+        let quotedInnerCmd = shellQuote(scripts.innerCommand)
+        let fallbackScript = scripts.fallbackScript
 
         let missingTmuxNotice = shellQuote(
             "tmux is not installed on this host. Install tmux for persistent AI sessions - running directly in this shell."
@@ -353,24 +431,98 @@ public enum TMuxSessionHelper {
 
         let tmuxStep: String
         if forceNewSession {
-            tmuxStep = "_base=\(quotedSession); _target=\"$_base\"; _n=2; while tmux has-session -t \"=$_target\" 2>/dev/null; do _target=\"${_base}-${_n}\"; _n=$((_n + 1)); done; tmux new-session -s \"$_target\" -c \(dirExpr) \(quotedInnerCmd)"
+            tmuxStep = "_base=\(quotedSession); _target=\"$_base\"; _n=2; while tmux has-session -t \"=$_target\" 2>/dev/null; do _target=\"${_base}-${_n}\"; _n=$((_n + 1)); done; tmux new-session -s \"$_target\" -c \(dirExpr) \(quotedInnerCmd) \\; set-option mouse on \\; set-option history-limit 50000"
         } else {
-            tmuxStep = "tmux new-session -A -s \(quotedSession) -c \(dirExpr) \(quotedInnerCmd)"
+            tmuxStep = "tmux new-session -A -s \(quotedSession) -c \(dirExpr) \(quotedInnerCmd) \\; set-option mouse on \\; set-option history-limit 50000"
         }
 
         return "\(guardedPathExport); if command -v tmux >/dev/null 2>&1; then \(tmuxStep); else printf '%s\\n' \(missingTmuxNotice); cd -- \(dirExpr) && sh -lc \(shellQuote(fallbackScript)); fi"
     }
 
-    /// Builds a POSIX command to attach to an existing `tmux` session.
-    public static func attachCommand(sessionName: String) -> String {
-        let quoted = quotedSessionTarget(sessionName)
-        return "export PATH=\"\(standardPATH):$PATH\"; tmux attach-session -t \(quoted)"
+    /// Builds a shell-agnostic POSIX command (`sh -c '...'`) that launches `agent` in a detached `tmux` session
+    /// without attaching to it, enabling headless startup over an exec channel.
+    ///
+    /// Exports `PATH` with `scanPATH` and checks for `tmux`; if missing, prints `TERMAPP_TMUX_MISSING` to stdout
+    /// and exits `1`. When `forceNewSession` is `true`, probes `tmux has-session` incrementing `-2`, `-3`, ...
+    /// until unique and creates the session detached with `mouse on` and `history-limit 50000`. When
+    /// `forceNewSession` is `false`, reuses an existing session if present or creates it detached otherwise.
+    /// Prints `TERMAPP_SESSION_NAME:<resolved_target>` on stdout and exits `0` on success.
+    public static func launchDetachedCommand(
+        agent: AIAgentDescriptor,
+        workingDirectory: String,
+        extraArgs: String = "",
+        sessionName: String? = nil,
+        forceNewSession: Bool = true
+    ) -> String {
+        let resolvedName = resolveSessionName(
+            agent: agent,
+            workingDirectory: workingDirectory,
+            sessionName: sessionName
+        )
+        let quotedSession = shellQuote(resolvedName)
+        let dirExpr = shellPathExpression(for: workingDirectory)
+        let scripts = buildAgentCommandScripts(agent: agent, extraArgs: extraArgs)
+        let quotedInnerCmd = shellQuote(scripts.innerCommand)
+
+        let createCmd =
+            "tmux new-session -d -s \"$_target\" -c \"$_dir\" \"$_cmd\" \\; set-option -t \"=${_target}:\" mouse on \\; set-option -t \"=${_target}:\" history-limit 50000"
+
+        let launchStep: String
+        if forceNewSession {
+            launchStep =
+                "_n=2; while tmux has-session -t \"=$_target\" 2>/dev/null; do _target=\"${_base}-${_n}\"; _n=$((_n + 1)); done; \(createCmd) || exit $?"
+        } else {
+            launchStep =
+                "if ! tmux has-session -t \"=$_target\" 2>/dev/null; then \(createCmd) || exit $?; fi"
+        }
+
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "if ! command -v tmux >/dev/null 2>&1; then printf \"\(tmuxMissingMarker)\\n\"; exit 1; fi",
+            "_base=\"$1\"",
+            "_dir=\"$2\"",
+            "_cmd=\"$3\"",
+            "_target=\"$_base\"",
+            launchStep,
+            "printf \"\(launchedSessionNameMarker)%s\\n\" \"$_target\"",
+        ].joined(separator: "; ")
+
+        return "sh -c \(shellQuote(inner)) _ \(quotedSession) \(dirExpr) \(quotedInnerCmd)"
     }
 
-    /// Builds a POSIX command to attach to an existing `tmux` session only if `tmux` is installed.
+    /// Builds a shell-agnostic POSIX command (`sh -c '...'`) to attach to an existing `tmux` session,
+    /// probing alternate `tmux-$uid/*` sockets if the session is not on the default socket.
+    public static func attachCommand(sessionName: String) -> String {
+        let quoted = quotedSessionTarget(sessionName)
+        let probe = socketProbeLoop(
+            sockBody: "if tmux -S \"$sock\" has-session -t \"$target\" 2>/dev/null; then exec tmux -S \"$sock\" attach-session -t \"$target\"; fi"
+        )
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "target=\"$1\"",
+            "if tmux has-session -t \"$target\" 2>/dev/null; then exec tmux attach-session -t \"$target\"; fi",
+            probe,
+            "exec tmux attach-session -t \"$target\"",
+        ].joined(separator: "; ")
+        return "sh -c \(shellQuote(inner)) _ \(quoted)"
+    }
+
+    /// Builds a shell-agnostic POSIX command (`sh -c '...'`) to attach to an existing `tmux` session
+    /// only if `tmux` is installed, probing alternate `tmux-$uid/*` sockets if needed.
     public static func safeAttachCommand(sessionName: String) -> String {
         let quoted = quotedSessionTarget(sessionName)
-        return "export PATH=\"\(standardPATH):$PATH\"; if command -v tmux >/dev/null 2>&1; then tmux attach-session -t \(quoted); fi"
+        let probe = socketProbeLoop(
+            sockBody: "if tmux -S \"$sock\" has-session -t \"$target\" 2>/dev/null; then exec tmux -S \"$sock\" attach-session -t \"$target\"; fi"
+        )
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "command -v tmux >/dev/null 2>&1 || exit 0",
+            "target=\"$1\"",
+            "if tmux has-session -t \"$target\" 2>/dev/null; then exec tmux attach-session -t \"$target\"; fi",
+            probe,
+            "exec tmux attach-session -t \"$target\"",
+        ].joined(separator: "; ")
+        return "sh -c \(shellQuote(inner)) _ \(quoted)"
     }
 
     /// Builds a POSIX command that checks whether `tmux` is installed, whether the user is root, and which package manager is available.
@@ -455,103 +607,347 @@ public enum TMuxSessionHelper {
         ].joined(separator: "; ")
     }
 
+    /// Generates a POSIX-sh `_find_pane()` helper that resolves `$name` by exact `#{session_name}`
+    /// via `tmux "$@" list-panes -a`, preferring the active pane (`#{pane_active} == 1`) and falling
+    /// back to the first matching pane for that session. Sets `_pid` (e.g. `%0`) and returns `0` if
+    /// found, `1` otherwise. Contains zero single quotes so `sh -c '...'` is safe under all shells.
+    private static func resolvePaneHelper() -> String {
+        let sep = fieldSeparator
+        let findPaneFunc = [
+            "_find_pane() {",
+            "_pid=\"\";",
+            "_lp=$(tmux \"$@\" list-panes -a -F \"#{session_name}\(sep)#{pane_active}\(sep)#{pane_id}\" 2>/dev/null || true);",
+            "if [ -n \"$_lp\" ]; then",
+            "set -f; IFS=\"$_nl\";",
+            "for _line in $_lp; do",
+            "[ -n \"$_line\" ] || continue;",
+            "_sn=${_line%%\"\(sep)\"*};",
+            "if [ \"x$_sn\" = \"x$name\" ]; then",
+            "_rest=${_line#*\"\(sep)\"};",
+            "_act=${_rest%%\"\(sep)\"*};",
+            "_id=${_rest#*\"\(sep)\"};",
+            "if [ -n \"$_id\" ]; then",
+            "if [ \"$_act\" = \"1\" ]; then _pid=\"$_id\"; break; fi;",
+            "if [ -z \"$_pid\" ]; then _pid=\"$_id\"; fi;",
+            "fi;",
+            "fi;",
+            "done;",
+            "IFS=\"$_old_ifs\"; set +f;",
+            "fi;",
+            "[ -n \"$_pid\" ];",
+            "}",
+        ].joined(separator: " ")
+        return [
+            "_nl=$(printf \"\\nX\"); _nl=${_nl%X}",
+            "_old_ifs=\"$IFS\"",
+            findPaneFunc,
+        ].joined(separator: "; ")
+    }
+
     /// Builds a shell-agnostic POSIX command (`sh -c '...'`) to kill a specific `tmux` session.
     ///
-    /// Passes both the exact target (`=<name>` as `$1`) and plain fallback name (`<name>` as `$2`).
-    /// Attempts `tmux kill-session` on the default socket first; if that fails, probes all cross-OS
-    /// `tmux-$uid/*` sockets and exits `0` as soon as a kill succeeds, otherwise prints the default-socket
-    /// error to stderr and exits `1`.
+    /// Resolves `sessionName` via an exact `#{session_name}` lookup from `list-sessions` and kills
+    /// by `#{session_id}` (`$N`), avoiding `kill-session -t "=$name"` (which emits `can't find window`
+    /// for dotted names like `windows.tmux`), staying safe across numeric names and all `tmux` versions,
+    /// and never prefix-matching `<name>-2`. Kills matching sessions on both the default socket and all
+    /// probed alternate `tmux-$uid/*` sockets, exiting `0` if at least one kill succeeded; otherwise
+    /// prints the most relevant error (preserving real alternate-socket failures over "no server running" /
+    /// "session not found") to stderr and exits `1`.
     public static func killSessionCommand(sessionName: String) -> String {
         let clean = stripControlNewlines(sessionName)
-        let exactTarget = shellQuote("=\(clean)")
-        let plainTarget = shellQuote(clean)
-        let probe = socketProbeLoop(
-            sockBody: "{ tmux -S \"$sock\" kill-session -t \"$1\" 2>/dev/null || tmux -S \"$sock\" kill-session -t \"$2\" 2>/dev/null; } && exit 0"
-        )
+        let quotedName = shellQuote(clean)
+        let sep = fieldSeparator
+        let killHelper = [
+            "_kill_on() {",
+            "if _ls=$(tmux \"$@\" list-sessions -F \"#{session_name}\(sep)#{session_id}\" 2>&1); then",
+            "_found_sid=\"\";",
+            "if [ -n \"$_ls\" ]; then set -f; IFS=\"$_nl\"; for _line in $_ls; do [ -n \"$_line\" ] || continue; _sn=${_line%%\"\(sep)\"*}; if [ \"x$_sn\" = \"x$name\" ]; then _found_sid=${_line#*\"\(sep)\"}; break; fi; done; IFS=\"$_old_ifs\"; set +f; fi;",
+            "if [ -n \"$_found_sid\" ]; then _e=$(tmux \"$@\" kill-session -t \"$_found_sid\" 2>&1) && { _killed=1; return 0; }; else _e=\"session not found: $name\"; fi;",
+            "else _e=\"$_ls\"; fi;",
+            "if [ -n \"$_e\" ]; then case \"$_e\" in *\"find session\"*|*\"find window\"*|*\"find pane\"*|*\"session not found\"*|*\"no server running\"*) [ -z \"$err\" ] && err=\"$_e\";; *) err=\"$_e\";; esac; fi;",
+            "return 1; }",
+        ].joined(separator: " ")
+        let probe = socketProbeLoop(sockBody: "_kill_on -S \"$sock\"")
         let inner = [
             "export PATH=\"\(scanPATH)\"",
-            "err=$({ tmux kill-session -t \"$1\" || tmux kill-session -t \"$2\"; } 2>&1) && exit 0",
+            "name=\"$1\"",
+            "_nl=$(printf \"\\nX\"); _nl=${_nl%X}",
+            "_old_ifs=\"$IFS\"",
+            "_killed=0",
+            "err=\"\"",
+            killHelper,
+            "_kill_on",
             probe,
+            "if [ \"$_killed\" = \"1\" ]; then exit 0; fi",
             "[ -n \"$err\" ] && printf \"%s\\n\" \"$err\" >&2",
             "exit 1",
         ].joined(separator: "; ")
-        return "sh -c \(shellQuote(inner)) _ \(exactTarget) \(plainTarget)"
+        return "sh -c \(shellQuote(inner)) _ \(quotedName)"
     }
 
     /// Builds a single POSIX-sh-compatible command that lists all `tmux` sessions and captures the last `captureLines`
     /// lines of each session's active pane, wrapped in collision-proof begin/end delimiters.
     ///
-    /// Queries the default `tmux` socket first and, if no sessions are returned, probes alternate `tmux-$uid/*` sockets.
+    /// Queries the default `tmux` socket and probes all alternate `tmux-$uid/*` sockets, deduplicating by session name.
     /// Exits 0 cleanly with empty output when `tmux` is not installed or no sessions exist.
     public static func listAndPeekSessionsCommand(captureLines: Int = 15) -> String {
         let clampedLines = max(1, captureLines)
-        let defaultLoop = "printf \"%s\\n\" \"$_out\" | while IFS= read -r _line; do [ -n \"$_line\" ] || continue; _name=${_line%%\"$_tab\"*}; [ -n \"$_name\" ] || continue; printf \"\(peekSessionBeginMarker)%s\\n\" \"$_line\"; tmux capture-pane -t \"=$_name\" -p -S -\(clampedLines) 2>/dev/null || true; printf \"\(peekSessionEndMarker)\\n\"; done || true"
+        let sep = fieldSeparator
+        let defaultLoop = "set -f; IFS=\"$_nl\"; for _line in $_out; do [ -n \"$_line\" ] || continue; _name=${_line%%\"\(sep)\"*}; [ -n \"$_name\" ] || continue; case \"$_seen_sess\" in *\"${_nl}${_name}${_nl}\"*) continue;; esac; _seen_sess=\"${_seen_sess}${_name}${_nl}\"; printf \"\(peekSessionBeginMarker)%s\\n\" \"$_line\"; tmux capture-pane -t \"=${_name}:\" -p -S -\(clampedLines) 2>/dev/null || true; printf \"\(peekSessionEndMarker)\\n\"; done; IFS=\"$_old_ifs\"; set +f"
         let sockBody = [
             "_s=$(tmux -S \"$sock\" list-sessions -F \"$_fmt\" 2>/dev/null || true)",
-            "if [ -n \"$_s\" ]; then printf \"%s\\n\" \"$_s\" | while IFS= read -r _line; do [ -n \"$_line\" ] || continue; _name=${_line%%\"$_tab\"*}; [ -n \"$_name\" ] || continue; printf \"\(peekSessionBeginMarker)%s\\n\" \"$_line\"; tmux -S \"$sock\" capture-pane -t \"=$_name\" -p -S -\(clampedLines) 2>/dev/null || true; printf \"\(peekSessionEndMarker)\\n\"; done || true; fi",
+            "if [ -n \"$_s\" ]; then set -f; IFS=\"$_nl\"; for _line in $_s; do [ -n \"$_line\" ] || continue; _name=${_line%%\"\(sep)\"*}; [ -n \"$_name\" ] || continue; case \"$_seen_sess\" in *\"${_nl}${_name}${_nl}\"*) continue;; esac; _seen_sess=\"${_seen_sess}${_name}${_nl}\"; printf \"\(peekSessionBeginMarker)%s\\n\" \"$_line\"; tmux -S \"$sock\" capture-pane -t \"=${_name}:\" -p -S -\(clampedLines) 2>/dev/null || true; printf \"\(peekSessionEndMarker)\\n\"; done; IFS=\"$_old_ifs\"; set +f; fi",
         ].joined(separator: "; ")
         let probe = socketProbeLoop(sockBody: sockBody)
         let inner = [
             "export PATH=\"\(scanPATH)\"",
             "command -v tmux >/dev/null 2>&1 || exit 0",
-            "_tab=$(printf \"\\t\")",
-            "_fmt=\"#{session_name}${_tab}#{pane_current_path}${_tab}#{pane_current_command}${_tab}#{window_panes}\"",
+            "_nl=$(printf \"\\nX\"); _nl=${_nl%X}",
+            "_old_ifs=\"$IFS\"",
+            "_seen_sess=\"$_nl\"",
+            "_fmt=\"#{session_name}\(sep)#{pane_current_path}\(sep)#{pane_current_command}\(sep)#{window_panes}\(sep)#{session_attached}\(sep)#{session_windows}\(sep)#{session_created}\(sep)#{session_activity}\(sep)#{pane_title}\"",
             "_out=$(tmux list-sessions -F \"$_fmt\" 2>/dev/null || true)",
-            "if [ -n \"$_out\" ]; then \(defaultLoop)",
-            "else \(probe); fi",
+            "if [ -n \"$_out\" ]; then \(defaultLoop); fi",
+            probe,
         ].joined(separator: "; ")
         return "sh -c \(shellQuote(inner))"
     }
 
-    /// Builds a shell-agnostic POSIX-safe `tmux send-keys` command using literal mode (`-l --`) so special characters
-    /// are never interpreted as tmux key names or shell metacharacters.
+    /// Builds a shell-agnostic POSIX-safe `tmux` prompt injection command.
     ///
-    /// Probes the default socket first via `tmux has-session`; if not found there, locates the alternate `tmux-$uid/*`
-    /// socket hosting the session and dispatches `send-keys` against it.
+    /// For single-line text, uses `tmux send-keys -l --` so special characters are never interpreted as tmux key names
+    /// or shell metacharacters. For multi-line text (`\n` or `\r`), loads a temporary paste buffer and pastes with
+    /// bracketed paste (`paste-buffer -p -d`) so AI TUIs receive the entire prompt atomically without premature submits.
+    /// When `pressEnter` is `true`, inserts a brief `sleep 0.05` (with `|| true` fallback) before sending `Enter`.
+    ///
+    /// Probes the default socket first via exact `#{session_name}` resolution (`_find_pane`); if not found there,
+    /// locates the alternate `tmux-$uid/*` socket hosting the session and dispatches against its resolved exact
+    /// `#{pane_id}` (`%N`) (or against `paneID` when provided).
     public static func sendKeysCommand(
         sessionName: String,
+        paneID: String? = nil,
         text: String,
         pressEnter: Bool = true
     ) -> String {
-        let quotedSession = quotedSessionTarget(sessionName)
+        let quotedName = shellQuote(stripControlNewlines(sessionName))
         let quotedText = shellQuote(text)
-        let defaultSend = pressEnter
-            ? "tmux send-keys -t \"$target\" -l -- \"$text\" && tmux send-keys -t \"$target\" Enter"
-            : "tmux send-keys -t \"$target\" -l -- \"$text\""
-        let sockSend = pressEnter
-            ? "tmux -S \"$sock\" send-keys -t \"$target\" -l -- \"$text\" && tmux -S \"$sock\" send-keys -t \"$target\" Enter"
-            : "tmux -S \"$sock\" send-keys -t \"$target\" -l -- \"$text\""
+        let isMultiLine = text.contains("\n") || text.contains("\r")
+        let helper = resolvePaneHelper()
+
+        func buildSend(tmuxPrefix: String, dest: String) -> String {
+            let inject: String
+            if isMultiLine {
+                inject = "printf \"%s\" \"$text\" | \(tmuxPrefix) load-buffer -b _termapp_paste - && \(tmuxPrefix) paste-buffer -p -d -b _termapp_paste -t \"\(dest)\""
+            } else {
+                inject = "\(tmuxPrefix) send-keys -t \"\(dest)\" -l -- \"$text\""
+            }
+            if pressEnter {
+                return "\(inject) && { sleep 0.05 2>/dev/null || true; } && \(tmuxPrefix) send-keys -t \"\(dest)\" Enter"
+            }
+            return inject
+        }
+
+        if let cleanPane = sanitizedPaneID(paneID) {
+            let quotedPane = shellQuote(cleanPane)
+            let defaultSend = buildSend(tmuxPrefix: "tmux", dest: "$pane")
+            let sockSend = buildSend(tmuxPrefix: "tmux -S \"$sock\"", dest: "$pane")
+            let probe = socketProbeLoop(
+                sockBody: "if _find_pane -S \"$sock\"; then \(sockSend); exit $?; fi"
+            )
+            let inner = [
+                "export PATH=\"\(scanPATH)\"",
+                "name=\"$1\"",
+                "text=\"$2\"",
+                "pane=\"$3\"",
+                helper,
+                "if _find_pane; then \(defaultSend); exit $?; fi",
+                probe,
+                "printf \"session not found: %s\\n\" \"$name\" >&2",
+                "exit 1",
+            ].joined(separator: "; ")
+            return "sh -c \(shellQuote(inner)) _ \(quotedName) \(quotedText) \(quotedPane)"
+        }
+        let defaultSend = buildSend(tmuxPrefix: "tmux", dest: "$_pid")
+        let sockSend = buildSend(tmuxPrefix: "tmux -S \"$sock\"", dest: "$_pid")
         let probe = socketProbeLoop(
-            sockBody: "if tmux -S \"$sock\" has-session -t \"$target\" 2>/dev/null; then \(sockSend); exit $?; fi"
+            sockBody: "if _find_pane -S \"$sock\"; then \(sockSend); exit $?; fi"
         )
         let inner = [
             "export PATH=\"\(scanPATH)\"",
-            "target=\"$1\"",
+            "name=\"$1\"",
             "text=\"$2\"",
-            "if tmux has-session -t \"$target\" 2>/dev/null; then \(defaultSend); exit $?; fi",
+            helper,
+            "if _find_pane; then \(defaultSend); exit $?; fi",
             probe,
-            defaultSend,
+            "printf \"session not found: %s\\n\" \"$name\" >&2",
+            "exit 1",
         ].joined(separator: "; ")
-        return "sh -c \(shellQuote(inner)) _ \(quotedSession) \(quotedText)"
+        return "sh -c \(shellQuote(inner)) _ \(quotedName) \(quotedText)"
     }
 
     /// Builds a shell-agnostic POSIX-safe `tmux send-keys` command for a single special key
-    /// (e.g. `"Enter"`, `"Escape"`, `"C-c"`, `"BTab"`, `"y"`, `"n"`), probing alternate sockets if needed.
-    public static func sendSpecialKeyCommand(sessionName: String, key: String) -> String {
-        let quotedSession = quotedSessionTarget(sessionName)
+    /// (e.g. `"Enter"`, `"Escape"`, `"C-c"`, `"BTab"`, `"y"`, `"n"`), probing alternate sockets if needed
+    /// and optionally targeting a specific `paneID`.
+    public static func sendSpecialKeyCommand(
+        sessionName: String,
+        paneID: String? = nil,
+        key: String
+    ) -> String {
+        let quotedName = shellQuote(stripControlNewlines(sessionName))
         let quotedKey = shellQuote(stripControlNewlines(key))
+        let helper = resolvePaneHelper()
+
+        if let cleanPane = sanitizedPaneID(paneID) {
+            let quotedPane = shellQuote(cleanPane)
+            let probe = socketProbeLoop(
+                sockBody: "if _find_pane -S \"$sock\"; then tmux -S \"$sock\" send-keys -t \"$pane\" \"$key\"; exit $?; fi"
+            )
+            let inner = [
+                "export PATH=\"\(scanPATH)\"",
+                "name=\"$1\"",
+                "key=\"$2\"",
+                "pane=\"$3\"",
+                helper,
+                "if _find_pane; then tmux send-keys -t \"$pane\" \"$key\"; exit $?; fi",
+                probe,
+                "printf \"session not found: %s\\n\" \"$name\" >&2",
+                "exit 1",
+            ].joined(separator: "; ")
+            return "sh -c \(shellQuote(inner)) _ \(quotedName) \(quotedKey) \(quotedPane)"
+        }
         let probe = socketProbeLoop(
-            sockBody: "if tmux -S \"$sock\" has-session -t \"$target\" 2>/dev/null; then tmux -S \"$sock\" send-keys -t \"$target\" \"$key\"; exit $?; fi"
+            sockBody: "if _find_pane -S \"$sock\"; then tmux -S \"$sock\" send-keys -t \"$_pid\" \"$key\"; exit $?; fi"
+        )
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "name=\"$1\"",
+            "key=\"$2\"",
+            helper,
+            "if _find_pane; then tmux send-keys -t \"$_pid\" \"$key\"; exit $?; fi",
+            probe,
+            "printf \"session not found: %s\\n\" \"$name\" >&2",
+            "exit 1",
+        ].joined(separator: "; ")
+        return "sh -c \(shellQuote(inner)) _ \(quotedName) \(quotedKey)"
+    }
+
+    /// Builds a shell-agnostic POSIX command (`sh -c '...'`) that lists all panes in `sessionName`
+    /// in tab-delimited format (`pane_id`, `window_index`, `pane_index`, `pane_current_command`,
+    /// `pane_current_path`, `pane_active`, `pane_title`), probing alternate `tmux-$uid/*` sockets if needed.
+    ///
+    /// Exits `0` with empty output when `tmux` is not installed or the session is not found.
+    public static func listSessionPanesCommand(sessionName: String) -> String {
+        let quotedName = shellQuote(stripControlNewlines(sessionName))
+        let sep = fieldSeparator
+        let listPanesFunc = [
+            "_list_panes() {",
+            "_found=0;",
+            "_lp=$(tmux \"$@\" list-panes -a -F \"#{session_name}\(sep)#{pane_id}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)#{pane_current_path}\(sep)#{pane_active}\(sep)#{pane_title}\" 2>/dev/null || true);",
+            "if [ -n \"$_lp\" ]; then",
+            "set -f; IFS=\"$_nl\";",
+            "for _line in $_lp; do",
+            "[ -n \"$_line\" ] || continue;",
+            "_sn=${_line%%\"\(sep)\"*};",
+            "if [ \"x$_sn\" = \"x$name\" ]; then",
+            "_rest=${_line#*\"\(sep)\"};",
+            "printf \"%s\\n\" \"$_rest\";",
+            "_found=1;",
+            "fi;",
+            "done;",
+            "IFS=\"$_old_ifs\"; set +f;",
+            "fi;",
+            "[ \"$_found\" = \"1\" ];",
+            "}",
+        ].joined(separator: " ")
+        let probe = socketProbeLoop(
+            sockBody: "if _list_panes -S \"$sock\"; then exit 0; fi"
+        )
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "command -v tmux >/dev/null 2>&1 || exit 0",
+            "name=\"$1\"",
+            "_nl=$(printf \"\\nX\"); _nl=${_nl%X}",
+            "_old_ifs=\"$IFS\"",
+            listPanesFunc,
+            "if _list_panes; then exit 0; fi",
+            probe,
+            "exit 0",
+        ].joined(separator: "; ")
+        return "sh -c \(shellQuote(inner)) _ \(quotedName)"
+    }
+
+    /// Builds a shell-agnostic POSIX command (`sh -c '...'`) that captures scrollback from `paneID`
+    /// (or the active pane of `sessionName` when `paneID` is `nil`/empty), probing alternate `tmux-$uid/*`
+    /// sockets if needed.
+    ///
+    /// When `lines` is `nil`, passes `-S -` to capture the entire tmux scrollback history from line 0.
+    /// When `lines` is non-nil, clamps to `1...50000` and passes `-S -<lines>`.
+    ///
+    /// Exits `0` when captured, or non-zero if the session or pane is not found.
+    public static func capturePaneCommand(
+        sessionName: String,
+        paneID: String? = nil,
+        lines: Int? = nil
+    ) -> String {
+        let startArg: String
+        if let lines {
+            let clampedLines = max(1, min(lines, 50000))
+            startArg = "-\(clampedLines)"
+        } else {
+            startArg = "-"
+        }
+        let quotedName = shellQuote(stripControlNewlines(sessionName))
+        let helper = resolvePaneHelper()
+
+        if let cleanPane = sanitizedPaneID(paneID) {
+            let quotedPane = shellQuote(cleanPane)
+            let probe = socketProbeLoop(
+                sockBody: "if _find_pane -S \"$sock\"; then tmux -S \"$sock\" capture-pane -t \"$pane\" -p -S \(startArg); exit $?; fi"
+            )
+            let inner = [
+                "export PATH=\"\(scanPATH)\"",
+                "name=\"$1\"",
+                "pane=\"$2\"",
+                helper,
+                "if _find_pane; then tmux capture-pane -t \"$pane\" -p -S \(startArg); exit $?; fi",
+                probe,
+                "printf \"session not found: %s\\n\" \"$name\" >&2",
+                "exit 1",
+            ].joined(separator: "; ")
+            return "sh -c \(shellQuote(inner)) _ \(quotedName) \(quotedPane)"
+        }
+        let probe = socketProbeLoop(
+            sockBody: "if _find_pane -S \"$sock\"; then tmux -S \"$sock\" capture-pane -t \"$_pid\" -p -S \(startArg); exit $?; fi"
+        )
+        let inner = [
+            "export PATH=\"\(scanPATH)\"",
+            "name=\"$1\"",
+            helper,
+            "if _find_pane; then tmux capture-pane -t \"$_pid\" -p -S \(startArg); exit $?; fi",
+            probe,
+            "printf \"session not found: %s\\n\" \"$name\" >&2",
+            "exit 1",
+        ].joined(separator: "; ")
+        return "sh -c \(shellQuote(inner)) _ \(quotedName)"
+    }
+
+    /// Builds a shell-agnostic POSIX command (`sh -c '...'`) that focuses `paneID` in `sessionName`,
+    /// probing alternate `tmux-$uid/*` sockets if needed.
+    public static func selectPaneCommand(sessionName: String, paneID: String) -> String {
+        let quotedSession = quotedSessionTarget(sessionName)
+        let quotedPane = shellQuote(stripControlNewlines(paneID).trimmingCharacters(in: .whitespaces))
+        let probe = socketProbeLoop(
+            sockBody: "if tmux -S \"$sock\" has-session -t \"$target\" 2>/dev/null; then tmux -S \"$sock\" select-pane -t \"$pane\"; exit $?; fi"
         )
         let inner = [
             "export PATH=\"\(scanPATH)\"",
             "target=\"$1\"",
-            "key=\"$2\"",
-            "if tmux has-session -t \"$target\" 2>/dev/null; then tmux send-keys -t \"$target\" \"$key\"; exit $?; fi",
+            "pane=\"$2\"",
+            "if tmux has-session -t \"$target\" 2>/dev/null; then tmux select-pane -t \"$pane\"; exit $?; fi",
             probe,
-            "tmux send-keys -t \"$target\" \"$key\"",
+            "tmux select-pane -t \"$pane\"",
         ].joined(separator: "; ")
-        return "sh -c \(shellQuote(inner)) _ \(quotedSession) \(quotedKey)"
+        return "sh -c \(shellQuote(inner)) _ \(quotedSession) \(quotedPane)"
     }
 
     /// Builds a shell-agnostic POSIX command (`sh -c '...'`) that splits the active window of `sessionName`
@@ -600,26 +996,30 @@ public enum TMuxSessionHelper {
     }
 
     static func listSessionsCommand(searchPath: String) -> String {
-        let sessionFormat = "#{session_name}\\t#{session_attached}\\t#{session_windows}\\t#{session_created}\\t#{session_activity}\\t#{pane_current_path}\\t#{pane_current_command}\\t#{window_panes}"
-        let paneFormat = "#{session_name}\\t#{pane_current_command}\\t#{pane_current_path}"
+        let sep = fieldSeparator
+        let sessionFormat = "#{session_name}\(sep)#{session_attached}\(sep)#{session_windows}\(sep)#{session_created}\(sep)#{session_activity}\(sep)#{pane_current_path}\(sep)#{pane_current_command}\(sep)#{window_panes}"
+        let paneFormat = "#{session_name}\(sep)#{pane_current_command}\(sep)#{pane_current_path}"
+        let defaultLoop = "set -f; IFS=\"$_nl\"; for _line in $out; do [ -n \"$_line\" ] || continue; _name=${_line%%\"\(sep)\"*}; [ -n \"$_name\" ] || continue; case \"$_seen_sess\" in *\"${_nl}${_name}${_nl}\"*) continue;; esac; _seen_sess=\"${_seen_sess}${_name}${_nl}\"; printf \"%s\\n\" \"$_line\"; done; IFS=\"$_old_ifs\"; set +f; pout=$(tmux list-panes -a -F \"$pf\" 2>/dev/null || true)"
         let sockBody = [
             "s=$(tmux -S \"$sock\" list-sessions -F \"$sf\" 2>/dev/null || true)",
-            "if [ -n \"$s\" ]; then printf \"%s\\n\" \"$s\"",
-            "p=$(tmux -S \"$sock\" list-panes -a -F \"$pf\" 2>/dev/null || true)",
-            "if [ -n \"$p\" ]; then if [ -n \"$pout\" ]; then pout=$(printf \"%s\\n%s\" \"$pout\" \"$p\"); else pout=\"$p\"; fi; fi; fi",
+            "if [ -n \"$s\" ]; then _added=0; set -f; IFS=\"$_nl\"; for _line in $s; do [ -n \"$_line\" ] || continue; _name=${_line%%\"\(sep)\"*}; [ -n \"$_name\" ] || continue; case \"$_seen_sess\" in *\"${_nl}${_name}${_nl}\"*) continue;; esac; _seen_sess=\"${_seen_sess}${_name}${_nl}\"; _added=1; printf \"%s\\n\" \"$_line\"; done; IFS=\"$_old_ifs\"; set +f",
+            "if [ \"$_added\" = \"1\" ]; then p=$(tmux -S \"$sock\" list-panes -a -F \"$pf\" 2>/dev/null || true)",
+            "if [ -n \"$p\" ]; then if [ -n \"$pout\" ]; then pout=$(printf \"%s\\n%s\" \"$pout\" \"$p\"); else pout=\"$p\"; fi; fi; fi; fi",
         ].joined(separator: "; ")
         let probe = socketProbeLoop(sockBody: sockBody)
         let inner = [
             "export PATH=\"\(searchPath)\"",
-            "if command -v tmux >/dev/null 2>&1; then sf=$(printf \"\(sessionFormat)\")",
-            "pf=$(printf \"\(paneFormat)\")",
+            "if command -v tmux >/dev/null 2>&1; then sf=\"\(sessionFormat)\"",
+            "pf=\"\(paneFormat)\"",
+            "_nl=$(printf \"\\nX\"); _nl=${_nl%X}",
+            "_old_ifs=\"$IFS\"",
+            "_seen_sess=\"$_nl\"",
+            "pout=\"\"",
             "out=$(tmux list-sessions -F \"$sf\" 2>/dev/null || true)",
-            "if [ -n \"$out\" ]; then printf \"%s\\n%s\\n\" \"$out\" \"\(panesBeginMarker)\"",
-            "tmux list-panes -a -F \"$pf\" 2>/dev/null || true",
-            "else pout=\"\"",
+            "if [ -n \"$out\" ]; then \(defaultLoop); fi",
             probe,
             "printf \"\(panesBeginMarker)\\n\"",
-            "if [ -n \"$pout\" ]; then printf \"%s\\n\" \"$pout\"; fi; fi",
+            "if [ -n \"$pout\" ]; then printf \"%s\\n\" \"$pout\"; fi",
             "else printf \"\(tmuxMissingMarker)\\n\"; fi",
         ].joined(separator: "; ")
         return "sh -c \(shellQuote(inner))"
@@ -648,10 +1048,27 @@ public enum TMuxSessionHelper {
             .contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == panesBeginMarker }
     }
 
-    /// Returns `true` when `tmux` error output indicates the target session or server is already gone.
+    /// Parses the resolved `tmux` session name from `launchDetachedCommand(...)` output.
+    public static func parseLaunchedSessionName(from output: String) -> String? {
+        for rawLine in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix(launchedSessionNameMarker) {
+                let name = String(line.dropFirst(launchedSessionNameMarker.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty {
+                    return name
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Returns `true` when `tmux` error output indicates the target session, window, pane, or server is already gone.
     public static func isSessionAlreadyGoneError(_ output: String) -> Bool {
         let lower = output.lowercased()
         return lower.contains("can't find session")
+            || lower.contains("can't find window")
+            || lower.contains("can't find pane")
             || lower.contains("session not found")
             || lower.contains("no server running")
     }
@@ -776,6 +1193,55 @@ public enum TMuxSessionHelper {
         return sessions
     }
 
+    /// Parses `|@|`-delimited (or legacy tab-delimited) output from `listSessionPanesCommand(sessionName:)` into `TMuxPaneInfo` entries.
+    public static func parseSessionPanes(from output: String) -> [TMuxPaneInfo] {
+        var panes: [TMuxPaneInfo] = []
+
+        for rawLine in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+
+            guard let (fields, separator) = splitDelimitedFields(line), fields.count >= 4 else { continue }
+
+            let paneID = fields[0].trimmingCharacters(in: .whitespaces)
+            guard !paneID.isEmpty else { continue }
+
+            guard let windowIndex = Int(fields[1].trimmingCharacters(in: .whitespaces)),
+                  let paneIndex = Int(fields[2].trimmingCharacters(in: .whitespaces))
+            else {
+                continue
+            }
+
+            let currentCommand = fields[3].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !currentCommand.isEmpty else { continue }
+
+            let currentPath = fields.count > 4 ? nonEmptyTrimmed(fields[4]) : nil
+            let isActive = fields.count > 5
+                ? (Int(fields[5].trimmingCharacters(in: .whitespaces)) ?? 0) > 0
+                : false
+            let title: String?
+            if fields.count > 6 {
+                title = nonEmptyTrimmed(fields[6...].joined(separator: separator))
+            } else {
+                title = nil
+            }
+
+            panes.append(
+                TMuxPaneInfo(
+                    paneID: paneID,
+                    windowIndex: windowIndex,
+                    paneIndex: paneIndex,
+                    currentCommand: currentCommand,
+                    currentPath: currentPath,
+                    isActive: isActive,
+                    title: title
+                )
+            )
+        }
+
+        return panes
+    }
+
     /// Parses output from `listAndPeekSessionsCommand(captureLines:)` into `TMuxPeekedSession` entries.
     public static func parseListAndPeekOutput(_ raw: String) -> [TMuxPeekedSession] {
         var results: [TMuxPeekedSession] = []
@@ -783,6 +1249,11 @@ public enum TMuxSessionHelper {
         var activePath = ""
         var activeCommand = ""
         var activePaneCount = 1
+        var activeIsAttached = false
+        var activeWindowCount = 1
+        var activeCreatedAt: Date?
+        var activeLastActivityAt: Date?
+        var activePaneTitle: String?
         var paneLines: [String] = []
 
         func flushCurrent() {
@@ -793,13 +1264,23 @@ public enum TMuxSessionHelper {
                     currentPath: activePath,
                     currentCommand: activeCommand,
                     paneOutput: paneLines.joined(separator: "\n"),
-                    paneCount: activePaneCount
+                    paneCount: activePaneCount,
+                    isAttached: activeIsAttached,
+                    windowCount: activeWindowCount,
+                    createdAt: activeCreatedAt,
+                    lastActivityAt: activeLastActivityAt,
+                    paneTitle: activePaneTitle
                 )
             )
             activeName = nil
             activePath = ""
             activeCommand = ""
             activePaneCount = 1
+            activeIsAttached = false
+            activeWindowCount = 1
+            activeCreatedAt = nil
+            activeLastActivityAt = nil
+            activePaneTitle = nil
             paneLines = []
         }
 
@@ -812,18 +1293,31 @@ public enum TMuxSessionHelper {
             if line.hasPrefix(peekSessionBeginMarker) {
                 flushCurrent()
                 let header = String(line.dropFirst(peekSessionBeginMarker.count))
-                let fields = header.components(separatedBy: "\t")
+                let separator = header.contains(fieldSeparator) ? fieldSeparator : "\t"
+                let fields = header.components(separatedBy: separator)
                 let name = fields.first?.trimmingCharacters(in: .whitespaces) ?? ""
                 guard !name.isEmpty else { continue }
                 activeName = name
                 activePath = fields.count > 1 ? fields[1] : ""
+                activeCommand = fields.count > 2 ? fields[2] : ""
                 if fields.count >= 4 {
-                    activeCommand = fields[2]
                     let parsedCount = Int(fields[3].trimmingCharacters(in: .whitespaces)) ?? 1
                     activePaneCount = max(1, parsedCount)
                 } else {
-                    activeCommand = fields.count > 2 ? fields[2] : ""
                     activePaneCount = 1
+                }
+                activeIsAttached = fields.count > 4
+                    ? (Int(fields[4].trimmingCharacters(in: .whitespaces)) ?? 0) > 0
+                    : false
+                activeWindowCount = fields.count > 5
+                    ? max(1, Int(fields[5].trimmingCharacters(in: .whitespaces)) ?? 1)
+                    : 1
+                activeCreatedAt = fields.count > 6 ? parseTimestamp(fields[6]) : nil
+                activeLastActivityAt = fields.count > 7 ? parseTimestamp(fields[7]) : nil
+                if fields.count > 8 {
+                    activePaneTitle = nonEmptyTrimmed(fields[8...].joined(separator: separator))
+                } else {
+                    activePaneTitle = nil
                 }
                 paneLines = []
                 continue
@@ -939,14 +1433,21 @@ public enum TMuxSessionHelper {
         let fromSecondaryPane: Bool
     }
 
-    private static func splitTabFields(_ line: String) -> [String]? {
+    private static func splitDelimitedFields(_ line: String) -> (fields: [String], separator: String)? {
+        if line.contains(fieldSeparator) {
+            return (line.components(separatedBy: fieldSeparator), fieldSeparator)
+        }
         if line.contains("\t") {
-            return line.components(separatedBy: "\t")
+            return (line.components(separatedBy: "\t"), "\t")
         }
         if line.contains("\\t") {
-            return line.components(separatedBy: "\\t")
+            return (line.components(separatedBy: "\\t"), "\\t")
         }
         return nil
+    }
+
+    private static func splitTabFields(_ line: String) -> [String]? {
+        splitDelimitedFields(line)?.fields
     }
 
     private static func nonEmptyTrimmed(_ raw: String) -> String? {

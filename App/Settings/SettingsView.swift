@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreText
 import TermUI
+import UIKit
 
 struct SettingsView: View {
     @Environment(AppLockManager.self) private var appLock
@@ -12,6 +13,7 @@ struct SettingsView: View {
     @AppStorage(AppearanceSettings.fontFamilyKey) private var fontFamilyRaw = AppearanceSettings.defaultFontFamilyRaw
     @AppStorage(AppearanceSettings.cursorStyleKey) private var cursorStyleRaw = AppearanceSettings.defaultCursorStyleRaw
     @AppStorage(AppearanceSettings.hapticsKey) private var hapticsEnabled = AppearanceSettings.defaultHapticsEnabled
+    @AppStorage(AppearanceSettings.keepScreenAwakeKey) private var keepScreenAwake = AppearanceSettings.defaultKeepScreenAwake
     @AppStorage(AgentNotificationManager.notificationsEnabledKey) private var agentNotificationsEnabled = true
     @State private var securityError: String?
     @State private var showingPaywall = false
@@ -19,6 +21,9 @@ struct SettingsView: View {
     private var authState: CloudAuthState { CloudAuthState.shared }
     private var currentTheme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: currentTheme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     private var cloudTokensSummary: String {
         switch (authState.hasDigitalOceanToken, authState.hasCloudflareToken) {
@@ -83,7 +88,7 @@ struct SettingsView: View {
         Form {
             proSection
 
-            Section("Appearance") {
+            Section {
                 NavigationLink {
                     ThemePickerView()
                 } label: {
@@ -175,11 +180,22 @@ struct SettingsView: View {
                     .onChange(of: hapticsEnabled) { _, on in
                         if on { AppHaptics.impact(.light) }
                     }
+
+                Toggle("Keep Screen Awake", isOn: $keepScreenAwake)
+                    .onChange(of: keepScreenAwake) { _, on in
+                        if on { AppHaptics.impact(.light) }
+                    }
+            } header: {
+                Text("Appearance")
+            } footer: {
+                Text("Keep Screen Awake prevents the screen from dimming or locking while AmberTTY is active.")
             }
+            .listRowBackground(listRowFill)
 
             Section {
                 NavigationLink("Command Snippets", destination: SnippetDrawerView(onRun: nil))
             }
+            .listRowBackground(listRowFill)
 
             Section {
                 Toggle("Agent Alerts", isOn: $agentNotificationsEnabled)
@@ -194,6 +210,7 @@ struct SettingsView: View {
             } footer: {
                 Text("Fires haptics and local notifications when an AI agent waits for approval or finishes responding while you are away or on another tab.")
             }
+            .listRowBackground(listRowFill)
 
             Section("Cloud") {
                 NavigationLink {
@@ -208,6 +225,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .listRowBackground(listRowFill)
 
             Section {
                 Toggle("Face ID / Passcode Lock", isOn: Binding(
@@ -234,6 +252,7 @@ struct SettingsView: View {
             } footer: {
                 Text("Locks AmberTTY on launch and when returning from the background. Terminal screens are always blurred in the App Switcher.")
             }
+            .listRowBackground(listRowFill)
 
             Section {
                 Toggle("iCloud sync", isOn: $syncEnabled)
@@ -244,17 +263,22 @@ struct SettingsView: View {
             } footer: {
                 Text("Syncs saved hosts, saved passwords and trusted host keys through iCloud. Takes effect the next time the app opens. Turning sync off keeps everything on this device and leaves what is already in iCloud in place.")
             }
+            .listRowBackground(listRowFill)
             aboutLegalSection
             #if DEBUG
             Section("Debug") {
                 NavigationLink("Sync tools", destination: DebugSyncTools())
             }
+            .listRowBackground(listRowFill)
             #endif
             Section {
                 Text("To use Caps Lock as a modifier key, open Settings › General › Keyboard › Hardware Keyboard › Modifier Keys.")
                     .font(.footnote)
             }
+            .listRowBackground(listRowFill)
         }
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .navigationTitle("Settings")
         .onAppear {
             authState.refresh()
@@ -317,6 +341,7 @@ struct SettingsView: View {
                 NotificationCenter.default.post(name: Notification.Name("TermAppReplayOnboarding"), object: nil)
             }
         }
+        .listRowBackground(listRowFill)
     }
 
     @ViewBuilder
@@ -368,7 +393,7 @@ struct SettingsView: View {
                                 .font(.headline)
                                 .foregroundStyle(.primary)
 
-                            Text("AI Agents, SFTP, Port Forwarding, DigitalOcean & Cloudflare")
+                            Text("AI Agents, VNC Desktop, SFTP, Port Forwarding, DigitalOcean & Cloudflare")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -397,6 +422,7 @@ struct SettingsView: View {
             }
             .buttonStyle(.plain)
         }
+        .listRowBackground(listRowFill)
     }
 
     @ViewBuilder

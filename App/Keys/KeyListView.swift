@@ -4,6 +4,156 @@ import UIKit
 import Store
 import TermUI
 
+/// Position of a row within a grouped Calm Smoked Carbon section container.
+private enum KeyGroupedRowPosition: Sendable, Equatable {
+    case single
+    case first
+    case middle
+    case last
+
+    static func forIndex(_ index: Int, count: Int) -> KeyGroupedRowPosition {
+        if count <= 1 { return .single }
+        if index == 0 { return .first }
+        if index == count - 1 { return .last }
+        return .middle
+    }
+}
+
+/// Draws only the exterior edges of a grouped 16pt-radius section container per row so
+/// adjacent rows share a single unbroken 1px border without doubled horizontal seams.
+private struct KeyGroupedBorderShape: Shape {
+    let position: KeyGroupedRowPosition
+    let cornerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let inset: CGFloat = 0.5
+        let r = max(0, cornerRadius - inset)
+        let minX = rect.minX + inset
+        let maxX = rect.maxX - inset
+        let minY = rect.minY + inset
+        let maxY = rect.maxY - inset
+
+        var path = Path()
+        switch position {
+        case .single:
+            path.addRoundedRect(
+                in: CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY)),
+                cornerSize: CGSize(width: r, height: r),
+                style: .continuous
+            )
+
+        case .first:
+            path.move(to: CGPoint(x: minX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: minX, y: minY + r))
+            path.addArc(
+                center: CGPoint(x: minX + r, y: minY + r),
+                radius: r,
+                startAngle: .degrees(180),
+                endAngle: .degrees(270),
+                clockwise: false
+            )
+            path.addLine(to: CGPoint(x: maxX - r, y: minY))
+            path.addArc(
+                center: CGPoint(x: maxX - r, y: minY + r),
+                radius: r,
+                startAngle: .degrees(270),
+                endAngle: .degrees(0),
+                clockwise: false
+            )
+            path.addLine(to: CGPoint(x: maxX, y: rect.maxY))
+
+        case .middle:
+            path.move(to: CGPoint(x: minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: minX, y: rect.maxY))
+            path.move(to: CGPoint(x: maxX, y: rect.minY))
+            path.addLine(to: CGPoint(x: maxX, y: rect.maxY))
+
+        case .last:
+            path.move(to: CGPoint(x: minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: minX, y: maxY - r))
+            path.addArc(
+                center: CGPoint(x: minX + r, y: maxY - r),
+                radius: r,
+                startAngle: .degrees(180),
+                endAngle: .degrees(90),
+                clockwise: true
+            )
+            path.addLine(to: CGPoint(x: maxX - r, y: maxY))
+            path.addArc(
+                center: CGPoint(x: maxX - r, y: maxY - r),
+                radius: r,
+                startAngle: .degrees(90),
+                endAngle: .degrees(0),
+                clockwise: true
+            )
+            path.addLine(to: CGPoint(x: maxX, y: rect.minY))
+        }
+        return path
+    }
+}
+
+/// Calm Smoked Carbon grouped-container background (`#13161B` fill, 16pt continuous corners, 1px `#242933` border, `#1F242D` inset dividers).
+private struct KeyGroupedRowBackground: View {
+    let position: KeyGroupedRowPosition
+    let theme: TerminalTheme
+    var dividerLeadingInset: CGFloat = 62
+
+    private let cornerRadius: CGFloat = 16
+
+    private var palette: ProDesign.Palette {
+        ProDesign.Palette(theme: theme)
+    }
+
+    private var fillColor: Color {
+        palette.isDark
+            ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
+            : Color(uiColor: .secondarySystemGroupedBackground)
+    }
+
+    private var borderColor: Color {
+        palette.isDark
+            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+            : palette.borderSubtle
+    }
+
+    private var dividerColor: Color {
+        palette.isDark
+            ? Color(red: 0x1F / 255.0, green: 0x24 / 255.0, blue: 0x2D / 255.0)
+            : palette.hairline
+    }
+
+    private var rowClipShape: UnevenRoundedRectangle {
+        let top: CGFloat = (position == .single || position == .first) ? cornerRadius : 0
+        let bottom: CGFloat = (position == .single || position == .last) ? cornerRadius : 0
+        return UnevenRoundedRectangle(
+            topLeadingRadius: top,
+            bottomLeadingRadius: bottom,
+            bottomTrailingRadius: bottom,
+            topTrailingRadius: top,
+            style: .continuous
+        )
+    }
+
+    var body: some View {
+        ZStack {
+            rowClipShape
+                .fill(fillColor)
+
+            KeyGroupedBorderShape(position: position, cornerRadius: cornerRadius)
+                .stroke(borderColor, lineWidth: 1)
+        }
+        .overlay(alignment: .bottom) {
+            if position == .first || position == .middle {
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+                    .padding(.leading, dividerLeadingInset)
+                    .padding(.trailing, 1)
+            }
+        }
+    }
+}
+
 struct KeyListView: View {
     @Environment(ProStore.self) private var proStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -16,6 +166,7 @@ struct KeyListView: View {
     @State private var error: String?
     @State private var showGenerate = false
     @State private var showImport = false
+    @State private var installingKey: StoredKey?
     @State private var confirmOff: StoredKey?
     @State private var confirmDelete: StoredKey?
     @State private var confirmClearPassphrase: StoredKey?
@@ -26,6 +177,41 @@ struct KeyListView: View {
     private var authState: CloudAuthState { CloudAuthState.shared }
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var titleColor: Color {
+        palette.isDark
+            ? Color(red: 0xF1 / 255.0, green: 0xF5 / 255.0, blue: 0xF9 / 255.0)
+            : .primary
+    }
+    private var subtitleColor: Color {
+        palette.isDark
+            ? Color(red: 0x94 / 255.0, green: 0xA3 / 255.0, blue: 0xB8 / 255.0)
+            : .secondary
+    }
+    private var ellipsisColor: Color {
+        palette.isDark
+            ? Color(red: 0x64 / 255.0, green: 0x74 / 255.0, blue: 0x8B / 255.0)
+            : .secondary
+    }
+
+    nonisolated static func keyTypeDisplayName(for type: KeyType) -> String {
+        switch type {
+        case .secureEnclaveP256:
+            "Secure Enclave P-256"
+        case .ed25519, .ecdsa, .rsa:
+            type.rawValue
+        }
+    }
+
+    nonisolated static func rowSubtitle(for key: StoredKey) -> String {
+        let typeLabel = keyTypeDisplayName(for: key.type)
+        if key.type == .secureEnclaveP256 {
+            return "\(typeLabel) · Device only"
+        }
+        if key.syncsViaICloud {
+            return "\(typeLabel) · iCloud Keychain"
+        }
+        return typeLabel
+    }
 
     var body: some View {
         keysList
@@ -34,6 +220,11 @@ struct KeyListView: View {
             }
             .sheet(isPresented: $showImport, onDismiss: reload) {
                 KeyImportView()
+            }
+            .sheet(item: $installingKey) { key in
+                SSHKeyInstallerSheet(key: key)
+                    .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                    .tint(theme.accentColor)
             }
             .sheet(isPresented: $showingPaywall) {
                 ProPaywallView()
@@ -98,11 +289,21 @@ struct KeyListView: View {
 
     private var keysList: some View {
         List {
-            ForEach(keys) { key in
-                keyListRow(for: key)
+            if !keys.isEmpty {
+                Section {
+                    ForEach(Array(keys.enumerated()), id: \.element.id) { index, key in
+                        keyListRow(
+                            for: key,
+                            position: KeyGroupedRowPosition.forIndex(index, count: keys.count)
+                        )
+                    }
+                }
+                .listSectionSeparator(.hidden)
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .overlay {
             if keys.isEmpty {
                 ContentUnavailableView {
@@ -119,40 +320,72 @@ struct KeyListView: View {
         }
         .navigationTitle("Keys")
         .toolbar {
+            keysToolbarContent
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var keysToolbarContent: some ToolbarContent {
+        if #available(iOS 26.0, macCatalyst 26.0, *) {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu("Add", systemImage: "plus") {
-                    Button("Generate Key", systemImage: "plus.circle") { showGenerate = true }
-                    Button("Import Key", systemImage: "square.and.arrow.down") { showImport = true }
-                }
+                addKeyMenuButton
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                addKeyMenuButton
             }
         }
     }
 
-    private func keyListRow(for key: StoredKey) -> some View {
+    private var addKeyMenuButton: some View {
+        let fillColor: Color = palette.isDark
+            ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
+            : Color(uiColor: .secondarySystemGroupedBackground)
+        let borderColor: Color = palette.isDark
+            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+            : palette.borderSubtle
+
+        return Menu {
+            Button("Generate Key", systemImage: "plus.circle") { showGenerate = true }
+            Button("Import Key", systemImage: "square.and.arrow.down") { showImport = true }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(titleColor)
+                .frame(width: 34, height: 34)
+                .background(fillColor, in: Circle())
+                .overlay(
+                    Circle()
+                        .strokeBorder(borderColor, lineWidth: 1)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Add")
+    }
+
+    private func keyListRow(
+        for key: StoredKey,
+        position: KeyGroupedRowPosition
+    ) -> some View {
         keyRow(for: key)
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .padding(.vertical, 9)
+            .frame(minHeight: 58)
+            .background(
+                KeyGroupedRowBackground(
+                    position: position,
+                    theme: theme,
+                    dividerLeadingInset: 62
+                )
+            )
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
             .contextMenu {
-                if !key.publicKey.isEmpty {
-                    Button("Copy public key", systemImage: "doc.on.doc") {
-                        copyPublicKey(for: key)
-                    }
-                    ShareLink(item: key.publicKey) {
-                        Label("Share public key", systemImage: "square.and.arrow.up")
-                    }
-                    if authState.hasDigitalOceanToken {
-                        Button("Push to DigitalOcean", systemImage: "icloud.and.arrow.up") {
-                            pushKeyToDigitalOcean(key)
-                        }
-                        .disabled(pushingKeyID != nil)
-                    }
-                }
-                if keysWithSavedPassphrase.contains(key.id) {
-                    Button("Clear saved passphrase", systemImage: "key.slash", role: .destructive) {
-                        confirmClearPassphrase = key
-                    }
-                }
-                Button("Delete", systemImage: "trash", role: .destructive) {
-                    confirmDelete = key
-                }
+                keyOverflowMenuItems(for: key)
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button(role: .destructive) {
@@ -178,129 +411,131 @@ struct KeyListView: View {
         return "Delete \"\(key.name)\"?"
     }
 
+    private func iCloudSyncBinding(for key: StoredKey) -> Binding<Bool> {
+        Binding(
+            get: { key.syncsViaICloud },
+            set: { on in
+                if on {
+                    setSync(true, key)
+                } else {
+                    confirmOff = key
+                }
+            }
+        )
+    }
+
     private func keyRow(for key: StoredKey) -> some View {
         let isCopied = copiedKeyID == key.id
         let isSecureEnclave = key.type == .secureEnclaveP256
-        let keyTypeLabel = isSecureEnclave ? "Secure Enclave P-256" : key.type.rawValue
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                ProSquircleIcon(
-                    symbolName: isSecureEnclave ? "cpu" : "key.fill",
-                    tint: isSecureEnclave ? palette.healthy : palette.accent,
-                    size: .row,
-                    theme: theme
-                )
+        return HStack(spacing: 12) {
+            ProSquircleIcon(
+                symbolName: isSecureEnclave ? "cpu" : "key.fill",
+                tint: isSecureEnclave ? palette.healthy : palette.proBrandAmber,
+                size: .row,
+                theme: theme
+            )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(key.name)
-                            .font(.headline)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-
-                        if key.isEncrypted {
-                            Image(systemName: "lock.rectangle.fill")
-                                .foregroundStyle(.secondary)
-                                .accessibilityLabel("Passphrase-protected")
-                        }
-                    }
-
-                    Text(keyTypeLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(key.name)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(titleColor)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+
+                    if key.isEncrypted {
+                        Image(systemName: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(subtitleColor)
+                            .accessibilityLabel("Passphrase-protected")
+                    }
                 }
 
-                Spacer(minLength: 8)
+                Text(Self.rowSubtitle(for: key))
+                    .font(.caption)
+                    .foregroundStyle(subtitleColor)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+            }
 
+            Spacer(minLength: 8)
+
+            HStack(spacing: 2) {
                 if pushingKeyID == key.id {
                     ProgressView()
                         .controlSize(.small)
+                        .padding(.trailing, 4)
+                }
+
+                if !key.publicKey.isEmpty {
+                    Button {
+                        copyPublicKey(for: key)
+                    } label: {
+                        Image(systemName: isCopied ? "checkmark.circle.fill" : "doc.on.doc")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(isCopied ? palette.healthy : subtitleColor)
+                            .contentTransition(.symbolEffect(.replace))
+                            .frame(width: 34, height: 34)
+                            .frame(minWidth: 38, minHeight: ProDesign.Layout.minTapTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(
+                        isCopied ? "Copied public key for \(key.name)" : "Copy public key for \(key.name)"
+                    )
                 }
 
                 Menu {
-                    if !key.publicKey.isEmpty {
-                        Button("Copy public key", systemImage: "doc.on.doc") {
-                            copyPublicKey(for: key)
-                        }
-                        ShareLink(item: key.publicKey) {
-                            Label("Share public key", systemImage: "square.and.arrow.up")
-                        }
-                        if authState.hasDigitalOceanToken {
-                            Button("Push to DigitalOcean", systemImage: "icloud.and.arrow.up") {
-                                pushKeyToDigitalOcean(key)
-                            }
-                            .disabled(pushingKeyID != nil)
-                        }
-                    }
-                    if keysWithSavedPassphrase.contains(key.id) {
-                        Button("Clear saved passphrase", systemImage: "key.slash", role: .destructive) {
-                            confirmClearPassphrase = key
-                        }
-                    }
-                    Divider()
-                    Button("Delete Key", systemImage: "trash", role: .destructive) {
-                        confirmDelete = key
-                    }
+                    keyOverflowMenuItems(for: key)
                 } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .minTapTarget()
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ellipsisColor)
+                        .frame(width: 32, height: 32)
+                        .frame(minWidth: 38, minHeight: ProDesign.Layout.minTapTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Actions for \(key.name)")
             }
-
-            if !key.publicKey.isEmpty {
-                Group {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        VStack(alignment: .leading, spacing: 8) {
-                            keyActionButtons(for: key, isCopied: isCopied)
-                        }
-                    } else {
-                        HStack(spacing: 10) {
-                            keyActionButtons(for: key, isCopied: isCopied)
-                        }
-                    }
-                }
-                .font(.footnote)
-            }
-
-            if isSecureEnclave {
-                Label("This device only", systemImage: "iphone")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            } else {
-                Toggle("Sync via iCloud Keychain", isOn: Binding(
-                    get: { key.syncsViaICloud },
-                    set: { on in if on { setSync(true, key) } else { confirmOff = key } }
-                ))
-                .font(.footnote)
-            }
         }
-        .padding(.vertical, 2)
     }
 
     @ViewBuilder
-    private func keyActionButtons(for key: StoredKey, isCopied: Bool) -> some View {
-        Button {
-            copyPublicKey(for: key)
-        } label: {
-            Label(
-                isCopied ? "Copied" : "Copy public key",
-                systemImage: isCopied ? "checkmark" : "doc.on.doc"
-            )
-            .foregroundStyle(isCopied ? palette.healthy : palette.accent)
+    private func keyOverflowMenuItems(for key: StoredKey) -> some View {
+        if !key.publicKey.isEmpty {
+            Button("Install on Host…", systemImage: "server.rack") {
+                installingKey = key
+            }
+            Button("Copy Public Key", systemImage: "doc.on.doc") {
+                copyPublicKey(for: key)
+            }
+            ShareLink(item: key.publicKey) {
+                Label("Share Public Key", systemImage: "square.and.arrow.up")
+            }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
 
-        ShareLink(item: key.publicKey) {
-            Label("Share", systemImage: "square.and.arrow.up")
+        if key.type != .secureEnclaveP256 {
+            Toggle("Sync via iCloud Keychain", systemImage: "icloud", isOn: iCloudSyncBinding(for: key))
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+
+        if !key.publicKey.isEmpty && authState.hasDigitalOceanToken {
+            Button("Push to DigitalOcean", systemImage: "icloud.and.arrow.up") {
+                pushKeyToDigitalOcean(key)
+            }
+            .disabled(pushingKeyID != nil)
+        }
+
+        if keysWithSavedPassphrase.contains(key.id) {
+            Button("Clear Saved Passphrase", systemImage: "key.slash", role: .destructive) {
+                confirmClearPassphrase = key
+            }
+        }
+
+        Divider()
+
+        Button("Delete Key", systemImage: "trash", role: .destructive) {
+            confirmDelete = key
+        }
     }
 
     private func deleteWarningMessage(for key: StoredKey) -> String {

@@ -18,6 +18,67 @@ struct ProPaywallView: View {
         }
     }
 
+    enum FeatureTint: Sendable, Equatable {
+        case amber
+        case purple
+        case blue
+        case healthy
+        case running
+    }
+
+    struct FeatureDescriptor: Identifiable, Sendable, Equatable {
+        let id: String
+        let icon: String
+        let tint: FeatureTint
+        let title: String
+        let subtitle: String
+    }
+
+    nonisolated static let featureDescriptors: [FeatureDescriptor] = [
+        FeatureDescriptor(
+            id: "parallel-agents",
+            icon: "sparkles",
+            tint: .amber,
+            title: "Parallel AI Agent Cockpit",
+            subtitle: "Run Claude Code, Antigravity & Codex in tmux and isolated Git worktrees with voice dictation & interactive agent questions."
+        ),
+        FeatureDescriptor(
+            id: "github-pr-diffs",
+            icon: "arrow.triangle.pull",
+            tint: .purple,
+            title: "1-Tap GitHub PR Creation & Diffs",
+            subtitle: "Inspect unified Git diffs and workspace artifacts, open GitHub PRs in one tap, and preview live -L dev servers."
+        ),
+        FeatureDescriptor(
+            id: "vnc-desktop",
+            icon: "display",
+            tint: .amber,
+            title: "VNC Remote Desktop",
+            subtitle: "Connect directly or over SSH tunnels with automatic display matching and precision trackpad gestures."
+        ),
+        FeatureDescriptor(
+            id: "sftp-port-forwards",
+            icon: "folder.fill",
+            tint: .blue,
+            title: "SFTP & Local Port Forwarding",
+            subtitle: "Stream remote file transfers, preview code and logs, and auto-start localhost -L tunnels with 1-tap Safari open."
+        ),
+        FeatureDescriptor(
+            id: "cloud-infra",
+            icon: "cloud.fill",
+            tint: .running,
+            title: "DigitalOcean & Cloudflare",
+            subtitle: "Manage Droplets, 1-tap SSH, host sync, DNS records, and Zero Trust Tunnels."
+        ),
+        FeatureDescriptor(
+            id: "universal-apple",
+            icon: "laptopcomputer.and.iphone",
+            tint: .healthy,
+            title: "Universal on iPhone, iPad & Mac",
+            subtitle: "One Pro unlock covers iPhone, iPad, and Mac with adaptive multi-pane workspaces and hardware keyboard shortcuts."
+        ),
+    ]
+
     @Environment(ProStore.self) private var proStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -94,7 +155,7 @@ struct ProPaywallView: View {
                     frostedBottomDock
                 }
             }
-            .background(theme.backgroundColor.ignoresSafeArea())
+            .background(palette.surfaceCanvas.ignoresSafeArea())
             .navigationTitle("AmberTTY Pro")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -168,50 +229,29 @@ struct ProPaywallView: View {
         }
     }
 
+    private func resolvedFeatureTint(_ tint: FeatureTint) -> Color {
+        switch tint {
+        case .amber: palette.proBrandAmber
+        case .purple: .purple
+        case .blue: .blue
+        case .healthy: palette.healthy
+        case .running: palette.running
+        }
+    }
+
     private var featuresCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            featureRow(
-                icon: "sparkles",
-                tint: palette.proBrandAmber,
-                title: "AI Agent Sessions",
-                subtitle: "Run Claude Code, Antigravity & Codex in tmux with diffs, previews & alerts."
-            )
-
-            Divider()
-
-            featureRow(
-                icon: "folder.fill",
-                tint: .blue,
-                title: "SFTP File Browser",
-                subtitle: "Browse directories, preview code and logs, and transfer or manage remote files."
-            )
-
-            Divider()
-
-            featureRow(
-                icon: "arrow.left.arrow.right",
-                tint: palette.healthy,
-                title: "Local Port Forwarding",
-                subtitle: "Create -L tunnels to localhost with auto-start rules and 1-tap Open in Safari."
-            )
-
-            Divider()
-
-            featureRow(
-                icon: "display",
-                tint: palette.proBrandAmber,
-                title: "VNC over SSH",
-                subtitle: "View and control remote desktops over encrypted post-quantum SSH tunnels."
-            )
-
-            Divider()
-
-            featureRow(
-                icon: "cloud.fill",
-                tint: palette.running,
-                title: "DigitalOcean & Cloudflare",
-                subtitle: "Manage Droplets, 1-tap SSH, host sync, DNS records, and Zero Trust Tunnels."
-            )
+            ForEach(Array(Self.featureDescriptors.enumerated()), id: \.element.id) { index, item in
+                if index > 0 {
+                    Divider()
+                }
+                featureRow(
+                    icon: item.icon,
+                    tint: resolvedFeatureTint(item.tint),
+                    title: item.title,
+                    subtitle: item.subtitle
+                )
+            }
         }
         .padding(16)
         .proSurfaceCard(theme: theme)
@@ -272,7 +312,7 @@ struct ProPaywallView: View {
             .background {
                 ZStack {
                     Rectangle().fill(.ultraThinMaterial)
-                    theme.backgroundColor.opacity(0.72)
+                    palette.surfaceCanvas.opacity(0.76)
                 }
                 .ignoresSafeArea(edges: .bottom)
             }
@@ -595,9 +635,9 @@ struct ProPaywallView: View {
 
     nonisolated static func heroSubtitle(isTrialEligible: Bool) -> String {
         if isTrialEligible {
-            return "Start with a 7-day free trial or unlock lifetime access. Core SSH terminal, keys, snippets, and iCloud sync stay free forever."
+            return "Start with a 7-day free trial or unlock lifetime access across iPhone, iPad & Mac. Core SSH terminal, keys, snippets, and iCloud sync stay free forever."
         }
-        return "Choose an annual subscription or one-time lifetime unlock. Core SSH terminal, keys, snippets, and iCloud sync stay free forever."
+        return "Choose an annual subscription or one-time lifetime unlock across iPhone, iPad & Mac. Core SSH terminal, keys, snippets, and iCloud sync stay free forever."
     }
 
     nonisolated static func annualSubtitle(annualPrice: String, isTrialEligible: Bool) -> String {

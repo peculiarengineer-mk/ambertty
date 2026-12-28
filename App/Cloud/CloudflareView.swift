@@ -21,6 +21,9 @@ struct CloudflareView: View {
     private var authState: CloudAuthState { CloudAuthState.shared }
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     @State private var tokenInput = ""
     @State private var isConnectingToken = false
@@ -54,6 +57,7 @@ struct CloudflareView: View {
                 )
             }
         }
+        .background(palette.surfaceCanvas)
         .task(id: authState.hasCloudflareToken) {
             if authState.hasCloudflareToken {
                 await loadResources(showSpinner: zones.isEmpty && tunnels.isEmpty)
@@ -85,6 +89,7 @@ struct CloudflareView: View {
                     }
                 }
             }
+            .listRowBackground(listRowFill)
 
             Section("Zero Trust Tunnels") {
                 if let tunnelsError {
@@ -103,8 +108,11 @@ struct CloudflareView: View {
                     }
                 }
             }
+            .listRowBackground(listRowFill)
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .refreshable {
             await loadResources(showSpinner: false)
         }
@@ -342,6 +350,10 @@ struct CloudflareDNSRecordsView: View {
     @State private var confirmingDelete: CFDNSRecord?
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     private var filteredRecords: [CFDNSRecord] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -368,26 +380,34 @@ struct CloudflareDNSRecordsView: View {
                         .controlSize(.small)
                     }
                 }
+                .listRowBackground(listRowFill)
             }
 
-            ForEach(filteredRecords) { record in
-                Button {
-                    AppHaptics.impact(.light)
-                    editorTarget = .edit(record)
-                } label: {
-                    recordRow(record)
-                }
-                .buttonStyle(.plain)
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    Button(role: .destructive) {
-                        confirmingDelete = record
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+            if !filteredRecords.isEmpty {
+                Section {
+                    ForEach(filteredRecords) { record in
+                        Button {
+                            AppHaptics.impact(.light)
+                            editorTarget = .edit(record)
+                        } label: {
+                            recordRow(record)
+                        }
+                        .buttonStyle(.plain)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                confirmingDelete = record
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
                     }
                 }
+                .listRowBackground(listRowFill)
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .searchable(text: $search, prompt: "Filter by name, type, or content")
         .navigationTitle(zone.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -540,6 +560,10 @@ struct DNSRecordEditorSheet: View {
     @State private var showingTargetPicker = false
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     private var availableTypes: [String] {
         if let existing, !Self.baseTypes.contains(existing.type) {
@@ -584,6 +608,7 @@ struct DNSRecordEditorSheet: View {
                         Label("Pick from Hosts / Droplets", systemImage: "server.rack")
                     }
                 }
+                .listRowBackground(listRowFill)
 
                 if supportsProxy {
                     Section {
@@ -591,6 +616,7 @@ struct DNSRecordEditorSheet: View {
                     } footer: {
                         Text("Disable proxy (DNS-only) for direct SSH connections to your server IP.")
                     }
+                    .listRowBackground(listRowFill)
                 }
 
                 if let errorMessage {
@@ -599,8 +625,11 @@ struct DNSRecordEditorSheet: View {
                             .font(.footnote)
                             .foregroundStyle(.red)
                     }
+                    .listRowBackground(listRowFill)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(palette.surfaceCanvas)
             .navigationTitle(existing == nil ? "New DNS Record" : "Edit DNS Record")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -691,8 +720,14 @@ private struct DNSTargetPickerSheet: View {
     let onSelect: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @Query(sort: \Host.label) private var savedHosts: [Host]
     private var authState: CloudAuthState { CloudAuthState.shared }
+    private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     @State private var droplets: [DODroplet] = []
     @State private var isLoadingDroplets = false
@@ -752,6 +787,7 @@ private struct DNSTargetPickerSheet: View {
                             }
                         }
                     }
+                    .listRowBackground(listRowFill)
                 }
 
                 Section("Saved Hosts") {
@@ -783,8 +819,11 @@ private struct DNSTargetPickerSheet: View {
                         }
                     }
                 }
+                .listRowBackground(listRowFill)
             }
             .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(palette.surfaceCanvas)
             .navigationTitle("Pick Target")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -815,6 +854,7 @@ struct QuickCloudflareDNSSheet: View {
     let onCreated: (CFDNSRecord) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
     @State private var zones: [CFZone] = []
     @State private var selectedZoneID = ""
@@ -823,6 +863,12 @@ struct QuickCloudflareDNSSheet: View {
     @State private var isLoading = true
     @State private var isSaving = false
     @State private var errorMessage: String?
+
+    private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     private var selectedZone: CFZone? {
         zones.first(where: { $0.id == selectedZoneID })
@@ -840,12 +886,14 @@ struct QuickCloudflareDNSSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .listRowBackground(listRowFill)
                 } else if zones.isEmpty {
                     Section {
                         Text(errorMessage ?? "No Cloudflare DNS zones found.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    .listRowBackground(listRowFill)
                 } else {
                     Section("A Record") {
                         Picker("Zone", selection: $selectedZoneID) {
@@ -878,6 +926,7 @@ struct QuickCloudflareDNSSheet: View {
 
                         Toggle("Proxy through Cloudflare", isOn: $proxied)
                     }
+                    .listRowBackground(listRowFill)
                 }
 
                 if let errorMessage, !zones.isEmpty {
@@ -886,8 +935,11 @@ struct QuickCloudflareDNSSheet: View {
                             .font(.footnote)
                             .foregroundStyle(.red)
                     }
+                    .listRowBackground(listRowFill)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(palette.surfaceCanvas)
             .navigationTitle("Point Cloudflare DNS")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -979,6 +1031,9 @@ struct CloudflareTunnelDetailView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     var body: some View {
         let connectorText = tunnel.connectionCount == 1 ? "1 connector" : "\(tunnel.connectionCount) connectors"
@@ -998,6 +1053,7 @@ struct CloudflareTunnelDetailView: View {
                 }
                 .padding(.vertical, 2)
             }
+            .listRowBackground(listRowFill)
 
             Section("Exposed Ingress") {
                 if let loadError {
@@ -1021,8 +1077,11 @@ struct CloudflareTunnelDetailView: View {
                     }
                 }
             }
+            .listRowBackground(listRowFill)
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .overlay {
             if isLoading && rules.isEmpty {
                 ProgressView("Loading Tunnel Ingress…")

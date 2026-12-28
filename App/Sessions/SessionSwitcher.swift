@@ -65,6 +65,16 @@ struct SessionSwitcher: View {
                                     .minTapTarget()
                             }
                         }
+
+                        Button(role: .destructive) {
+                            requestClose(live)
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .minTapTarget()
+                        }
+                        .accessibilityLabel("Close \(live.title)")
                     }
                     .buttonStyle(.borderless)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -82,21 +92,24 @@ struct SessionSwitcher: View {
             .navigationTitle("Sessions")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
-            .confirmationDialog(
+            .alert(
                 "Close active session?",
                 isPresented: Binding(get: { closingSession != nil }, set: { if !$0 { closingSession = nil } }),
-                titleVisibility: .visible,
                 presenting: closingSession
             ) { live in
                 if live.ephemeralHost != nil {
-                    Button("Save Host", systemImage: "bookmark.badge.plus") {
+                    Button("Save Host") {
                         manager.saveEphemeralHost(for: live.id, in: modelContext)
                     }
                 }
                 Button("Close Session", role: .destructive) {
                     AppHaptics.impact(.light)
                     closingSession = nil
+                    live.controller.dismissKeyboard()
                     manager.close(live.id)
+                    if manager.sessions.isEmpty {
+                        dismiss()
+                    }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { live in
@@ -106,12 +119,16 @@ struct SessionSwitcher: View {
     }
 
     private func requestClose(_ live: LiveSession) {
+        live.controller.dismissKeyboard()
         if live.connectionStatus == .connected {
             AppHaptics.impact(.light)
             closingSession = live
         } else {
             AppHaptics.impact(.light)
             manager.close(live.id)
+            if manager.sessions.isEmpty {
+                dismiss()
+            }
         }
     }
 }

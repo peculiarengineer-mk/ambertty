@@ -1,5 +1,6 @@
 import SwiftUI
 import TermUI
+import UIKit
 
 /// Unified Apple Pro Instrument design system tokens, icons, cards, and adaptive layouts.
 enum ProDesign {
@@ -13,6 +14,7 @@ enum ProDesign {
         let critical: Color
         let running: Color
         let neutral: Color
+        let surfaceCanvas: Color
         let cardFill: Color
         let inputFill: Color
         let borderSubtle: Color
@@ -38,11 +40,20 @@ enum ProDesign {
                 ? Color(red: 0x64 / 255.0, green: 0xD2 / 255.0, blue: 0xFF / 255.0)
                 : Color(red: 0x00 / 255.0, green: 0x71 / 255.0, blue: 0xA4 / 255.0)
             self.neutral = Color(red: 0x8E / 255.0, green: 0x8E / 255.0, blue: 0x93 / 255.0)
-            self.cardFill = dark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
+            self.surfaceCanvas = dark
+                ? Color(red: 0x0C / 255.0, green: 0x0E / 255.0, blue: 0x11 / 255.0)
+                : Color(uiColor: .systemGroupedBackground)
+            self.cardFill = dark
+                ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
+                : Color.black.opacity(0.04)
             self.inputFill = dark ? Color.white.opacity(0.07) : Color.black.opacity(0.05)
-            self.borderSubtle = dark ? Color.white.opacity(0.12) : Color.black.opacity(0.10)
+            self.borderSubtle = dark
+                ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+                : Color.black.opacity(0.10)
             self.borderFocus = theme.accentColor.opacity(0.75)
-            self.hairline = dark ? Color.white.opacity(0.12) : Color.black.opacity(0.12)
+            self.hairline = dark
+                ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+                : Color.black.opacity(0.12)
         }
 
         var proBrandAmberButtonInk: Color {

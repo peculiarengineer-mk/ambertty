@@ -29,7 +29,7 @@ struct ConnectionStatusDot: View {
     }
 }
 
-/// Floating frosted-glass pill docked above the tab bar when viewing Hosts/Keys/Settings with open or resumable sessions.
+/// Floating machined-graphite card docked above the tab bar when viewing Hosts/Keys/Settings with open or resumable sessions.
 struct ActiveSessionPill: View {
     enum Mode {
         case live(
@@ -128,19 +128,19 @@ struct ActiveSessionPill: View {
         }
     }
 
-    private var strokeGradient: LinearGradient {
+    private var cardBackground: Color {
+        isDark
+            ? Color(red: 19 / 255, green: 22 / 255, blue: 27 / 255)
+            : Color(uiColor: .secondarySystemGroupedBackground)
+    }
+
+    private var borderColor: Color {
         if needsApproval {
-            let amber = AgentVisuals.appleProAmber.opacity(isDark ? 0.65 : 0.72)
-            return LinearGradient(colors: [amber, amber.opacity(0.45)], startPoint: .top, endPoint: .bottom)
+            return AgentVisuals.appleProAmber.opacity(isDark ? 0.65 : 0.72)
         }
-        return LinearGradient(
-            colors: [
-                Color.white.opacity(isDark ? 0.24 : 0.65),
-                Color.white.opacity(isDark ? 0.06 : 0.18),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        return isDark
+            ? Color(red: 36 / 255, green: 41 / 255, blue: 51 / 255)
+            : Color.black.opacity(0.10)
     }
 
     var body: some View {
@@ -174,9 +174,9 @@ struct ActiveSessionPill: View {
 
             trailingActionButton
         }
-        .background(.ultraThinMaterial, in: shape)
-        .overlay(shape.strokeBorder(strokeGradient, lineWidth: needsApproval ? 1 : 0.5))
-        .shadow(color: Color.black.opacity(isDark ? 0.42 : 0.14), radius: 14, x: 0, y: 6)
+        .background(cardBackground, in: shape)
+        .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+        .shadow(color: Color.black.opacity(isDark ? 0.48 : 0.12), radius: 12, x: 0, y: 5)
     }
 
     @ViewBuilder
@@ -250,12 +250,12 @@ struct ActiveSessionPill: View {
         case .live(_, _, _, let totalCount, let showSwitcher, let onSwitch):
             if showSwitcher {
                 Button(action: onSwitch) {
-                    Image(systemName: "square.on.square")
+                    Image(systemName: "square.grid.2x2")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                         .minTapTarget()
                         .background(
-                            Color.primary.opacity(isDark ? 0.08 : 0.06),
+                            Color.primary.opacity(isDark ? 0.06 : 0.05),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                 }
@@ -343,6 +343,7 @@ struct SessionTabsView<HostList: View>: View {
     @State private var closingTab: LiveSession?
     @State private var splitState = SplitPaneState()
     @State private var splitPickerRequest: SplitPickerRequest?
+    @State private var findTriggerBySessionID: [UUID: UInt64] = [:]
 
     private struct SecurityInspection: Identifiable {
         let id: UUID
@@ -595,6 +596,7 @@ struct SessionTabsView<HostList: View>: View {
                 } else {
                     TerminalPane(
                         live: live,
+                        findTriggerSequence: findTriggerBySessionID[live.id, default: 0],
                         onOpenGitDiff: { openGitDiffShortcut() },
                         onOpenDevPreview: { openDevServerPreviewShortcut() }
                     )
@@ -631,6 +633,9 @@ struct SessionTabsView<HostList: View>: View {
             }
         }
         .background { keyboardShortcutsLayer }
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        .toolbar(isTerminalActive && horizontalSizeClass == .compact ? .hidden : .visible, for: .tabBar)
+        #endif
     }
 
     private func withSplitAndSelectionLifecycle<Content: View>(_ content: Content) -> some View {
@@ -744,14 +749,13 @@ struct SessionTabsView<HostList: View>: View {
                 .tint(theme.accentColor)
             }
             .sessionToolSheets(item: $activeToolSheet, theme: theme)
-            .confirmationDialog(
+            .alert(
                 "Close active session?",
                 isPresented: Binding(get: { closingTab != nil }, set: { if !$0 { closingTab = nil } }),
-                titleVisibility: .visible,
                 presenting: closingTab
             ) { live in
                 if live.ephemeralHost != nil {
-                    Button("Save Host", systemImage: "bookmark.badge.plus") {
+                    Button("Save Host") {
                         manager.saveEphemeralHost(for: live.id, in: modelContext)
                     }
                 }
@@ -764,7 +768,196 @@ struct SessionTabsView<HostList: View>: View {
             }
     }
 
+    @ViewBuilder
     private var tabBar: some View {
+        if horizontalSizeClass == .compact {
+            compactHeaderBar
+        } else {
+            regularTabBar
+        }
+    }
+
+    private var compactHeaderBar: some View {
+        let pillFill = theme.isDark
+            ? Color(red: 19 / 255, green: 22 / 255, blue: 27 / 255)
+            : Color.black.opacity(0.05)
+        let pillBorder = theme.isDark
+            ? Color(red: 36 / 255, green: 41 / 255, blue: 51 / 255)
+            : Color.black.opacity(0.10)
+        let totalSessions = max(1, manager.sessions.count + pendingConnections.count)
+
+        return VStack(spacing: 0) {
+            ZStack {
+                compactTitleStack
+                    .padding(.leading, 56)
+                    .padding(.trailing, 114)
+
+                HStack(spacing: 8) {
+                    Button {
+                        AppHaptics.impact(.light)
+                        selection = nil
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(theme.foregroundColor)
+                            .frame(width: 34, height: 34)
+                            .background(pillFill, in: Circle())
+                            .overlay(Circle().strokeBorder(pillBorder, lineWidth: 1))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back to Workspace")
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 8) {
+                        Button {
+                            AppHaptics.impact(.light)
+                            switching = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "rectangle.on.rectangle")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("\(totalSessions)")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                            }
+                            .foregroundStyle(theme.foregroundColor)
+                            .padding(.horizontal, 11)
+                            .frame(height: 34)
+                            .background(pillFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 1))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Sessions, \(totalSessions) open")
+
+                        if let activeLive = focusedLive {
+                            SessionToolsMenu(
+                                live: activeLive,
+                                isProUnlocked: proStore.isProUnlocked,
+                                foregroundColor: theme.foregroundColor,
+                                compactCircularStyle: true,
+                                isDark: theme.isDark,
+                                onFindInScrollback: {
+                                    triggerFindInScrollback(for: activeLive)
+                                },
+                                onCloseSession: {
+                                    requestCloseLive(activeLive)
+                                }
+                            ) { tool in
+                                activeToolSheet = tool
+                            }
+                        } else if let pending = selectedPending {
+                            Button {
+                                AppHaptics.impact(.light)
+                                cancelPending(pending.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(theme.foregroundColor)
+                                    .frame(width: 34, height: 34)
+                                    .background(pillFill, in: Circle())
+                                    .overlay(Circle().strokeBorder(pillBorder, lineWidth: 1))
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Cancel Connection")
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            .frame(minHeight: 48)
+
+            if !theme.isDark {
+                Rectangle()
+                    .fill(Color.black.opacity(0.08))
+                    .frame(height: 0.5)
+            }
+        }
+        .background(
+            (theme.isDark ? Color(red: 12 / 255, green: 14 / 255, blue: 17 / 255) : theme.backgroundColor)
+                .ignoresSafeArea(.container, edges: .top)
+        )
+    }
+
+    @ViewBuilder
+    private var compactTitleStack: some View {
+        if let live = selectedLive {
+            let subtitle = compactSubtitle(for: live)
+            VStack(spacing: 2) {
+                Text(live.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.foregroundColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                HStack(spacing: 5) {
+                    ConnectionStatusDot(
+                        status: live.connectionStatus,
+                        size: 6,
+                        glow: live.connectionStatus == .connected
+                    )
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(theme.secondaryForegroundColor)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(live.title)
+            .accessibilityValue("\(live.connectionStatus.accessibilityLabel), \(subtitle)")
+        } else if let pending = selectedPending {
+            let title = pending.model.title.isEmpty ? pending.title : pending.model.title
+            let status = pendingStatus(for: pending.model.phase)
+            let subtitle = status == .disconnected
+                ? "\(pending.host.hostname) · error"
+                : "\(pending.host.hostname) · connecting"
+            VStack(spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.foregroundColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                HStack(spacing: 5) {
+                    ConnectionStatusDot(status: status, size: 6)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(theme.secondaryForegroundColor)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(title)
+            .accessibilityValue(subtitle)
+        }
+    }
+
+    private func compactSubtitle(for live: LiveSession) -> String {
+        if let workingDir = live.aiAgentContext?.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines),
+           !workingDir.isEmpty {
+            return "\(workingDir) · \(live.isTmuxBacked ? "tmux" : "ssh")"
+        }
+        if let host = hosts.first(where: { $0.id == live.hostID }) ?? live.ephemeralHost {
+            let hostName = host.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let userName = host.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !userName.isEmpty && !hostName.isEmpty {
+                return "\(userName)@\(hostName) · ssh"
+            }
+            if !hostName.isEmpty {
+                return "\(hostName) · ssh"
+            }
+        }
+        return "ssh"
+    }
+
+    private var regularTabBar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 if tabEntries.isEmpty {
@@ -804,7 +997,13 @@ struct SessionTabsView<HostList: View>: View {
                         SessionToolsMenu(
                             live: activeLive,
                             isProUnlocked: proStore.isProUnlocked,
-                            foregroundColor: theme.foregroundColor
+                            foregroundColor: theme.foregroundColor,
+                            onFindInScrollback: {
+                                triggerFindInScrollback(for: activeLive)
+                            },
+                            onCloseSession: {
+                                requestCloseLive(activeLive)
+                            }
                         ) { tool in
                             activeToolSheet = tool
                         }
@@ -835,45 +1034,44 @@ struct SessionTabsView<HostList: View>: View {
                         }
                     }
 
+                    Button {
+                        AppHaptics.impact(.light)
+                        switching = true
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(theme.foregroundColor)
+                            .minTapTarget()
+                    }
+                    .accessibilityLabel("Sessions")
+
                     if !tabEntries.isEmpty && selection != nil {
                         Button {
                             AppHaptics.impact(.light)
                             selection = nil
                         } label: {
-                            Image(systemName: "chevron.down")
+                            Image(systemName: "chevron.left")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(theme.foregroundColor)
                                 .minTapTarget()
                         }
                         .accessibilityLabel("Back to Workspace")
                     }
-
-                    Button {
-                        AppHaptics.impact(.light)
-                        switching = true
-                    } label: {
-                        Image(systemName: "square.on.square")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(theme.foregroundColor)
-                            .minTapTarget()
-                    }
-                    .accessibilityLabel("Sessions")
                 }
                 .padding(.trailing, 4)
             }
             .padding(.vertical, 4)
 
-            Rectangle()
-                .fill(theme.isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.12))
-                .frame(height: 0.5)
-        }
-        .background {
-            ZStack {
-                theme.backgroundColor.opacity(0.82)
-                Rectangle().fill(.ultraThinMaterial)
+            if !theme.isDark {
+                Rectangle()
+                    .fill(Color.black.opacity(0.12))
+                    .frame(height: 0.5)
             }
-            .ignoresSafeArea(.container, edges: .top)
         }
+        .background(
+            (theme.isDark ? Color(red: 12 / 255, green: 14 / 255, blue: 17 / 255) : theme.backgroundColor)
+                .ignoresSafeArea(.container, edges: .top)
+        )
     }
 
     private func liveTabChip(for live: LiveSession) -> some View {
@@ -1038,20 +1236,31 @@ struct SessionTabsView<HostList: View>: View {
 
     private func tabChipBackground(isFocused: Bool, isSplitMember: Bool) -> Color {
         if isFocused {
-            return theme.accentColor.opacity(theme.isDark ? 0.24 : 0.18)
+            return theme.isDark
+                ? Color(red: 19 / 255, green: 22 / 255, blue: 27 / 255)
+                : theme.accentColor.opacity(0.18)
         }
         if isSplitMember {
-            return theme.foregroundColor.opacity(theme.isDark ? 0.12 : 0.08)
+            return theme.isDark
+                ? Color(red: 19 / 255, green: 22 / 255, blue: 27 / 255).opacity(0.65)
+                : theme.foregroundColor.opacity(0.08)
         }
-        return theme.foregroundColor.opacity(theme.isDark ? 0.08 : 0.06)
+        return theme.isDark ? Color.white.opacity(0.04) : theme.foregroundColor.opacity(0.06)
     }
 
     private func tabChipStrokeColor(isFocused: Bool, isSplitMember: Bool) -> Color {
         if isFocused {
-            return theme.accentColor.opacity(isSplitVisible ? 0.65 : 0.45)
+            if isSplitVisible {
+                return theme.accentColor.opacity(0.65)
+            }
+            return theme.isDark
+                ? Color(red: 36 / 255, green: 41 / 255, blue: 51 / 255)
+                : theme.accentColor.opacity(0.45)
         }
         if isSplitMember {
-            return theme.accentColor.opacity(0.26)
+            return theme.isDark
+                ? Color(red: 36 / 255, green: 41 / 255, blue: 51 / 255).opacity(0.6)
+                : theme.accentColor.opacity(0.26)
         }
         return .clear
     }
@@ -1160,6 +1369,7 @@ struct SessionTabsView<HostList: View>: View {
     }
 
     private func requestCloseLive(_ live: LiveSession) {
+        live.controller.dismissKeyboard()
         if live.connectionStatus == .connected {
             AppHaptics.impact(.light)
             closingTab = live
@@ -1170,7 +1380,21 @@ struct SessionTabsView<HostList: View>: View {
 
     private func closeLiveSession(_ live: LiveSession) {
         AppHaptics.impact(.light)
+        closingTab = nil
+        live.controller.dismissKeyboard()
+        tabOrder.removeAll { $0 == live.id }
+        if selection == live.id {
+            selection = tabOrder.last
+        }
+        if splitState.secondarySessionID == live.id {
+            splitState.closeSplit()
+        }
+        if lastSelectedID == live.id {
+            lastSelectedID = nil
+        }
         manager.close(live.id)
+        reconcileSplitState()
+        syncModalPresentationState()
         AppReviewPrompter.recordSuccessfulSession()
     }
 
@@ -1424,6 +1648,11 @@ struct SessionTabsView<HostList: View>: View {
         AppHaptics.impact(.light)
     }
 
+    private func triggerFindInScrollback(for target: LiveSession? = nil) {
+        guard let live = target ?? focusedLive else { return }
+        findTriggerBySessionID[live.id, default: 0] &+= 1
+    }
+
     private func openGitDiffShortcut() {
         guard activeToolSheet == nil,
               !switching,
@@ -1573,6 +1802,7 @@ struct SessionTabsView<HostList: View>: View {
                 live: primary,
                 isFocusedPane: isFocused,
                 explicitFocusSequence: splitState.focusSequence,
+                findTriggerSequence: findTriggerBySessionID[primary.id, default: 0],
                 onFocusPane: { focusPane(.primary) },
                 onOpenGitDiff: {
                     focusPane(.primary)
@@ -1602,6 +1832,7 @@ struct SessionTabsView<HostList: View>: View {
                     live: secondary,
                     isFocusedPane: isFocused,
                     explicitFocusSequence: splitState.focusSequence,
+                    findTriggerSequence: findTriggerBySessionID[secondary.id, default: 0],
                     onFocusPane: { focusPane(.secondary) },
                     onOpenGitDiff: {
                         focusPane(.secondary)
@@ -1916,6 +2147,9 @@ struct SessionTabsView<HostList: View>: View {
                     SessionShortcutButton("Reset Font Size", key: "0", modifiers: .command) {
                         resetFontSize()
                     }
+                    SessionShortcutButton("Find in Scrollback", key: "f", modifiers: .command) {
+                        triggerFindInScrollback()
+                    }
                     SessionShortcutButton("Git Diff Inspector", key: "d", modifiers: [.command, .shift]) {
                         openGitDiffShortcut()
                     }
@@ -2119,12 +2353,21 @@ enum SessionToolSheet: Identifiable {
     }
 }
 
-/// Shared 44×44 tools menu for Snippets, SFTP Files, Port Forwards, Git Diff, Dev Server Preview, and Security.
+/// Shared 44×44 tools menu organized into Workspace, Developer, and Terminal sections.
 struct SessionToolsMenu: View {
+    private static let minMenuFontSize: Double = 9
+    private static let maxMenuFontSize: Double = 28
+
     let live: LiveSession
     let isProUnlocked: Bool
     let foregroundColor: Color
+    var compactCircularStyle: Bool = false
+    var isDark: Bool = true
+    var onFindInScrollback: (() -> Void)? = nil
+    let onCloseSession: () -> Void
     let onSelect: (SessionToolSheet) -> Void
+
+    @AppStorage(AppearanceSettings.fontSizeKey) private var fontSize = AppearanceSettings.defaultFontSize
 
     private var sshConnection: SSHConnection? {
         live.session as? SSHConnection
@@ -2132,105 +2375,153 @@ struct SessionToolsMenu: View {
 
     var body: some View {
         Menu {
-            Button("Command Snippets", systemImage: "bolt.fill") {
-                AppHaptics.impact(.light)
-                onSelect(.snippets(live))
+            Section("Workspace") {
+                Button("SFTP Files", systemImage: "folder.fill") {
+                    AppHaptics.impact(.light)
+                    guard isProUnlocked else {
+                        onSelect(.paywall)
+                        return
+                    }
+                    if let sshConnection {
+                        onSelect(.sftp(live, sshConnection))
+                    }
+                }
+                .disabled(isProUnlocked && sshConnection == nil)
+
+                Button("Port Forwards", systemImage: "arrow.left.arrow.right") {
+                    AppHaptics.impact(.light)
+                    guard isProUnlocked else {
+                        onSelect(.paywall)
+                        return
+                    }
+                    if let sshConnection {
+                        onSelect(.portForwards(live, sshConnection))
+                    }
+                }
+                .disabled(isProUnlocked && sshConnection == nil)
+
+                Button("Screen (VNC)", systemImage: "display") {
+                    AppHaptics.impact(.light)
+                    guard isProUnlocked else {
+                        onSelect(.paywall)
+                        return
+                    }
+                    if let sshConnection {
+                        onSelect(.vncScreen(live, sshConnection))
+                    }
+                }
+                .disabled(isProUnlocked && (sshConnection == nil || live.connectionStatus != .connected))
             }
 
-            Button("SFTP Files", systemImage: "folder.fill") {
-                AppHaptics.impact(.light)
-                guard isProUnlocked else {
-                    onSelect(.paywall)
-                    return
+            Section("Developer") {
+                Button("Command Snippets", systemImage: "bolt.fill") {
+                    AppHaptics.impact(.light)
+                    onSelect(.snippets(live))
                 }
-                if let sshConnection {
-                    onSelect(.sftp(live, sshConnection))
-                }
-            }
-            .disabled(isProUnlocked && sshConnection == nil)
 
-            Button("Port Forwards", systemImage: "arrow.left.arrow.right") {
-                AppHaptics.impact(.light)
-                guard isProUnlocked else {
-                    onSelect(.paywall)
-                    return
+                Button("Git Diff", systemImage: "doc.text.magnifyingglass") {
+                    AppHaptics.impact(.light)
+                    guard isProUnlocked else {
+                        onSelect(.paywall)
+                        return
+                    }
+                    onSelect(.gitDiff(live))
                 }
-                if let sshConnection {
-                    onSelect(.portForwards(live, sshConnection))
-                }
-            }
-            .disabled(isProUnlocked && sshConnection == nil)
+                .disabled(isProUnlocked && live.connectionStatus != .connected)
 
-            Button("Screen (VNC)", systemImage: "display") {
-                AppHaptics.impact(.light)
-                guard isProUnlocked else {
-                    onSelect(.paywall)
-                    return
+                Button("Dev Server Preview", systemImage: "safari") {
+                    AppHaptics.impact(.light)
+                    guard isProUnlocked else {
+                        onSelect(.paywall)
+                        return
+                    }
+                    if sshConnection != nil {
+                        onSelect(.devServerPreview(live))
+                    }
                 }
-                if let sshConnection {
-                    onSelect(.vncScreen(live, sshConnection))
-                }
-            }
-            .disabled(isProUnlocked && (sshConnection == nil || live.connectionStatus != .connected))
-
-            Divider()
-
-            Button("Git Diff", systemImage: "doc.text.magnifyingglass") {
-                AppHaptics.impact(.light)
-                guard isProUnlocked else {
-                    onSelect(.paywall)
-                    return
-                }
-                onSelect(.gitDiff(live))
-            }
-            .disabled(isProUnlocked && live.connectionStatus != .connected)
-
-            Button("Dev Server Preview", systemImage: "safari") {
-                AppHaptics.impact(.light)
-                guard isProUnlocked else {
-                    onSelect(.paywall)
-                    return
-                }
-                if sshConnection != nil {
-                    onSelect(.devServerPreview(live))
-                }
-            }
-            .disabled(isProUnlocked && (sshConnection == nil || live.connectionStatus != .connected))
-
-            Divider()
-
-            Button {
-                AppHaptics.impact(.light)
-                guard isProUnlocked else {
-                    onSelect(.paywall)
-                    return
-                }
-                live.showAIAgentControls.toggle()
-            } label: {
-                Label(
-                    live.showAIAgentControls ? "Hide AI Agent Controls" : "AI Agent Controls",
-                    systemImage: live.showAIAgentControls ? "sparkles.rectangle.stack.fill" : "sparkles"
-                )
-            }
-
-            if let algorithms = live.algorithms {
-                Divider()
+                .disabled(isProUnlocked && (sshConnection == nil || live.connectionStatus != .connected))
 
                 Button {
                     AppHaptics.impact(.light)
-                    onSelect(.security(live, algorithms))
+                    guard isProUnlocked else {
+                        onSelect(.paywall)
+                        return
+                    }
+                    live.showAIAgentControls.toggle()
                 } label: {
                     Label(
-                        algorithms.isPostQuantum ? "Security: Post-Quantum" : "Security: Classical",
-                        systemImage: algorithms.isPostQuantum ? "lock.shield.fill" : "lock.fill"
+                        live.showAIAgentControls ? "Hide AI Agent Controls" : "AI Agent Controls",
+                        systemImage: live.showAIAgentControls ? "sparkles.rectangle.stack.fill" : "sparkles"
                     )
                 }
             }
+
+            Section("Terminal") {
+                if let onFindInScrollback {
+                    Button("Find in Scrollback", systemImage: "magnifyingglass") {
+                        AppHaptics.impact(.light)
+                        onFindInScrollback()
+                    }
+                }
+
+                Button("Increase Font Size", systemImage: "textformat.size.larger") {
+                    AppHaptics.impact(.light)
+                    fontSize = min(max(fontSize + 1, Self.minMenuFontSize), Self.maxMenuFontSize)
+                }
+                .disabled(fontSize >= Self.maxMenuFontSize)
+
+                Button("Decrease Font Size", systemImage: "textformat.size.smaller") {
+                    AppHaptics.impact(.light)
+                    fontSize = min(max(fontSize - 1, Self.minMenuFontSize), Self.maxMenuFontSize)
+                }
+                .disabled(fontSize <= Self.minMenuFontSize)
+
+                Button("Clear Screen", systemImage: "eraser") {
+                    AppHaptics.impact(.light)
+                    live.bridge.send(Array("\u{0C}".utf8))
+                }
+                .disabled(live.connectionStatus != .connected)
+
+                if let algorithms = live.algorithms {
+                    Button {
+                        AppHaptics.impact(.light)
+                        onSelect(.security(live, algorithms))
+                    } label: {
+                        Label(
+                            algorithms.isPostQuantum ? "Connection Security: Post-Quantum" : "Connection Security: Classical",
+                            systemImage: algorithms.isPostQuantum ? "lock.shield.fill" : "lock.fill"
+                        )
+                    }
+                }
+            }
+
+            Divider()
+
+            Button("Close Session", systemImage: "xmark.circle", role: .destructive) {
+                onCloseSession()
+            }
         } label: {
-            Image(systemName: "square.grid.2x2")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(foregroundColor)
-                .minTapTarget()
+            if compactCircularStyle {
+                let pillFill = isDark
+                    ? Color(red: 19 / 255, green: 22 / 255, blue: 27 / 255)
+                    : Color.black.opacity(0.05)
+                let pillBorder = isDark
+                    ? Color(red: 36 / 255, green: 41 / 255, blue: 51 / 255)
+                    : Color.black.opacity(0.10)
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(foregroundColor)
+                    .frame(width: 34, height: 34)
+                    .background(pillFill, in: Circle())
+                    .overlay(Circle().strokeBorder(pillBorder, lineWidth: 1))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            } else {
+                Image(systemName: "ellipsis.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(foregroundColor)
+                    .minTapTarget()
+            }
         }
         .accessibilityLabel("Session Tools")
     }

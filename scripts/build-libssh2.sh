@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds OpenSSL + libssh2 (no zlib) for iOS device and simulator and packages
+# Builds OpenSSL + libssh2 (no zlib) for iOS device, simulator, and Mac Catalyst and packages
 # Packages/SSHKit/Vendor/CLibSSH2.xcframework. Output is gitignored.
 set -euo pipefail
 
@@ -55,6 +55,10 @@ build_one() {
   local sysroot; sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
   local cc; cc="$(xcrun --sdk "$sdk" --find clang)"
   local cflags="-arch $arch -isysroot $sysroot --target=$triple -O2"
+  local cmake_sys="iOS"
+  if [ "$sdk" = "macosx" ]; then
+    cmake_sys="Darwin"
+  fi
 
   tar -xzf "$WORK/src/openssl.tar.gz" -C "$dir/src-ossl" --strip-components=1
   ( cd "$dir/src-ossl"
@@ -67,10 +71,11 @@ build_one() {
   tar -xzf "$WORK/src/libssh2.tar.gz" -C "$dir/src-ssh2" --strip-components=1
   ( cd "$dir/src-ssh2"
     "$CMAKE" -S . -B build -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_SYSTEM_NAME=iOS \
+      -DCMAKE_SYSTEM_NAME="$cmake_sys" \
       -DCMAKE_C_COMPILER="$cc" -DCMAKE_C_FLAGS="$cflags" \
       -DCMAKE_OSX_SYSROOT="$sysroot" -DCMAKE_OSX_ARCHITECTURES="$arch" \
       -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+      -DCMAKE_FIND_ROOT_PATH="$prefix" \
       -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DCRYPTO_BACKEND=OpenSSL \
       -DOPENSSL_ROOT_DIR="$prefix" -DOPENSSL_USE_STATIC_LIBS=ON \
       -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON \
@@ -89,6 +94,8 @@ build_one() {
 build_one ios-arm64        iphoneos        arm64  "arm64-apple-ios${MIN_IOS}"
 build_one sim-arm64        iphonesimulator arm64  "arm64-apple-ios${MIN_IOS}-simulator"
 build_one sim-x86_64       iphonesimulator x86_64 "x86_64-apple-ios${MIN_IOS}-simulator"
+build_one catalyst-arm64   macosx          arm64  "arm64-apple-ios${MIN_IOS}-macabi"
+build_one catalyst-x86_64  macosx          x86_64 "x86_64-apple-ios${MIN_IOS}-macabi"
 
 # Headers + module map
 HDR="$WORK/headers"
@@ -102,12 +109,14 @@ module CLibSSH2 {
 }
 MM
 
-mkdir -p "$WORK/sim-fat"
+mkdir -p "$WORK/sim-fat" "$WORK/catalyst-fat"
 lipo -create "$WORK/sim-arm64/libssh2-all.a" "$WORK/sim-x86_64/libssh2-all.a" -output "$WORK/sim-fat/libssh2-all.a"
+lipo -create "$WORK/catalyst-arm64/libssh2-all.a" "$WORK/catalyst-x86_64/libssh2-all.a" -output "$WORK/catalyst-fat/libssh2-all.a"
 
 rm -rf "$OUT/CLibSSH2.xcframework"
 xcodebuild -create-xcframework \
   -library "$WORK/ios-arm64/libssh2-all.a" -headers "$HDR" \
   -library "$WORK/sim-fat/libssh2-all.a" -headers "$HDR" \
+  -library "$WORK/catalyst-fat/libssh2-all.a" -headers "$HDR" \
   -output "$OUT/CLibSSH2.xcframework"
 echo "OK: $OUT/CLibSSH2.xcframework"
