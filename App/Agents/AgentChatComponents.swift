@@ -363,19 +363,21 @@ struct AgentUserMessageBubble: View {
         HStack {
             Spacer(minLength: 48)
 
-            Text(text)
-                .font(.subheadline)
-                .lineSpacing(3)
-                .foregroundStyle(p3.warmIvory)
-                .textSelection(.enabled)
-                .multilineTextAlignment(.leading)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(p3.userBubbleFill, in: bubbleShape)
-                .overlay(
-                    bubbleShape
-                        .strokeBorder(p3.userBubbleBorder, lineWidth: 1)
-                )
+            SelectableRichTextView(
+                plainText: text,
+                baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline),
+                baseColor: UIColor(p3.warmIvory),
+                linkColor: UIColor(p3.schematicBlue),
+                lineSpacing: 3,
+                expandsToFullWidth: false
+            )
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(p3.userBubbleFill, in: bubbleShape)
+            .overlay(
+                bubbleShape
+                    .strokeBorder(p3.userBubbleBorder, lineWidth: 1)
+            )
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -1021,6 +1023,7 @@ struct AgentAssistantMessageBlock: View {
 
     @State private var isExpanded: Bool
     @State private var copied = false
+    @State private var showingSelectTextSheet = false
 
     init(
         text: String,
@@ -1161,6 +1164,22 @@ struct AgentAssistantMessageBlock: View {
         .accessibilityLabel("Share message as Markdown")
     }
 
+    private var selectTextButton: some View {
+        Button {
+            AppHaptics.impact(.light)
+            showingSelectTextSheet = true
+        } label: {
+            Image(systemName: "text.cursor")
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(p3.calmMutedText.opacity(0.85))
+                .frame(width: 26, height: 26, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Select text")
+        .accessibilityHint("Open full message for continuous text selection")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
@@ -1236,12 +1255,19 @@ struct AgentAssistantMessageBlock: View {
                 let markdown = shareMarkdownPayload
                 if !markdown.isEmpty {
                     shareButton(markdown: markdown)
+                    selectTextButton
                 }
             }
             .padding(.top, 1)
         }
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .sheet(isPresented: $showingSelectTextSheet) {
+            AgentFullTurnTextSelectionSheet(
+                text: text,
+                palette: palette
+            )
+        }
     }
 }
 
@@ -1287,24 +1313,29 @@ private struct AgentMarkdownProseView: View {
     private func lineView(for kind: AgentMarkdownLineKind, isFirst: Bool) -> some View {
         switch kind {
         case .heading(let level, let content):
-            Text(
-                AgentRichMarkdownStyler.styledInlineMarkdown(
+            let headingFont: UIFont = level == 1
+                ? SelectableRichTextView.scaledFont(textStyle: .headline, weight: .bold)
+                : (level == 2
+                    ? SelectableRichTextView.scaledFont(textStyle: .subheadline, weight: .bold)
+                    : (level == 3
+                        ? SelectableRichTextView.scaledFont(textStyle: .subheadline, weight: .semibold)
+                        : SelectableRichTextView.scaledFont(textStyle: .footnote, weight: .bold)))
+            let headingColor = level <= 2 ? p3.leadInIvory : (level == 3 ? p3.warmIvory : p3.sectionHeadingGold)
+
+            SelectableRichTextView(
+                attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                     content,
                     isDark: isDark,
                     enableFileLinks: enableFileLinks
-                )
+                ),
+                baseFont: headingFont,
+                baseColor: UIColor(headingColor),
+                linkColor: UIColor(p3.schematicBlue),
+                lineSpacing: 2,
+                expandsToFullWidth: true,
+                onOpenFilePath: onOpenFilePath
             )
-                .font(
-                    level == 1
-                        ? .headline.weight(.bold)
-                        : (level == 2
-                            ? .subheadline.weight(.bold)
-                            : (level == 3 ? .subheadline.weight(.semibold) : .footnote.weight(.bold)))
-                )
-                .foregroundStyle(level <= 2 ? p3.leadInIvory : (level == 3 ? p3.warmIvory : p3.sectionHeadingGold))
-                .textSelection(.enabled)
-                .multilineTextAlignment(.leading)
-                .padding(.top, isFirst ? 2 : 6)
+            .padding(.top, isFirst ? 2 : 6)
 
         case .blockquote(let content):
             HStack(alignment: .top, spacing: 9) {
@@ -1312,20 +1343,20 @@ private struct AgentMarkdownProseView: View {
                     .fill(agentTint.opacity(isDark ? 0.7 : 0.6))
                     .frame(width: 3)
 
-                Text(
-                    AgentRichMarkdownStyler.styledInlineMarkdown(
+                SelectableRichTextView(
+                    attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                         content,
                         isDark: isDark,
                         enableFileLinks: enableFileLinks
-                    )
+                    ),
+                    baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline),
+                    baseColor: UIColor(p3.warmIvory.opacity(isDark ? 0.86 : 0.82)),
+                    linkColor: UIColor(p3.schematicBlue),
+                    lineSpacing: 3,
+                    isItalic: true,
+                    expandsToFullWidth: true,
+                    onOpenFilePath: onOpenFilePath
                 )
-                    .font(.subheadline)
-                    .italic()
-                    .lineSpacing(3)
-                    .foregroundStyle(p3.warmIvory.opacity(isDark ? 0.86 : 0.82))
-                    .textSelection(.enabled)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.vertical, 6)
             .padding(.horizontal, 9)
@@ -1342,31 +1373,34 @@ private struct AgentMarkdownProseView: View {
                 .padding(.vertical, 4)
 
         case .taskItem(let indent, let isChecked, let content):
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
+            HStack(alignment: .top, spacing: 7) {
                 Image(systemName: isChecked ? "checkmark.square.fill" : "square")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(isChecked ? p3.p31Mint : p3.mutedSlate)
+                    .padding(.top, 2.5)
 
-                Text(
-                    AgentRichMarkdownStyler.styledInlineMarkdown(
+                SelectableRichTextView(
+                    attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                         content,
                         isDark: isDark,
                         highlightLeadIn: true,
                         enableFileLinks: enableFileLinks
-                    )
+                    ),
+                    baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline),
+                    baseColor: UIColor(isChecked ? p3.warmIvory.opacity(0.68) : p3.warmIvory),
+                    linkColor: UIColor(p3.schematicBlue),
+                    lineSpacing: 4,
+                    isStrikethrough: isChecked,
+                    strikethroughColor: UIColor(p3.mutedSlate),
+                    expandsToFullWidth: true,
+                    onOpenFilePath: onOpenFilePath
                 )
-                    .font(.subheadline)
-                    .lineSpacing(4)
-                    .strikethrough(isChecked, color: p3.mutedSlate)
-                    .foregroundStyle(isChecked ? p3.warmIvory.opacity(0.68) : p3.warmIvory)
-                    .textSelection(.enabled)
-                    .multilineTextAlignment(.leading)
             }
             .padding(.leading, CGFloat(min(indent, 3)) * 12)
 
         case .sectionHeading(let number, let title):
             VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                HStack(alignment: .top, spacing: 7) {
                     Text(number)
                         .font(.system(.caption, design: .monospaced).weight(.bold))
                         .foregroundStyle(p3.p3Phosphor)
@@ -1381,17 +1415,20 @@ private struct AgentMarkdownProseView: View {
                                 .strokeBorder(p3.p3Phosphor.opacity(isDark ? 0.34 : 0.28), lineWidth: 0.6)
                         )
 
-                    Text(
-                        AgentRichMarkdownStyler.styledInlineMarkdown(
+                    SelectableRichTextView(
+                        attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                             title,
                             isDark: isDark,
                             enableFileLinks: enableFileLinks
-                        )
+                        ),
+                        baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline, weight: .bold),
+                        baseColor: UIColor(p3.sectionHeadingGold),
+                        linkColor: UIColor(p3.schematicBlue),
+                        lineSpacing: 2,
+                        expandsToFullWidth: true,
+                        onOpenFilePath: onOpenFilePath
                     )
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(p3.sectionHeadingGold)
-                        .textSelection(.enabled)
-                        .multilineTextAlignment(.leading)
+                    .padding(.top, 1)
                 }
 
                 Rectangle()
@@ -1402,104 +1439,111 @@ private struct AgentMarkdownProseView: View {
             .padding(.bottom, 2)
 
         case .bullet(let indent, let content):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 Circle()
                     .fill(p3.warmIvory.opacity(isDark ? 0.65 : 0.55))
                     .frame(width: 4.5, height: 4.5)
-                    .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 2 }
+                    .padding(.top, 7)
 
-                Text(
-                    AgentRichMarkdownStyler.styledInlineMarkdown(
+                SelectableRichTextView(
+                    attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                         content,
                         isDark: isDark,
                         highlightLeadIn: true,
                         enableFileLinks: enableFileLinks
-                    )
+                    ),
+                    baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline),
+                    baseColor: UIColor(p3.warmIvory),
+                    linkColor: UIColor(p3.schematicBlue),
+                    lineSpacing: 4,
+                    expandsToFullWidth: true,
+                    onOpenFilePath: onOpenFilePath
                 )
-                    .font(.subheadline)
-                    .lineSpacing(4)
-                    .foregroundStyle(p3.warmIvory)
-                    .textSelection(.enabled)
-                    .multilineTextAlignment(.leading)
             }
             .padding(.leading, CGFloat(min(indent, 3)) * 12)
 
         case .numbered(let indent, let number, let content):
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
                 Text("\(number).")
                     .font(.system(.caption, design: .monospaced).weight(.bold))
                     .foregroundStyle(agentTint)
+                    .padding(.top, 2)
 
-                Text(
-                    AgentRichMarkdownStyler.styledInlineMarkdown(
+                SelectableRichTextView(
+                    attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                         content,
                         isDark: isDark,
                         enableFileLinks: enableFileLinks
-                    )
+                    ),
+                    baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline),
+                    baseColor: UIColor(p3.warmIvory),
+                    linkColor: UIColor(p3.schematicBlue),
+                    lineSpacing: 4,
+                    expandsToFullWidth: true,
+                    onOpenFilePath: onOpenFilePath
                 )
-                    .font(.subheadline)
-                    .lineSpacing(4)
-                    .foregroundStyle(p3.warmIvory)
-                    .textSelection(.enabled)
-                    .multilineTextAlignment(.leading)
             }
             .padding(.leading, CGFloat(min(indent, 3)) * 12)
 
         case .statusSuccess(let line):
-            Text(
-                AgentRichMarkdownStyler.styledInlineMarkdown(
+            SelectableRichTextView(
+                attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                     line,
                     isDark: isDark,
                     enableFileLinks: enableFileLinks
-                )
+                ),
+                baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline, weight: .medium),
+                baseColor: UIColor(p3.p31Mint),
+                linkColor: UIColor(p3.schematicBlue),
+                lineSpacing: 3,
+                expandsToFullWidth: true,
+                onOpenFilePath: onOpenFilePath
             )
-                .font(.subheadline.weight(.medium))
-                .lineSpacing(3)
-                .foregroundStyle(p3.p31Mint)
-                .textSelection(.enabled)
-                .multilineTextAlignment(.leading)
 
         case .statusError(let line):
-            Text(
-                AgentRichMarkdownStyler.styledInlineMarkdown(
+            SelectableRichTextView(
+                attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                     line,
                     isDark: isDark,
                     enableFileLinks: enableFileLinks
-                )
+                ),
+                baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline, weight: .medium),
+                baseColor: UIColor(p3.avionicsVermilion),
+                linkColor: UIColor(p3.schematicBlue),
+                lineSpacing: 3,
+                expandsToFullWidth: true,
+                onOpenFilePath: onOpenFilePath
             )
-                .font(.subheadline.weight(.medium))
-                .lineSpacing(3)
-                .foregroundStyle(p3.avionicsVermilion)
-                .textSelection(.enabled)
-                .multilineTextAlignment(.leading)
 
         case .statusWarning(let line):
-            Text(
-                AgentRichMarkdownStyler.styledInlineMarkdown(
+            SelectableRichTextView(
+                attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                     line,
                     isDark: isDark,
                     enableFileLinks: enableFileLinks
-                )
+                ),
+                baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline, weight: .medium),
+                baseColor: UIColor(p3.p3Phosphor),
+                linkColor: UIColor(p3.schematicBlue),
+                lineSpacing: 3,
+                expandsToFullWidth: true,
+                onOpenFilePath: onOpenFilePath
             )
-                .font(.subheadline.weight(.medium))
-                .lineSpacing(3)
-                .foregroundStyle(p3.p3Phosphor)
-                .textSelection(.enabled)
-                .multilineTextAlignment(.leading)
 
         case .paragraph(let content):
-            Text(
-                AgentRichMarkdownStyler.styledInlineMarkdown(
+            SelectableRichTextView(
+                attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                     content,
                     isDark: isDark,
                     enableFileLinks: enableFileLinks
-                )
+                ),
+                baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline),
+                baseColor: UIColor(p3.warmIvory),
+                linkColor: UIColor(p3.schematicBlue),
+                lineSpacing: 4,
+                expandsToFullWidth: true,
+                onOpenFilePath: onOpenFilePath
             )
-                .font(.subheadline)
-                .lineSpacing(4)
-                .foregroundStyle(p3.warmIvory)
-                .textSelection(.enabled)
-                .multilineTextAlignment(.leading)
 
         case .blank:
             Spacer()
@@ -1618,40 +1662,47 @@ struct AgentMarkdownTableView: View {
 
     @ViewBuilder
     private func headerCell(_ text: String, colIndex: Int, isScrollable: Bool) -> some View {
-        let label = Text(
-            AgentRichMarkdownStyler.styledInlineMarkdown(
+        let expands = !isScrollable && !(headers.count == 2 && isTwoColumnCompactKey && colIndex == 0)
+        let label = SelectableRichTextView(
+            attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                 text,
                 isDark: isDark,
                 enableFileLinks: enableFileLinks
-            )
+            ),
+            baseFont: SelectableRichTextView.scaledFont(textStyle: .caption1, weight: .bold),
+            baseColor: UIColor(p3.leadInIvory),
+            linkColor: UIColor(p3.schematicBlue),
+            lineSpacing: 2,
+            expandsToFullWidth: expands,
+            onOpenFilePath: onOpenFilePath
         )
-            .font(.caption.weight(.bold))
-            .foregroundStyle(p3.leadInIvory)
-            .textSelection(.enabled)
-            .multilineTextAlignment(.leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
 
         applyColumnSizing(to: label, colIndex: colIndex, isScrollable: isScrollable)
     }
 
     @ViewBuilder
     private func bodyCell(_ text: String, colIndex: Int, isScrollable: Bool) -> some View {
-        let label = Text(
-            AgentRichMarkdownStyler.styledInlineMarkdown(
+        let expands = !isScrollable && !(headers.count == 2 && isTwoColumnCompactKey && colIndex == 0)
+        let label = SelectableRichTextView(
+            attributedText: AgentRichMarkdownStyler.styledInlineMarkdown(
                 text,
                 isDark: isDark,
                 enableFileLinks: enableFileLinks
-            )
+            ),
+            baseFont: SelectableRichTextView.scaledFont(
+                textStyle: .footnote,
+                weight: colIndex == 0 && isTwoColumnCompactKey ? .semibold : .regular
+            ),
+            baseColor: UIColor(colIndex == 0 && headers.count == 2 ? p3.leadInIvory : p3.warmIvory),
+            linkColor: UIColor(p3.schematicBlue),
+            lineSpacing: 3,
+            expandsToFullWidth: expands,
+            onOpenFilePath: onOpenFilePath
         )
-            .font(.footnote)
-            .lineSpacing(3)
-            .foregroundStyle(colIndex == 0 && headers.count == 2 ? p3.leadInIvory : p3.warmIvory)
-            .fontWeight(colIndex == 0 && isTwoColumnCompactKey ? .semibold : .regular)
-            .textSelection(.enabled)
-            .multilineTextAlignment(.leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
 
         applyColumnSizing(to: label, colIndex: colIndex, isScrollable: isScrollable)
     }
@@ -1999,12 +2050,17 @@ struct AgentCodeBlockCard: View {
                 .frame(height: 0.75)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(AgentCodeSyntaxHighlighter.highlight(code, language: language, isDark: palette.isDark))
-                    .font(.system(.caption, design: .monospaced))
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                SelectableRichTextView(
+                    attributedText: AgentCodeSyntaxHighlighter.highlight(code, language: language, isDark: palette.isDark),
+                    baseFont: SelectableRichTextView.scaledFont(textStyle: .caption1, design: .monospaced),
+                    baseColor: UIColor(p3.warmIvory),
+                    linkColor: UIColor(p3.schematicBlue),
+                    lineSpacing: 3,
+                    expandsToFullWidth: false,
+                    wrapsLines: false
+                )
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .background(
@@ -2192,14 +2248,15 @@ struct AgentThinkingPill: View {
                         .fill(p3.subtleCardBorder)
                         .frame(width: 1.5)
 
-                    Text(text)
-                        .font(.footnote)
-                        .italic()
-                        .lineSpacing(3)
-                        .foregroundStyle(palette.isDark ? p3.warmIvory.opacity(0.76) : p3.calmMutedText)
-                        .textSelection(.enabled)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    SelectableRichTextView(
+                        plainText: text,
+                        baseFont: SelectableRichTextView.scaledFont(textStyle: .footnote),
+                        baseColor: UIColor(palette.isDark ? p3.warmIvory.opacity(0.76) : p3.calmMutedText),
+                        linkColor: UIColor(p3.schematicBlue),
+                        lineSpacing: 3,
+                        isItalic: true,
+                        expandsToFullWidth: true
+                    )
                 }
                 .padding(.leading, 5)
                 .padding(.vertical, 2)
@@ -2378,6 +2435,20 @@ struct AgentToolActivityPill: View {
         category == .error ? p3.avionicsVermilion : p3.calmMutedText
     }
 
+    private var attributedEntries: AttributedString {
+        var result = AttributedString()
+        for (index, entry) in entries.enumerated() {
+            let tone = AgentToolActivityClassifier.entryTone(for: entry)
+            var piece = AttributedString(entry)
+            piece.foregroundColor = tone.color(isDark: palette.isDark)
+            result.append(piece)
+            if index < entries.count - 1 {
+                result.append(AttributedString("\n"))
+            }
+        }
+        return result
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -2412,16 +2483,14 @@ struct AgentToolActivityPill: View {
             .accessibilityHint(isExpanded ? "Collapse tool details" : "Expand tool details")
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
-                        let tone = AgentToolActivityClassifier.entryTone(for: entry)
-                        Text(entry)
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(tone.color(isDark: palette.isDark))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
+                SelectableRichTextView(
+                    attributedText: attributedEntries,
+                    baseFont: SelectableRichTextView.scaledFont(textStyle: .caption2, design: .monospaced),
+                    baseColor: UIColor(p3.mutedSlate),
+                    linkColor: UIColor(p3.schematicBlue),
+                    lineSpacing: 4,
+                    expandsToFullWidth: true
+                )
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(
@@ -3355,14 +3424,15 @@ struct AgentSlashCommandCard: View {
                 .frame(height: 0.75)
 
             ScrollView(.vertical, showsIndicators: true) {
-                Text(result.output)
-                    .font(.system(.caption, design: .monospaced))
-                    .lineSpacing(3.5)
-                    .foregroundStyle(p3.warmIvory)
-                    .textSelection(.enabled)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
+                SelectableRichTextView(
+                    plainText: result.output,
+                    baseFont: SelectableRichTextView.scaledFont(textStyle: .caption1, design: .monospaced),
+                    baseColor: UIColor(p3.warmIvory),
+                    linkColor: UIColor(p3.schematicBlue),
+                    lineSpacing: 3.5,
+                    expandsToFullWidth: true
+                )
+                .padding(12)
             }
             .frame(maxHeight: 260)
         }
