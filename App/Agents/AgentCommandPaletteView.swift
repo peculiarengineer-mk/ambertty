@@ -2,7 +2,7 @@ import Store
 import SwiftUI
 import TermUI
 
-/// Quick actions surfaced in the `⌘K` Command Palette.
+/// Quick actions surfaced in the `⌘⇧P` Command Palette.
 enum AgentCommandPaletteQuickAction: String, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
     case launchNewAgent
     case toggleArtifactsInspector
@@ -40,7 +40,12 @@ enum AgentCommandPaletteQuickAction: String, CaseIterable, Identifiable, Equatab
 
     var shortcutHint: String? {
         switch self {
-        case .launchNewAgent: "⌘N"
+        case .launchNewAgent:
+            #if targetEnvironment(macCatalyst)
+            "⌘⇧N"
+            #else
+            "⌘N"
+            #endif
         case .toggleArtifactsInspector: "⌘⌥I"
         case .refreshAllHosts: nil
         case .managePromptMacros: nil
@@ -82,7 +87,7 @@ struct AgentCommandPaletteResults: Equatable, Sendable {
     }
 }
 
-/// Pure, unit-testable filtering helper for the `⌘K` Command Palette.
+/// Pure, unit-testable filtering helper for the `⌘⇧P` Command Palette.
 enum AgentCommandPaletteFilter {
     static func filter(
         query: String,
@@ -135,7 +140,7 @@ enum AgentCommandPaletteFilter {
     }
 }
 
-/// Spotlight-style `⌘K` Command Palette styled in P3 Phosphor & Smoked Carbon.
+/// Spotlight-style `⌘⇧P` Command Palette styled in P3 Phosphor & Smoked Carbon.
 struct AgentCommandPaletteView: View {
     private enum PaletteSelection: Hashable {
         case agent(AgentInboxItem)
@@ -589,7 +594,7 @@ struct AgentCommandPaletteView: View {
         HStack(spacing: 14) {
             keyHint("↑↓", label: "Navigate")
             keyHint("↩", label: "Select")
-            keyHint("⌘K", label: "Palette")
+            keyHint("⌘⇧P", label: "Palette")
             Spacer()
             Text("\(results.totalCount) results")
                 .font(.system(size: 10, design: .monospaced))
@@ -641,7 +646,6 @@ struct AgentCommandPaletteView: View {
 
     private func execute(_ selection: PaletteSelection) {
         AppHaptics.impact(.light)
-        dismiss()
         switch selection {
         case .agent(let item):
             onSelectAgent(item)
@@ -652,5 +656,6 @@ struct AgentCommandPaletteView: View {
         case .host(let host):
             onSelectHost(host)
         }
+        dismiss()
     }
 }

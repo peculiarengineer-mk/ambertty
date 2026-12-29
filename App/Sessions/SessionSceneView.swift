@@ -481,11 +481,23 @@ struct TerminalScrollbackSearcher: Sendable, Equatable {
     }
 }
 
+/// Tracks inline modal presentation independently for `TerminalPane` and `AITerminalControlsOverlay`
+/// so neither view can clear the other's active modal flag on `LiveSession`.
+struct TerminalInlineModalState: Equatable, Sendable {
+    var hasTerminalModalPresented: Bool = false
+    var hasAIControlsModalPresented: Bool = false
+
+    var hasInlineModalPresented: Bool {
+        hasTerminalModalPresented || hasAIControlsModalPresented
+    }
+}
+
 /// A terminal with its extra keys bar and hardware key commands; one per visible session.
 /// The controller and bar live on the session; the pane is keyed by the bridge so a replaced
 /// bridge rebuilds the terminal view.
 struct TerminalPane: View {
     let live: LiveSession
+    var terminalTabCount: Int = 1
     var isFocusedPane: Bool = true
     var explicitFocusSequence: UInt64 = 0
     var findTriggerSequence: UInt64 = 0
@@ -519,7 +531,20 @@ struct TerminalPane: View {
     @State private var searchState = TerminalScrollbackSearcher()
     @State private var copiedSearchLineID: String?
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var inlineModalState = TerminalInlineModalState()
     @FocusState private var isSearchFieldFocused: Bool
+
+    private var hasTerminalModalPresented: Bool {
+        inspectingSecurity || showingPaywall || showingQuickSnippets
+    }
+
+    static var hasHardwareKeyboardAttached: Bool {
+        #if targetEnvironment(macCatalyst)
+        return true
+        #else
+        return GCKeyboard.coalesced != nil
+        #endif
+    }
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var fontFamily: TerminalFontFamily { TerminalFontFamily(rawValue: fontFamilyRaw) ?? .sfMono }
@@ -557,6 +582,34 @@ struct TerminalPane: View {
                         }
                 }
 
+                if isSearchVisible, live.overlay == nil {
+                    TerminalScrollbackSearchBar(
+                        query: $searchQuery,
+                        isFieldFocused: $isSearchFieldFocused,
+                        isContextExpanded: $isSearchContextExpanded,
+                        searchState: searchState,
+                        theme: theme,
+                        copiedMatchID: copiedSearchLineID,
+                        onPrevious: { navigateSearchMatch(forward: false) },
+                        onNext: { navigateSearchMatch(forward: true) },
+                        onSelectCurrentMatch: {
+                            if let match = searchState.currentMatch {
+                                scrollToSearchMatch(match, dismissSoftwareKeyboard: true)
+                            }
+                        },
+                        onCopyCurrentMatch: {
+                            if let match = searchState.currentMatch {
+                                copySearchMatchLine(match)
+                            }
+                        },
+                        onDismiss: { dismissSearch() }
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
                 TerminalHostView(
                     io: live.bridge,
                     theme: theme,
@@ -565,7 +618,7 @@ struct TerminalPane: View {
                     cursorStyle: cursorStyle,
                     controller: controller,
                     accessoryView: live.bar,
-                    keyCommands: appLock.isLocked ? [] : Self.terminalKeyCommands(),
+                    keyCommands: appLock.isLocked ? [] : Self.terminalKeyCommands(tabCount: terminalTabCount),
                     autoFocus: isFocusedPane && live.shouldAutoFocus && live.overlay == nil && !appLock.isLocked && !isSearchVisible,
                     hapticsEnabled: hapticsEnabled,
                     onKeyCommand: appLock.isLocked ? nil : { [controller, appLock] command in
@@ -598,7 +651,11 @@ struct TerminalPane: View {
                         composerToggleSequence: aiComposerToggleSequence,
                         isCompactDockActive: showFloatingKeyDock,
                         onOpenGitDiff: onOpenGitDiff,
-                        onOpenDevPreview: onOpenDevPreview
+                        onOpenDevPreview: onOpenDevPreview,
+                        onInlineModalPresentationChanged: { isPresented in
+                            inlineModalState.hasAIControlsModalPresented = isPresented
+                            live.hasInlineModalPresented = inlineModalState.hasInlineModalPresented
+                        }
                     )
                 }
 
@@ -622,35 +679,6 @@ struct TerminalPane: View {
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-            }
-
-            if isSearchVisible, live.overlay == nil {
-                TerminalScrollbackSearchBar(
-                    query: $searchQuery,
-                    isFieldFocused: $isSearchFieldFocused,
-                    isContextExpanded: $isSearchContextExpanded,
-                    searchState: searchState,
-                    theme: theme,
-                    copiedMatchID: copiedSearchLineID,
-                    onPrevious: { navigateSearchMatch(forward: false) },
-                    onNext: { navigateSearchMatch(forward: true) },
-                    onSelectCurrentMatch: {
-                        if let match = searchState.currentMatch {
-                            scrollToSearchMatch(match, dismissSoftwareKeyboard: true)
-                        }
-                    },
-                    onCopyCurrentMatch: {
-                        if let match = searchState.currentMatch {
-                            copySearchMatchLine(match)
-                        }
-                    },
-                    onDismiss: { dismissSearch() }
-                )
-                .padding(.horizontal, 10)
-                .padding(.top, quantumBannerVisible ? 56 : 8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(2)
             }
 
             if let zoomHUDText, live.overlay == nil {
@@ -715,7 +743,8 @@ struct TerminalPane: View {
         .onAppear {
             isVisible = true
             live.terminalAppeared()
-            live.hasInlineModalPresented = inspectingSecurity || showingPaywall || showingQuickSnippets
+            inlineModalState.hasTerminalModalPresented = hasTerminalModalPresented
+            live.hasInlineModalPresented = inlineModalState.hasInlineModalPresented
             syncExtraKeysBar()
         }
         .onDisappear {
@@ -724,14 +753,16 @@ struct TerminalPane: View {
             isKeyboardOrAccessoryVisible = false
             isSearchFieldFocused = false
             live.terminalDisappeared()
+            inlineModalState = TerminalInlineModalState()
             live.hasInlineModalPresented = false
             zoomHUDTask?.cancel()
             zoomHUDTask = nil
             copyResetTask?.cancel()
             copyResetTask = nil
         }
-        .onChange(of: inspectingSecurity || showingPaywall || showingQuickSnippets) { _, isPresented in
-            live.hasInlineModalPresented = isPresented
+        .onChange(of: hasTerminalModalPresented) { _, isPresented in
+            inlineModalState.hasTerminalModalPresented = isPresented
+            live.hasInlineModalPresented = inlineModalState.hasInlineModalPresented
         }
         .onChange(of: findTriggerSequence) { _, _ in
             guard isVisible, !appLock.isLocked else { return }
@@ -870,12 +901,16 @@ struct TerminalPane: View {
         }
     }
 
-    private var quantumBannerVisible: Bool {
-        live.overlay == nil && (live.algorithms?.isPostQuantum == false) && !live.quantumNoticeDismissed
-    }
-
-    private static func terminalKeyCommands() -> [UIKeyCommand] {
-        var list = HardwareKeyCommands.commands(action: TerminalHostView.keyCommandAction)
+    static func terminalKeyCommands(tabCount: Int = 1) -> [UIKeyCommand] {
+        var list = HardwareKeyCommands.commands(action: TerminalHostView.keyCommandAction).filter { command in
+            if command.modifierFlags == .command,
+               let input = command.input,
+               let number = Int(input),
+               (1...9).contains(number) {
+                return tabCount > 1 && number <= tabCount
+            }
+            return true
+        }
         let find = UIKeyCommand(
             title: "Find in Scrollback",
             action: TerminalHostView.keyCommandAction,
@@ -950,7 +985,7 @@ struct TerminalPane: View {
     private func scrollToSearchMatch(_ match: TerminalScrollbackSearcher.Match, dismissSoftwareKeyboard: Bool) {
         AppHaptics.impact(.light)
         onFocusPane?()
-        if dismissSoftwareKeyboard && GCKeyboard.coalesced == nil {
+        if dismissSoftwareKeyboard && !Self.hasHardwareKeyboardAttached {
             isSearchFieldFocused = false
         }
         let scrolled = live.controller.scrollToBufferRow(match.lineIndex, animated: !reduceMotion)
@@ -987,7 +1022,7 @@ struct TerminalPane: View {
         }
         if onlyIfKeyboardActiveOrHardwareAttached {
             let shouldFocus = live.shouldAutoFocus
-                || GCKeyboard.coalesced != nil
+                || Self.hasHardwareKeyboardAttached
                 || Self.hasFirstResponderTerminal(in: hostWindow)
             guard shouldFocus else { return }
         }
@@ -1152,6 +1187,10 @@ struct SessionSceneView: View {
         activeToolSheet != nil || inspectingSecurity
     }
 
+    private var isModalFree: Bool {
+        activeToolSheet == nil && !inspectingSecurity && !confirmingClose && !appLock.isLocked
+    }
+
     var body: some View {
         Group {
             if dismissing {
@@ -1234,11 +1273,18 @@ struct SessionSceneView: View {
             if dismissing, let s { UIApplication.shared.requestSceneSessionDestruction(s.session, options: nil) }
         }
         .background {
-            if let scene, !appLock.isLocked {
+            if let scene, isModalFree {
                 SceneNotifications(
                     scene: scene,
                     onNewTab: { requestNewTabInMainWindow() },
-                    onCloseTab: { requestCloseWindow() }
+                    onCloseTab: { requestCloseWindow() },
+                    onFindInScrollback: {
+                        guard ownedLiveSession != nil else { return }
+                        findTriggerSequence &+= 1
+                    },
+                    onClearTerminal: {
+                        ownedLiveSession?.controller.clear()
+                    }
                 )
             }
         }
@@ -1427,6 +1473,9 @@ struct SessionSceneView: View {
                 SessionShortcutButton("Find in Scrollback", key: "f", modifiers: .command) {
                     findTriggerSequence &+= 1
                 }
+                SessionShortcutButton("Clear Terminal", key: "k", modifiers: [.command, .shift]) {
+                    live.controller.clear()
+                }
                 SessionShortcutButton("Git Diff Inspector", key: "d", modifiers: [.command, .shift]) {
                     openGitDiffShortcut(for: live)
                 }
@@ -1471,17 +1520,21 @@ struct SessionSceneView: View {
     }
 }
 
-/// Observes HardwareKeyCommands window-scoped notifications (`Cmd+T` / `Cmd+W`) for this secondary scene.
+/// Observes HardwareKeyCommands and menu-bar window-scoped notifications for this secondary scene.
 private struct SceneNotifications: View {
     let scene: UIWindowScene
     let onNewTab: () -> Void
     let onCloseTab: () -> Void
+    let onFindInScrollback: () -> Void
+    let onClearTerminal: () -> Void
     private let center = NotificationCenter.default
 
     var body: some View {
         Color.clear
             .onReceive(center.publisher(for: .termNewTab, object: scene)) { _ in onNewTab() }
             .onReceive(center.publisher(for: .termCloseTab, object: scene)) { _ in onCloseTab() }
+            .onReceive(center.publisher(for: .termFindInScrollback, object: scene)) { _ in onFindInScrollback() }
+            .onReceive(center.publisher(for: .termClearTerminal, object: scene)) { _ in onClearTerminal() }
             .allowsHitTesting(false)
     }
 }
@@ -1859,7 +1912,7 @@ private struct TerminalScrollbackSearchBar: View {
 }
 
 /// Herdr-style floating dual-pill bottom key dock for compact iOS terminals.
-private struct CalmTerminalFloatingDock: View {
+struct CalmTerminalFloatingDock: View {
     let live: LiveSession
     let theme: TerminalTheme
     let isKeyboardActive: Bool
@@ -1909,6 +1962,12 @@ private struct CalmTerminalFloatingDock: View {
         .padding(.horizontal, 14)
         .padding(.top, 6)
         .padding(.bottom, 8)
+        .onAppear {
+            syncModifiersFromBar()
+        }
+        .onChange(of: isKeyboardActive) { _, _ in
+            syncModifiersFromBar()
+        }
     }
 
     private var leftQuickKeysPill: some View {
@@ -1967,25 +2026,29 @@ private struct CalmTerminalFloatingDock: View {
 
     private var pageOneKeys: some View {
         HStack(spacing: 0) {
-            dockTextKey("esc", accessibilityLabel: "Escape") {
+            dockPageOneTextKey("esc", accessibilityLabel: "Escape") {
                 emitBytes(KeyEncoder.escape)
             }
-            dockModifierKey("ctrl", active: ctrlActive, accessibilityLabel: "Control") {
-                AppHaptics.impact(.medium)
-                ctrlActive.toggle()
+            Spacer(minLength: 2)
+            dockPageOneModifierKey("ctrl", active: ctrlActive, accessibilityLabel: "Control") {
+                toggleBarModifier(accessibilityLabel: "Control")
             }
-            dockModifierKey("alt", active: altActive, accessibilityLabel: "Alt") {
-                AppHaptics.impact(.medium)
-                altActive.toggle()
+            Spacer(minLength: 2)
+            dockPageOneModifierKey("alt", active: altActive, accessibilityLabel: "Alt") {
+                toggleBarModifier(accessibilityLabel: "Alt")
             }
-            dockTextKey("tab", accessibilityLabel: "Tab") {
+            Spacer(minLength: 2)
+            dockPageOneTextKey("tab", accessibilityLabel: "Tab") {
                 emitBytes(KeyEncoder.tab)
             }
-            dockTextKey("⇧tab", accessibilityLabel: "Shift Tab") {
+            Spacer(minLength: 2)
+            dockPageOneTextKey("⇧tab", accessibilityLabel: "Shift Tab") {
                 emitBytes([0x1B, 0x5B, 0x5A])
             }
+            Spacer(minLength: 2)
             arrowPadTriggerButton
         }
+        .padding(.horizontal, 2)
     }
 
     private var pageTwoKeys: some View {
@@ -2023,7 +2086,8 @@ private struct CalmTerminalFloatingDock: View {
             Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(showArrowPad ? warmAmber : theme.foregroundColor)
-                .frame(maxWidth: .infinity, minHeight: 32)
+                .padding(.horizontal, 5)
+                .frame(minWidth: 26, minHeight: 32)
                 .background(
                     showArrowPad ? warmAmber.opacity(0.16) : .clear,
                     in: Capsule()
@@ -2105,9 +2169,7 @@ private struct CalmTerminalFloatingDock: View {
     private var rightActionPill: some View {
         HStack(spacing: 2) {
             Button {
-                AppHaptics.impact(.light)
-                clearModifiers()
-                live.controller.send([0x0D])
+                emitBytes([0x0D])
             } label: {
                 Image(systemName: "return")
                     .font(.system(size: 15, weight: .semibold))
@@ -2145,6 +2207,57 @@ private struct CalmTerminalFloatingDock: View {
         .shadow(color: shadowColor, radius: 12, x: 0, y: 4)
     }
 
+    private func dockPageOneTextKey(
+        _ title: String,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(theme.foregroundColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 3)
+                .frame(minHeight: 32)
+                .fixedSize(horizontal: true, vertical: false)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private func dockPageOneModifierKey(
+        _ title: String,
+        active: Bool,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: active ? .bold : .medium, design: .monospaced))
+                .foregroundStyle(active ? warmAmber : theme.foregroundColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 5)
+                .frame(minHeight: 32)
+                .fixedSize(horizontal: true, vertical: false)
+                .background(
+                    active ? warmAmber.opacity(0.16) : .clear,
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(active ? warmAmber.opacity(0.45) : .clear, lineWidth: 0.75)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(active ? "Active" : "Off")
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
     private func dockTextKey(
         _ title: String,
         accessibilityLabel: String,
@@ -2180,42 +2293,60 @@ private struct CalmTerminalFloatingDock: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
-    private func dockModifierKey(
-        _ title: String,
-        active: Bool,
-        accessibilityLabel: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: active ? .bold : .medium, design: .monospaced))
-                .foregroundStyle(active ? warmAmber : theme.foregroundColor)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 32)
-                .background(
-                    active ? warmAmber.opacity(0.16) : .clear,
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(active ? warmAmber.opacity(0.45) : .clear, lineWidth: 0.75)
-                )
-                .contentShape(Rectangle())
+    private func syncModifiersFromBar() {
+        ctrlActive = live.bar.ctrlActive || live.controller.controlModifier
+        altActive = live.bar.altActive || live.controller.metaModifier
+    }
+
+    private func toggleBarModifier(accessibilityLabel: String) {
+        if let button = Self.findButton(in: live.bar, accessibilityLabel: accessibilityLabel) {
+            button.sendActions(for: .touchUpInside)
+        } else {
+            AppHaptics.impact(.medium)
+            if accessibilityLabel == "Control" {
+                live.controller.controlModifier.toggle()
+            } else if accessibilityLabel == "Alt" {
+                live.controller.metaModifier.toggle()
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityValue(active ? "Active" : "Off")
-        .accessibilityAddTraits(active ? .isSelected : [])
+        syncModifiersFromBar()
+    }
+
+    private static func findButton(in view: UIView, accessibilityLabel: String) -> UIButton? {
+        if let button = view as? UIButton, button.accessibilityLabel == accessibilityLabel {
+            return button
+        }
+        for subview in view.subviews {
+            if let match = findButton(in: subview, accessibilityLabel: accessibilityLabel) {
+                return match
+            }
+        }
+        return nil
     }
 
     private func clearModifiers() {
-        ctrlActive = false
-        altActive = false
+        if !live.bar.ctrlLocked {
+            live.controller.controlModifier = false
+        }
+        if !live.bar.altLocked {
+            live.controller.metaModifier = false
+        }
+        ctrlActive = live.bar.ctrlLocked
+        altActive = live.bar.altLocked
+    }
+
+    nonisolated static func encodeDockBytes(_ bytes: [UInt8], ctrl: Bool, alt: Bool) -> [UInt8] {
+        var out = bytes
+        if ctrl, bytes.count == 1, let scalar = UnicodeScalar(Int(bytes[0])),
+           let ctrlBytes = KeyEncoder.ctrl(Character(scalar)) {
+            out = ctrlBytes
+        }
+        return alt ? KeyEncoder.meta(out) : out
     }
 
     private func emitBytes(_ bytes: [UInt8]) {
         AppHaptics.impact(.light)
-        let out = altActive ? KeyEncoder.meta(bytes) : bytes
+        let out = Self.encodeDockBytes(bytes, ctrl: ctrlActive, alt: altActive)
         clearModifiers()
         live.controller.send(out)
     }
@@ -2229,7 +2360,12 @@ private struct CalmTerminalFloatingDock: View {
 
     private func emitArrow(_ direction: KeyEncoder.Arrow) {
         AppHaptics.impact(.light)
-        let out = KeyEncoder.arrow(direction, applicationCursor: false, ctrl: ctrlActive, alt: altActive)
+        let out = KeyEncoder.arrow(
+            direction,
+            applicationCursor: live.controller.isApplicationCursorMode,
+            ctrl: ctrlActive,
+            alt: altActive
+        )
         clearModifiers()
         live.controller.send(out)
     }

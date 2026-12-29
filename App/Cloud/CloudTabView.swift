@@ -80,11 +80,12 @@ struct CloudTabView: View {
 
     private var regularSplitLayout: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 0) {
+            NavigationStack {
                 DigitalOceanView(
                     onOpenTokenSettings: { showingTokensSheet = true },
                     showsInlineHeaderActions: true
                 )
+                .toolbar(.hidden, for: .navigationBar)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -92,58 +93,16 @@ struct CloudTabView: View {
                 .fill(palette.hairline)
                 .frame(width: 0.5)
 
-            VStack(spacing: 0) {
-                providerPaneHeader(
-                    title: Provider.cloudflare.rawValue,
-                    symbolName: "globe",
-                    tint: .orange,
-                    isConnected: authState.hasCloudflareToken
+            NavigationStack {
+                CloudflareView(
+                    onOpenTokenSettings: { showingTokensSheet = true },
+                    showsInlineHeaderActions: true
                 )
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(height: 0.5)
-                CloudflareView(onOpenTokenSettings: { showingTokensSheet = true })
+                .toolbar(.hidden, for: .navigationBar)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(palette.surfaceCanvas)
-    }
-
-    private func providerPaneHeader(
-        title: String,
-        symbolName: String,
-        tint: Color,
-        isConnected: Bool
-    ) -> some View {
-        HStack(spacing: 10) {
-            ProSquircleIcon(
-                symbolName: symbolName,
-                tint: tint,
-                size: .compact,
-                theme: theme,
-                statusLED: isConnected ? palette.healthy : nil,
-                statusGlow: isConnected
-            )
-
-            Text(title)
-                .font(.headline)
-
-            Spacer()
-
-            Text(isConnected ? "Connected" : "Token Required")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(isConnected ? palette.healthy : .secondary)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(minHeight: 52)
-        .background {
-            if palette.isDark {
-                palette.surfaceCanvas
-            } else {
-                Rectangle().fill(.bar)
-            }
-        }
     }
 
     private var providerPickerBar: some View {

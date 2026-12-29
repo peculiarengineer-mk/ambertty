@@ -457,9 +457,12 @@ struct ServerPulseSheet: View {
             calmProgressBar(fraction: usedFraction, tint: tint)
 
             HStack(spacing: 8) {
-                Text("\(ServerPulseHelper.formatBytes(usedBytes)) of \(ServerPulseHelper.formatBytes(totalBytes)) used (\(pctInt)%)")
+                Text("\(ServerPulseHelper.formatBytes(usedBytes)) / \(ServerPulseHelper.formatBytes(totalBytes)) (\(pctInt)%)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(secondaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .layoutPriority(1)
 
                 Spacer(minLength: 4)
 
@@ -977,7 +980,7 @@ private struct DockerContainerLogsSheet: View {
                                 .strokeBorder(borderColor, lineWidth: 1)
                         )
                         .padding(14)
-                        .onChange(of: logsText) { _, _ in
+                        .onChange(of: logsText, initial: true) { _, _ in
                             proxy.scrollTo("logs-bottom", anchor: .bottom)
                         }
                     }

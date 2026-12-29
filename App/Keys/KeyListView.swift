@@ -217,9 +217,13 @@ struct KeyListView: View {
         keysList
             .sheet(isPresented: $showGenerate, onDismiss: reload) {
                 KeyGenerateView()
+                    .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                    .tint(palette.accent)
             }
             .sheet(isPresented: $showImport, onDismiss: reload) {
                 KeyImportView()
+                    .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                    .tint(palette.accent)
             }
             .sheet(item: $installingKey) { key in
                 SSHKeyInstallerSheet(key: key)
@@ -244,10 +248,9 @@ struct KeyListView: View {
             } message: {
                 Text(pushSuccessMessage ?? "")
             }
-            .confirmationDialog(
+            .alert(
                 "Turn off iCloud sync?",
                 isPresented: Binding(get: { confirmOff != nil }, set: { if !$0 { confirmOff = nil } }),
-                titleVisibility: .visible,
                 presenting: confirmOff
             ) { key in
                 Button("Turn Off Sync", role: .destructive) { setSync(false, key) }
@@ -255,10 +258,9 @@ struct KeyListView: View {
             } message: { _ in
                 Text("This removes the key from your other devices. It stays on this one.")
             }
-            .confirmationDialog(
+            .alert(
                 confirmDeleteTitle,
                 isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
-                titleVisibility: .visible,
                 presenting: confirmDelete
             ) { key in
                 Button("Delete Key", role: .destructive) { deleteKey(key) }
@@ -266,10 +268,9 @@ struct KeyListView: View {
             } message: { key in
                 Text(deleteWarningMessage(for: key))
             }
-            .confirmationDialog(
+            .alert(
                 "Clear saved passphrase?",
                 isPresented: Binding(get: { confirmClearPassphrase != nil }, set: { if !$0 { confirmClearPassphrase = nil } }),
-                titleVisibility: .visible,
                 presenting: confirmClearPassphrase
             ) { key in
                 Button("Clear Passphrase", role: .destructive) { clearPassphrase(for: key) }
@@ -311,8 +312,15 @@ struct KeyListView: View {
                 } description: {
                     Text("Generate a Secure Enclave or Ed25519 key on this device, or import an existing OpenSSH private key.")
                 } actions: {
-                    Button("Generate Key") { showGenerate = true }
-                        .buttonStyle(.borderedProminent)
+                    Button {
+                        showGenerate = true
+                    } label: {
+                        Text("Generate Key")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(palette.proBrandAmberButtonInk)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.proBrandAmber)
                     Button("Import Key") { showImport = true }
                         .buttonStyle(.bordered)
                 }
@@ -370,15 +378,15 @@ struct KeyListView: View {
         position: KeyGroupedRowPosition
     ) -> some View {
         keyRow(for: key)
-            .padding(.leading, 14)
-            .padding(.trailing, 8)
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
             .padding(.vertical, 9)
             .frame(minHeight: 58)
             .background(
                 KeyGroupedRowBackground(
                     position: position,
                     theme: theme,
-                    dividerLeadingInset: 62
+                    dividerLeadingInset: 58
                 )
             )
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
@@ -428,7 +436,7 @@ struct KeyListView: View {
         let isCopied = copiedKeyID == key.id
         let isSecureEnclave = key.type == .secureEnclaveP256
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             ProSquircleIcon(
                 symbolName: isSecureEnclave ? "cpu" : "key.fill",
                 tint: isSecureEnclave ? palette.healthy : palette.proBrandAmber,
@@ -456,10 +464,11 @@ struct KeyListView: View {
                     .foregroundStyle(subtitleColor)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
             }
+            .layoutPriority(1)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            HStack(spacing: 2) {
+            HStack(spacing: 0) {
                 if pushingKeyID == key.id {
                     ProgressView()
                         .controlSize(.small)
@@ -474,8 +483,8 @@ struct KeyListView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(isCopied ? palette.healthy : subtitleColor)
                             .contentTransition(.symbolEffect(.replace))
-                            .frame(width: 34, height: 34)
-                            .frame(minWidth: 38, minHeight: ProDesign.Layout.minTapTarget)
+                            .frame(width: 32, height: 34)
+                            .frame(minWidth: 32, minHeight: 40)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
@@ -490,8 +499,8 @@ struct KeyListView: View {
                     Image(systemName: "ellipsis")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(ellipsisColor)
-                        .frame(width: 32, height: 32)
-                        .frame(minWidth: 38, minHeight: ProDesign.Layout.minTapTarget)
+                        .frame(width: 28, height: 34)
+                        .frame(minWidth: 30, minHeight: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)

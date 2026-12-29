@@ -14,6 +14,7 @@ struct CloudflareView: View {
     }
 
     let onOpenTokenSettings: () -> Void
+    var showsInlineHeaderActions: Bool = false
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
@@ -36,28 +37,44 @@ struct CloudflareView: View {
     @State private var tunnelsError: String?
 
     var body: some View {
-        Group {
-            if authState.hasCloudflareToken {
-                connectedContent
-            } else {
-                CloudTokenOnboardingCard(
-                    symbolName: "cloud.fill",
-                    tint: .orange,
-                    title: "Connect Cloudflare",
-                    subtitle: "Manage DNS zone records with 1-tap Droplet IPs and inspect Zero Trust Tunnels.",
-                    scopes: CloudScopeRequirement.cloudflare,
-                    placeholder: "Cloudflare API Token",
-                    buttonTitle: "Verify & Connect",
-                    tokenInput: $tokenInput,
-                    isConnecting: isConnectingToken,
-                    errorMessage: tokenError,
-                    onConnect: {
-                        Task { await connectWithToken() }
-                    }
-                )
+        VStack(spacing: 0) {
+            if showsInlineHeaderActions {
+                inlinePaneHeader
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(height: 0.5)
+            }
+
+            Group {
+                if authState.hasCloudflareToken {
+                    connectedContent
+                } else {
+                    CloudTokenOnboardingCard(
+                        symbolName: "cloud.fill",
+                        tint: .orange,
+                        title: "Connect Cloudflare",
+                        subtitle: "Manage DNS zone records with 1-tap Droplet IPs and inspect Zero Trust Tunnels.",
+                        scopes: CloudScopeRequirement.cloudflare,
+                        placeholder: "Cloudflare API Token",
+                        buttonTitle: "Verify & Connect",
+                        tokenInput: $tokenInput,
+                        isConnecting: isConnectingToken,
+                        errorMessage: tokenError,
+                        onConnect: {
+                            Task { await connectWithToken() }
+                        }
+                    )
+                }
             }
         }
         .background(palette.surfaceCanvas)
+        .toolbar {
+            if !showsInlineHeaderActions && authState.hasCloudflareToken {
+                ToolbarItem(placement: .topBarTrailing) {
+                    refreshResourcesButton
+                }
+            }
+        }
         .task(id: authState.hasCloudflareToken) {
             if authState.hasCloudflareToken {
                 await loadResources(showSpinner: zones.isEmpty && tunnels.isEmpty)
@@ -68,6 +85,68 @@ struct CloudflareView: View {
                 tunnelsError = nil
             }
         }
+    }
+
+    private var inlinePaneHeader: some View {
+        let isConnected = authState.hasCloudflareToken
+        return HStack(spacing: 10) {
+            ProSquircleIcon(
+                symbolName: "globe",
+                tint: .orange,
+                size: .compact,
+                theme: theme,
+                statusLED: isConnected ? palette.healthy : nil,
+                statusGlow: isConnected
+            )
+
+            Text("Cloudflare")
+                .font(.headline)
+
+            Spacer(minLength: 8)
+
+            if isConnected {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Text("Connected")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.healthy)
+                        .lineLimit(1)
+                }
+
+                refreshResourcesButton
+                    .labelStyle(.iconOnly)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            } else {
+                Text("Token Required")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(minHeight: 52)
+        .background {
+            if palette.isDark {
+                palette.surfaceCanvas
+            } else {
+                Rectangle().fill(.bar)
+            }
+        }
+    }
+
+    private var refreshResourcesButton: some View {
+        Button {
+            AppHaptics.impact(.light)
+            Task { await loadResources(showSpinner: false) }
+        } label: {
+            if isLoading && (!zones.isEmpty || !tunnels.isEmpty) {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+        }
+        .disabled(isLoading)
     }
 
     private var connectedContent: some View {
@@ -193,19 +272,31 @@ struct CloudflareView: View {
                 .foregroundStyle(.red)
 
             HStack(spacing: 10) {
-                Button("Retry") {
+                Button {
                     AppHaptics.impact(.light)
                     Task { await loadResources(showSpinner: true) }
+                } label: {
+                    Text("Retry")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.pillFill(for: palette.accent), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.borderless)
 
-                Button("Cloud Tokens") {
+                Button {
                     AppHaptics.impact(.light)
                     onOpenTokenSettings()
+                } label: {
+                    Text("Cloud Tokens")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.borderless)
             }
         }
         .padding(.vertical, 2)
@@ -411,8 +502,22 @@ struct CloudflareDNSRecordsView: View {
         .searchable(text: $search, prompt: "Filter by name, type, or content")
         .navigationTitle(zone.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    AppHaptics.impact(.light)
+                    Task { await loadRecords(showSpinner: false) }
+                } label: {
+                    if isLoading && !records.isEmpty {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                }
+                .disabled(isLoading)
+
                 Button {
                     AppHaptics.impact(.light)
                     editorTarget = .create
@@ -445,10 +550,9 @@ struct CloudflareDNSRecordsView: View {
             .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
             .tint(theme.accentColor)
         }
-        .confirmationDialog(
+        .alert(
             "Delete DNS record?",
             isPresented: Binding(get: { confirmingDelete != nil }, set: { if !$0 { confirmingDelete = nil } }),
-            titleVisibility: .visible,
             presenting: confirmingDelete
         ) { record in
             Button("Delete \(record.type) Record", role: .destructive) {
@@ -1092,6 +1196,23 @@ struct CloudflareTunnelDetailView: View {
         }
         .navigationTitle(tunnel.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    AppHaptics.impact(.light)
+                    Task { await loadIngress(showSpinner: false) }
+                } label: {
+                    if isLoading && !rules.isEmpty {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                }
+                .disabled(isLoading)
+            }
+        }
         .task {
             await loadIngress(showSpinner: rules.isEmpty)
         }
@@ -1128,11 +1249,16 @@ struct CloudflareTunnelDetailView: View {
                             openURL(safariURL)
                         } label: {
                             Label("Open in Safari", systemImage: "safari")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(palette.pillFill(for: palette.accent), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.borderless)
                     }
 
+                    let copyTint = isCopied ? palette.healthy : palette.accent
                     Button {
                         copyHostname(hostname, ruleID: rule.id)
                     } label: {
@@ -1140,12 +1266,14 @@ struct CloudflareTunnelDetailView: View {
                             isCopied ? "Copied" : "Copy Hostname",
                             systemImage: isCopied ? "checkmark" : "doc.on.doc"
                         )
-                        .foregroundStyle(isCopied ? Color.green : Color.accentColor)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(copyTint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.pillFill(for: copyTint), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.borderless)
                 }
-                .font(.footnote)
             }
         }
         .padding(.vertical, 4)

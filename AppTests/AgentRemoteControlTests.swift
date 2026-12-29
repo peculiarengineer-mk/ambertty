@@ -424,4 +424,97 @@ final class AgentRemoteControlTests: XCTestCase {
             .send
         )
     }
+
+    func testCompactHeaderSubtitleAvoidsDuplicatingAgentName() {
+        let standardItem = makeItem(
+            hostLabel: "Mac Studio M4 Max",
+            sessionName: "termapp-ai-claude-ambertty",
+            status: .working
+        )
+        // displayTitle is "Claude Code · ambertty", which already includes "Claude Code".
+        XCTAssertEqual(
+            AgentRemoteControlView.compactHeaderSubtitle(for: standardItem),
+            "Mac Studio M4 Max"
+        )
+
+        let noHostItem = makeItem(
+            hostLabel: "   ",
+            sessionName: "termapp-ai-claude-ambertty",
+            status: .idle
+        )
+        XCTAssertEqual(
+            AgentRemoteControlView.compactHeaderSubtitle(for: noHostItem),
+            "termapp-ai-claude-ambertty"
+        )
+    }
+
+    func testComposerReturnKeyRoutingQueuesOnBareReturnWhenWorking() {
+        XCTAssertEqual(
+            AgentChatComposerSection.resolveReturnKeyRoute(
+                primaryActionMode: .sendWithQueue,
+                isBareReturn: true,
+                canSend: true,
+                canQueue: true
+            ),
+            .queue
+        )
+        XCTAssertEqual(
+            AgentChatComposerSection.resolveReturnKeyRoute(
+                primaryActionMode: .sendWithQueue,
+                isBareReturn: false,
+                canSend: true,
+                canQueue: true
+            ),
+            .send
+        )
+        XCTAssertEqual(
+            AgentChatComposerSection.resolveReturnKeyRoute(
+                primaryActionMode: .send,
+                isBareReturn: true,
+                canSend: true,
+                canQueue: false
+            ),
+            .send
+        )
+        XCTAssertEqual(
+            AgentChatComposerSection.resolveReturnKeyRoute(
+                primaryActionMode: .stop,
+                isBareReturn: true,
+                canSend: false,
+                canQueue: false
+            ),
+            .ignore
+        )
+    }
+
+    func testShouldSuppressActiveSessionPillCoversPushedAndSplitPane() {
+        XCTAssertTrue(AgentRemoteControlView.shouldSuppressActiveSessionPill(for: .pushed))
+        XCTAssertTrue(AgentRemoteControlView.shouldSuppressActiveSessionPill(for: .splitPane))
+        XCTAssertFalse(AgentRemoteControlView.shouldSuppressActiveSessionPill(for: .sheet))
+    }
+
+    func testLaunchDetachedCommandForReattachUsesIdempotentHasSessionOrCreate() {
+        let agent = AIAgentDescriptor(builtIn: .claude)
+
+        let reattachCmd = LaunchAIAgentSheet.detachedLaunchCommand(
+            agent: agent,
+            workingDirectory: "~/projects/demo",
+            extraArgs: "",
+            sessionName: "termapp-ai-claude-demo",
+            reattachExisting: true
+        )
+        XCTAssertTrue(reattachCmd.contains("if ! tmux has-session -t"))
+        XCTAssertTrue(reattachCmd.contains("tmux new-session -d -s"))
+        XCTAssertFalse(reattachCmd.contains("while tmux has-session"))
+
+        let freshCmd = LaunchAIAgentSheet.detachedLaunchCommand(
+            agent: agent,
+            workingDirectory: "~/projects/demo",
+            extraArgs: "",
+            sessionName: "termapp-ai-claude-demo",
+            reattachExisting: false
+        )
+        XCTAssertTrue(freshCmd.contains("while tmux has-session"))
+        XCTAssertTrue(freshCmd.contains("tmux new-session -d -s"))
+    }
 }

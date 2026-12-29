@@ -37,6 +37,22 @@ final class NonScrollingSelectableTextView: UITextView {
         setContentHuggingPriority(.required, for: .vertical)
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let targetWidth: CGFloat
+        if textContainer.lineBreakMode == .byClipping {
+            targetWidth = Self.unboundedLayoutExtent
+        } else {
+            targetWidth = bounds.width > 0 ? bounds.width : Self.unboundedLayoutExtent
+        }
+        let targetSize = CGSize(width: targetWidth, height: Self.unboundedLayoutExtent)
+        if abs(textContainer.size.width - targetSize.width) > 0.5
+            || abs(textContainer.size.height - targetSize.height) > 0.5 {
+            textContainer.size = targetSize
+            invalidateIntrinsicContentSize()
+        }
+    }
+
     /// Computes the exact fitted size for SwiftUI `sizeThatFits(_:uiView:context:)`.
     func fittedSize(
         forProposedWidth proposedWidth: CGFloat?,
@@ -536,8 +552,8 @@ struct SelectableRichTextView: UIViewRepresentable {
 
         // Avoid resetting attributedText on redraws/scrolls when unchanged so active selection handles stay intact.
         guard coordinator.lastFingerprint != fingerprint else { return }
-        guard uiView.selectedRange.length == 0 || coordinator.lastFingerprint != fingerprint else { return }
 
+        uiView.textContainer.lineBreakMode = wrapsLines ? .byWordWrapping : .byClipping
         uiView.linkTextAttributes = [.foregroundColor: linkColor]
 
         let rendered: NSAttributedString

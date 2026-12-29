@@ -45,6 +45,23 @@ public final class TerminalController {
     /// Sends bytes to the remote side as if typed.
     public func send(_ bytes: [UInt8]) { io?.send(bytes) }
 
+    /// Whether the attached terminal currently uses DECCKM application cursor keys (`ESC O A/B/C/D`).
+    public var isApplicationCursorMode: Bool {
+        view?.getTerminal().applicationCursor ?? false
+    }
+
+    /// Mirrors SwiftTerm's sticky control modifier so external floating key docks stay synced with `ExtraKeysBar`.
+    public var controlModifier: Bool {
+        get { view?.controlModifier ?? false }
+        set { view?.controlModifier = newValue }
+    }
+
+    /// Mirrors SwiftTerm's sticky alt/meta modifier so external floating key docks stay synced with `ExtraKeysBar`.
+    public var metaModifier: Bool {
+        get { view?.metaModifier ?? false }
+        set { view?.metaModifier = newValue }
+    }
+
     /// Extracts all scrollback and visible viewport lines from the attached terminal buffer in top-to-bottom order.
     /// Trailing unwritten empty viewport rows are trimmed so indices remain 1-to-1 with SwiftTerm buffer rows.
     public func scrollbackLines() -> [String] {

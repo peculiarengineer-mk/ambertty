@@ -67,14 +67,30 @@ final class KeyEncodingTests: XCTestCase {
         let tokens = [Notification.Name.termNewTab, .termCloseTab].map { n in
             center.addObserver(forName: n, object: nil, queue: nil) { posted.append($0.name) }
         }
+        @MainActor final class QuickSwitcherRecorder {
+            var count = 0
+            var objectWasNil = false
+        }
+        let quickSwitcher = QuickSwitcherRecorder()
+        let quickSwitcherToken = center.addObserver(forName: .termOpenQuickSwitcher, object: nil, queue: nil) { note in
+            let isNil = (note.object == nil)
+            MainActor.assumeIsolated {
+                quickSwitcher.count += 1
+                quickSwitcher.objectWasNil = isNil
+            }
+        }
         let other = NSObject(), mine = NSObject()
         var otherHeard = false, mineHeard = false
         let scoped = center.addObserver(forName: .termNewTab, object: other, queue: nil) { _ in otherHeard = true }
         let own = center.addObserver(forName: .termNewTab, object: mine, queue: nil) { _ in mineHeard = true }
-        defer { center.removeObserver(scoped); center.removeObserver(own) }
-        defer { tokens.forEach(center.removeObserver) }
+        defer {
+            center.removeObserver(scoped)
+            center.removeObserver(own)
+            center.removeObserver(quickSwitcherToken)
+            tokens.forEach(center.removeObserver)
+        }
         let cmds = HardwareKeyCommands.commands(action: #selector(NSObject.description))
-        XCTAssertEqual(cmds.count, 15)
+        XCTAssertEqual(cmds.count, 16)
         HardwareKeyCommands.handle(cmds[0], controller: nil, center: center)
         HardwareKeyCommands.handle(cmds[1], controller: nil, center: center)
         XCTAssertEqual(posted, [.termNewTab, .termCloseTab])
@@ -83,9 +99,44 @@ final class KeyEncodingTests: XCTestCase {
         XCTAssertTrue(mineHeard, "a window observing its own scene hears its commands")
         XCTAssertFalse(otherHeard, "another window does not")
 
+        // Cmd+K must open Quick Switcher (termapp.openQuickSwitcher, object: nil) and NOT clear the terminal.
+        let quickSwitcherCmd = cmds.first { $0.input == "k" && $0.modifierFlags == .command }
+        let clearCmd = cmds.first { $0.input == "k" && $0.modifierFlags == [.command, .shift] }
+        XCTAssertNotNil(quickSwitcherCmd)
+        XCTAssertNotNil(clearCmd)
+        XCTAssertEqual(quickSwitcherCmd?.wantsPriorityOverSystemBehavior, true)
+        XCTAssertEqual(clearCmd?.wantsPriorityOverSystemBehavior, true)
+        XCTAssertEqual(Notification.Name.termOpenQuickSwitcher.rawValue, "termapp.openQuickSwitcher")
+
+        let view = HostTerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        defer { view.updateUiClosed() }
+        let controller = TerminalController()
+        controller.view = view
+        view.feed(text: "keep-my-output\r\n")
+        XCTAssertTrue(controller.scrollbackLines().contains { $0.contains("keep-my-output") })
+
+        if let quickSwitcherCmd {
+            HardwareKeyCommands.handle(quickSwitcherCmd, controller: controller, scope: mine, center: center)
+        }
+        XCTAssertEqual(quickSwitcher.count, 1)
+        XCTAssertTrue(quickSwitcher.objectWasNil)
+        XCTAssertTrue(
+            controller.scrollbackLines().contains { $0.contains("keep-my-output") },
+            "Cmd+K must never wipe the terminal buffer"
+        )
+
+        // Cmd+Shift+K clears the terminal without posting Quick Switcher.
+        if let clearCmd {
+            HardwareKeyCommands.handle(clearCmd, controller: controller, scope: mine, center: center)
+        }
+        XCTAssertEqual(quickSwitcher.count, 1)
+        XCTAssertFalse(
+            controller.scrollbackLines().contains { $0.contains("keep-my-output") },
+            "Cmd+Shift+K should clear the terminal buffer"
+        )
+
         let increasePlus = cmds.first { $0.input == "+" && $0.modifierFlags == [.command, .shift] }
         XCTAssertNotNil(increasePlus)
-        let controller = TerminalController()
         if let increasePlus {
             HardwareKeyCommands.handle(increasePlus, controller: controller, center: center)
         }
@@ -98,6 +149,32 @@ final class KeyEncodingTests: XCTestCase {
         let wrongModifiers = UIKeyCommand(title: "Ignore", action: #selector(NSObject.description), input: "t", modifierFlags: [.command, .shift])
         HardwareKeyCommands.handle(wrongModifiers, controller: nil, center: center)
         XCTAssertEqual(posted, [.termNewTab, .termCloseTab, .termNewTab])
+    }
+
+    @MainActor func testControllerApplicationCursorAndModifierMirrors() {
+        let controller = TerminalController()
+        XCTAssertFalse(controller.isApplicationCursorMode)
+        XCTAssertFalse(controller.controlModifier)
+        XCTAssertFalse(controller.metaModifier)
+
+        let view = HostTerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        defer { view.updateUiClosed() }
+        controller.view = view
+
+        view.feed(text: "\u{1b}[?1h") // DECCKM enable application cursor keys
+        XCTAssertTrue(controller.isApplicationCursorMode)
+        view.feed(text: "\u{1b}[?1l") // DECCKM disable
+        XCTAssertFalse(controller.isApplicationCursorMode)
+
+        controller.controlModifier = true
+        XCTAssertTrue(view.controlModifier)
+        controller.controlModifier = false
+        XCTAssertFalse(view.controlModifier)
+
+        controller.metaModifier = true
+        XCTAssertTrue(view.metaModifier)
+        controller.metaModifier = false
+        XCTAssertFalse(view.metaModifier)
     }
 
     @MainActor func testControllerFontSizeClamping() {

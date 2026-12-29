@@ -423,4 +423,148 @@ final class AgentArtifactsTests: XCTestCase {
             "src/main.ts"
         )
     }
+
+    func testNormalizeFocusPathCrossMatchesTildeAndAbsoluteHomeDirectories() {
+        // ~/ workingDirectory matching /Users/<any>/... and /home/<any>/...
+        let macResolved = AgentArtifactsHelper.normalizeFocusPath(
+            "/Users/alice/projects/term-app/App/Foo.swift",
+            workingDirectory: "~/projects/term-app"
+        )
+        XCTAssertEqual(macResolved, "App/Foo.swift")
+        XCTAssertNotNil(
+            AgentArtifactsHelper.readFileCommand(in: "~/projects/term-app", relativePath: macResolved)
+        )
+
+        let linuxResolved = AgentArtifactsHelper.normalizeFocusPath(
+            "/home/ubuntu/projects/term-app/App/Networking/ReconnectCoordinator.swift:42:10",
+            workingDirectory: "~/projects/term-app/"
+        )
+        XCTAssertEqual(linuxResolved, "App/Networking/ReconnectCoordinator.swift")
+        XCTAssertNotNil(
+            AgentArtifactsHelper.readFileCommand(in: "~/projects/term-app", relativePath: linuxResolved)
+        )
+
+        // file:// URI with tilde workingDirectory
+        XCTAssertEqual(
+            AgentArtifactsHelper.normalizeFocusPath(
+                "file:///Users/alice/projects/term-app/AppTests/ReconnectCoordinatorTests.swift:12-28",
+                workingDirectory: "~/projects/term-app"
+            ),
+            "AppTests/ReconnectCoordinatorTests.swift"
+        )
+
+        // Absolute workingDirectory matching ~/... paths
+        XCTAssertEqual(
+            AgentArtifactsHelper.normalizeFocusPath(
+                "~/projects/term-app/App/Foo.swift",
+                workingDirectory: "/Users/alice/projects/term-app"
+            ),
+            "App/Foo.swift"
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.normalizeFocusPath(
+                "~/projects/term-app/src/main.rs:8",
+                workingDirectory: "/home/ubuntu/projects/term-app/"
+            ),
+            "src/main.rs"
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.normalizeFocusPath(
+                "~/projects/term-app/Makefile",
+                workingDirectory: "/root/projects/term-app"
+            ),
+            "Makefile"
+        )
+
+        // $HOME workingDirectory matching /Users/<any>/...
+        XCTAssertEqual(
+            AgentArtifactsHelper.normalizeFocusPath(
+                "/Users/alice/projects/term-app/App/Foo.swift",
+                workingDirectory: "$HOME/projects/term-app"
+            ),
+            "App/Foo.swift"
+        )
+
+        // Home root equivalence (~ <-> /Users/<any>)
+        XCTAssertEqual(
+            AgentArtifactsHelper.normalizeFocusPath("/Users/alice/notes.md", workingDirectory: "~"),
+            "notes.md"
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.normalizeFocusPath("~/notes.md", workingDirectory: "/Users/alice"),
+            "notes.md"
+        )
+
+        // Must NOT match partial sibling directory names or unrelated directories
+        let siblingMismatch = AgentArtifactsHelper.normalizeFocusPath(
+            "/Users/alice/projects/term-app-v2/App/Foo.swift",
+            workingDirectory: "~/projects/term-app"
+        )
+        XCTAssertEqual(siblingMismatch, "/Users/alice/projects/term-app-v2/App/Foo.swift")
+        XCTAssertNil(
+            AgentArtifactsHelper.readFileCommand(in: "~/projects/term-app", relativePath: siblingMismatch)
+        )
+
+        // Must NOT conflate two different concrete users when neither side is ~/ or $HOME
+        XCTAssertEqual(
+            AgentArtifactsHelper.normalizeFocusPath(
+                "/Users/bob/projects/term-app/App/Foo.swift",
+                workingDirectory: "/Users/alice/projects/term-app"
+            ),
+            "/Users/bob/projects/term-app/App/Foo.swift"
+        )
+
+        // Unrelated system absolute paths remain untouched and rejected by readFileCommand
+        let etcPath = AgentArtifactsHelper.normalizeFocusPath("/etc/passwd", workingDirectory: "~/projects/term-app")
+        XCTAssertEqual(etcPath, "/etc/passwd")
+        XCTAssertNil(AgentArtifactsHelper.readFileCommand(in: "~/projects/term-app", relativePath: etcPath))
+    }
+
+    func testShouldWaitForDiffsBeforeFocusDistinguishesWorkspaceFilesFromExternalArtifacts() {
+        // Workspace paths wait for loadDiffs so modified Git files open on the Diffs tab
+        XCTAssertTrue(
+            AgentArtifactsHelper.shouldWaitForDiffsBeforeFocus(
+                rawPath: "App/Networking/ReconnectCoordinator.swift",
+                workingDirectory: "~/projects/term-app"
+            )
+        )
+        XCTAssertTrue(
+            AgentArtifactsHelper.shouldWaitForDiffsBeforeFocus(
+                rawPath: "/Users/alice/projects/term-app/App/Foo.swift:12",
+                workingDirectory: "~/projects/term-app"
+            )
+        )
+        XCTAssertTrue(
+            AgentArtifactsHelper.shouldWaitForDiffsBeforeFocus(
+                rawPath: "README.md",
+                workingDirectory: "~/projects/term-app"
+            )
+        )
+
+        // External brain and Claude plan artifacts open immediately without waiting for Git diffs
+        XCTAssertFalse(
+            AgentArtifactsHelper.shouldWaitForDiffsBeforeFocus(
+                rawPath: "~/.gemini/antigravity-cli/brain/31735e9d-914d-4bfa-9b57-1e57a9338c84/plan.md",
+                workingDirectory: "~/projects/term-app"
+            )
+        )
+        XCTAssertFalse(
+            AgentArtifactsHelper.shouldWaitForDiffsBeforeFocus(
+                rawPath: "/Users/alice/.gemini/antigravity/brain/31735e9d-914d-4bfa-9b57-1e57a9338c84/mockup.png",
+                workingDirectory: "~/projects/term-app"
+            )
+        )
+        XCTAssertFalse(
+            AgentArtifactsHelper.shouldWaitForDiffsBeforeFocus(
+                rawPath: "~/.claude/plans/refactor-auth.md",
+                workingDirectory: "~/projects/term-app"
+            )
+        )
+        XCTAssertFalse(
+            AgentArtifactsHelper.shouldWaitForDiffsBeforeFocus(
+                rawPath: "   ",
+                workingDirectory: "~/projects/term-app"
+            )
+        )
+    }
 }

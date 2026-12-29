@@ -2335,4 +2335,89 @@ final class AgentTranscriptParserTests: XCTestCase {
         XCTAssertNil(AgentTranscriptParser.extractLiveActivityLabel(from: ""))
         XCTAssertNil(AgentTranscriptParser.extractLiveActivityLabel(from: "   \n\n  "))
     }
+
+    func testStrippingTrailingInteractiveQuestionRemovesDuplicatePromptAndOptions() throws {
+        let transcript = """
+        ❯ Run the migration script
+        I inspected the schema and found two safe migration strategies.
+
+        How would you like to proceed?
+        ❯ 1. Apply the incremental migration now
+          2. Generate a dry-run SQL preview first
+          3. Cancel
+        """
+        let question = try XCTUnwrap(AgentTranscriptParser.parseInteractiveQuestion(from: transcript))
+        let parsedBlocks = AgentTranscriptParser.parse(transcript)
+        let displayed = AgentTranscriptParser.blocksForDisplay(
+            parsedBlocks,
+            activeDecisionQuestion: question
+        )
+
+        let lastAssistantText = displayed.compactMap { block -> String? in
+            if case .assistantMessage(_, let text) = block { return text }
+            return nil
+        }.last
+
+        XCTAssertEqual(
+            lastAssistantText,
+            "I inspected the schema and found two safe migration strategies."
+        )
+
+        // When the decision card is dismissed (activeDecisionQuestion == nil), original blocks remain intact.
+        let unstripped = AgentTranscriptParser.blocksForDisplay(
+            parsedBlocks,
+            activeDecisionQuestion: nil
+        )
+        XCTAssertEqual(unstripped, parsedBlocks)
+
+        // When the last assistant message contains ONLY the question + options, omit the empty block.
+        let promptOnlyBlocks: [AgentChatBlock] = [
+            .userMessage(id: "u-0", text: "Deploy"),
+            .assistantMessage(
+                id: "a-1",
+                text: """
+                How would you like to proceed?
+                ❯ 1. Apply the incremental migration now
+                  2. Generate a dry-run SQL preview first
+                  3. Cancel
+                """
+            ),
+        ]
+        let promptOnlyDisplayed = AgentTranscriptParser.blocksForDisplay(
+            promptOnlyBlocks,
+            activeDecisionQuestion: question
+        )
+        XCTAssertEqual(promptOnlyDisplayed.count, 1)
+        if case .userMessage(_, let text) = promptOnlyDisplayed[0] {
+            XCTAssertEqual(text, "Deploy")
+        } else {
+            XCTFail("Expected only the user message to remain")
+        }
+    }
+
+    func testRichMarkdownStylerParsesCursorPrefixedNumberedChoicesWithoutGluingOntoParagraph() {
+        let text = """
+        Which approach do you prefer?
+        ❯ 1. Incremental refactor
+          2. Full rewrite
+        › 3. Skip for now
+        > 4. Ask later
+        > Regular blockquote line
+        """
+
+        let reflowed = AgentRichMarkdownStyler.reflowLines(text)
+        XCTAssertEqual(reflowed.count, 6)
+        XCTAssertEqual(reflowed[0], "Which approach do you prefer?")
+        XCTAssertEqual(reflowed[1], "❯ 1. Incremental refactor")
+
+        let parsed = AgentRichMarkdownStyler.parseLines(text)
+        XCTAssertEqual(parsed, [
+            .paragraph("Which approach do you prefer?"),
+            .numbered(indent: 0, number: "1", text: "Incremental refactor"),
+            .numbered(indent: 1, number: "2", text: "Full rewrite"),
+            .numbered(indent: 0, number: "3", text: "Skip for now"),
+            .numbered(indent: 0, number: "4", text: "Ask later"),
+            .blockquote("Regular blockquote line"),
+        ])
+    }
 }

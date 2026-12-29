@@ -15,16 +15,29 @@ private struct SessionActionsBridgeReader: View {
     let bridge: WorkspaceSessionActions
     @Environment(\.openSessionTab) private var openSessionTab
     @Environment(\.connectHost) private var connectHost
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
+        let _ = syncBridge()
         Color.clear
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .onAppear {
-                bridge.openSessionTab = openSessionTab
-                bridge.connectHost = connectHost
+                syncBridge()
             }
+            .onChange(of: horizontalSizeClass) { _, _ in
+                syncBridge()
+            }
+            .onChange(of: verticalSizeClass) { _, _ in
+                syncBridge()
+            }
+    }
+
+    private func syncBridge() {
+        bridge.openSessionTab = openSessionTab
+        bridge.connectHost = connectHost
     }
 }
 
@@ -96,6 +109,7 @@ struct RootView: View {
     @State private var pendingVNCAfterDismiss: GlobalQuickSwitcherVNCEntry?
     @State private var activeQuickSwitcherVNC: QuickSwitcherVNCLaunch?
     @State private var pendingQuickSwitcherVNCTunnel: PendingQuickSwitcherVNCTunnel?
+    @State private var queuedQuickSwitcherVNC: QuickSwitcherVNCLaunch?
     @State private var showingQuickSwitcherPaywall = false
     @State private var sessionActions = WorkspaceSessionActions()
     @State private var screenAwake = ScreenAwakeController()
@@ -252,6 +266,9 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .termPresentGlobalQuickSwitcher)) { _ in
             presentQuickSwitcherIfAllowed()
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("termapp.openQuickSwitcher"))) { _ in
+            presentQuickSwitcherIfAllowed()
+        }
         .onOpenURL { url in
             if let link = TermAppDeepLink.parse(url) {
                 DeepLinkRouter.shared.enqueue(link)
@@ -265,26 +282,28 @@ struct RootView: View {
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 .tint(palette.accent)
         }
-        .sheet(item: $pendingQuickSwitcherVNCTunnel) { pending in
+        .sheet(item: $pendingQuickSwitcherVNCTunnel, onDismiss: {
+            guard let next = queuedQuickSwitcherVNC else { return }
+            queuedQuickSwitcherVNC = nil
+            activeQuickSwitcherVNC = next
+        }) { pending in
             NavigationStack {
                 HostConnectionView(
                     host: pending.sshHost,
                     onConnected: { liveID in
-                        pendingQuickSwitcherVNCTunnel = nil
-                        guard let live = sessions.session(id: liveID),
-                              let sshConn = live.session as? SSHConnection else {
-                            return
-                        }
-                        let savedVNC = pending.savedVNC
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(350))
-                            activeQuickSwitcherVNC = QuickSwitcherVNCLaunch(
-                                saved: savedVNC,
+                        if let live = sessions.session(id: liveID),
+                           let sshConn = live.session as? SSHConnection {
+                            queuedQuickSwitcherVNC = QuickSwitcherVNCLaunch(
+                                saved: pending.savedVNC,
                                 tunnelConnection: sshConn
                             )
+                        } else {
+                            queuedQuickSwitcherVNC = nil
                         }
+                        pendingQuickSwitcherVNCTunnel = nil
                     },
                     onCancel: {
+                        queuedQuickSwitcherVNC = nil
                         pendingQuickSwitcherVNCTunnel = nil
                     }
                 )

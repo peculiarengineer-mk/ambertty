@@ -1,5 +1,12 @@
 import SwiftUI
 import SwiftData
+import TermUI
+import UIKit
+
+extension Notification.Name {
+    static let termFindInScrollback = Notification.Name("termapp.findInScrollback")
+    static let termClearTerminal = Notification.Name("termapp.clearTerminal")
+}
 
 @main
 struct TermApp: App {
@@ -18,10 +25,60 @@ struct TermApp: App {
     @State private var appLock = AppLockManager()
     @State private var proStore = ProStore()
 
+    private var activeWindowScene: UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    }
+
+    private func postToActiveScene(_ name: Notification.Name) {
+        guard !appLock.isLocked else { return }
+        NotificationCenter.default.post(name: name, object: activeWindowScene)
+    }
+
+    private func openQuickSwitcher() {
+        guard !appLock.isLocked else { return }
+        NotificationCenter.default.post(name: .termOpenQuickSwitcher, object: nil)
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
                 .onAppear { ReconnectCoordinator.startShared(manager: sessions, container: container) } // wiring: T9
+        }
+        #if targetEnvironment(macCatalyst)
+        .defaultSize(width: 1280, height: 840)
+        #endif
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("New Tab") {
+                    postToActiveScene(.termNewTab)
+                }
+                .keyboardShortcut("t", modifiers: .command)
+
+                Button("Quick Switcher") {
+                    openQuickSwitcher()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+            }
+
+            CommandGroup(replacing: .saveItem) {
+                Button("Close Tab") {
+                    postToActiveScene(.termCloseTab)
+                }
+                .keyboardShortcut("w", modifiers: .command)
+            }
+
+            CommandMenu("Terminal") {
+                Button("Find in Scrollback") {
+                    postToActiveScene(.termFindInScrollback)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Button("Clear Terminal") {
+                    postToActiveScene(.termClearTerminal)
+                }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+            }
         }
         .modelContainer(container) // wiring: T3
         .environment(sessions) // wiring: T8

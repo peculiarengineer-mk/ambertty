@@ -77,7 +77,7 @@ struct HostKeyMismatchView: View {
             }
             .background(.bar)
         }
-        .confirmationDialog("Replace the stored key for \(hostDisplay)?", isPresented: $confirming, titleVisibility: .visible) {
+        .alert("Replace the stored key for \(hostDisplay)?", isPresented: $confirming) {
             Button("Replace stored key", role: .destructive, action: onReplace)
             Button("Cancel", role: .cancel) {}
         } message: {

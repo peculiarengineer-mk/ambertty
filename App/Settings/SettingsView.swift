@@ -84,6 +84,30 @@ struct SettingsView: View {
         return "From $9.99/yr"
     }
 
+    private static var appLockTitle: String {
+        #if targetEnvironment(macCatalyst)
+        return "Touch ID / Password Lock"
+        #else
+        return "Face ID / Passcode Lock"
+        #endif
+    }
+
+    private static var modifierKeysInstruction: String {
+        #if targetEnvironment(macCatalyst)
+        return "To use Caps Lock as a modifier key, open System Settings › Keyboard › Keyboard Shortcuts › Modifier Keys."
+        #else
+        return "To use Caps Lock as a modifier key, open Settings › General › Keyboard › Hardware Keyboard › Modifier Keys."
+        #endif
+    }
+
+    private static var agentAlertsFooter: String {
+        #if targetEnvironment(macCatalyst)
+        return "Sends local notifications when an AI agent waits for approval or finishes responding while you are away or on another tab."
+        #else
+        return "Fires haptics and local notifications when an AI agent waits for approval or finishes responding while you are away or on another tab."
+        #endif
+    }
+
     var body: some View {
         Form {
             proSection
@@ -176,10 +200,12 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, 4)
 
+                #if !targetEnvironment(macCatalyst)
                 Toggle("Haptic Feedback", isOn: $hapticsEnabled)
                     .onChange(of: hapticsEnabled) { _, on in
                         if on { AppHaptics.impact(.light) }
                     }
+                #endif
 
                 Toggle("Keep Screen Awake", isOn: $keepScreenAwake)
                     .onChange(of: keepScreenAwake) { _, on in
@@ -208,7 +234,7 @@ struct SettingsView: View {
             } header: {
                 Text("AI Agents")
             } footer: {
-                Text("Fires haptics and local notifications when an AI agent waits for approval or finishes responding while you are away or on another tab.")
+                Text(Self.agentAlertsFooter)
             }
             .listRowBackground(listRowFill)
 
@@ -228,7 +254,7 @@ struct SettingsView: View {
             .listRowBackground(listRowFill)
 
             Section {
-                Toggle("Face ID / Passcode Lock", isOn: Binding(
+                Toggle(Self.appLockTitle, isOn: Binding(
                     get: { appLock.appLockEnabled },
                     set: { enabled in
                         if enabled {
@@ -272,7 +298,7 @@ struct SettingsView: View {
             .listRowBackground(listRowFill)
             #endif
             Section {
-                Text("To use Caps Lock as a modifier key, open Settings › General › Keyboard › Hardware Keyboard › Modifier Keys.")
+                Text(Self.modifierKeysInstruction)
                     .font(.footnote)
             }
             .listRowBackground(listRowFill)

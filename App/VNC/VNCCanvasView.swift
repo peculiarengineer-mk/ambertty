@@ -443,6 +443,18 @@ struct VNCCanvasView: UIViewRepresentable {
         scrollView.addGestureRecognizer(longPress)
         scrollView.addGestureRecognizer(threeFingerTap)
 
+        // Mac Catalyst / iPad pointer hover and secondary mouse button right-click
+        let hover = UIHoverGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleHover(_:)))
+        scrollView.addGestureRecognizer(hover)
+
+        let secondaryClick = UITapGestureRecognizer(
+            target: coordinator,
+            action: #selector(Coordinator.handleSecondaryClick(_:))
+        )
+        secondaryClick.numberOfTapsRequired = 1
+        secondaryClick.buttonMaskRequired = .secondary
+        scrollView.addGestureRecognizer(secondaryClick)
+
         coordinator.syncInteractionMode(on: scrollView)
         scrollView.updateScaleMode(displayScaleMode)
         return scrollView
@@ -635,6 +647,32 @@ struct VNCCanvasView: UIViewRepresentable {
             parent.onPointer(coords.x, coords.y, 4)
             parent.onPointer(coords.x, coords.y, 0)
             lastSentPointer = coords
+        }
+
+        @objc func handleSecondaryClick(_ gesture: UITapGestureRecognizer) {
+            guard !parent.viewOnly, let coords = mappedLocation(for: gesture) ?? pointerLocation(for: gesture) else {
+                return
+            }
+            cursorPosition = CGPoint(x: CGFloat(coords.x), y: CGFloat(coords.y))
+            hasInitializedCursor = true
+            AppHaptics.impact(.light)
+            showRipple(for: gesture, coords: coords, style: .secondary)
+            parent.onPointer(coords.x, coords.y, 4)
+            parent.onPointer(coords.x, coords.y, 0)
+            lastSentPointer = coords
+        }
+
+        @objc func handleHover(_ gesture: UIHoverGestureRecognizer) {
+            guard !parent.viewOnly else { return }
+            switch gesture.state {
+            case .began, .changed:
+                guard let coords = mappedLocation(for: gesture) else { return }
+                cursorPosition = CGPoint(x: CGFloat(coords.x), y: CGFloat(coords.y))
+                hasInitializedCursor = true
+                sendPointerMove(coords, buttonMask: 0, force: gesture.state == .began)
+            default:
+                break
+            }
         }
 
         @objc func handleTwoFingerDoubleTap(_ gesture: UITapGestureRecognizer) {

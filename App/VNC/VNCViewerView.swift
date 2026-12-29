@@ -33,6 +33,22 @@ struct VNCViewerView: View {
     @Query private var hosts: [Host]
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
+    static var defaultInteractionMode: VNCInteractionMode {
+        #if targetEnvironment(macCatalyst)
+        return .directTouch
+        #else
+        return .trackpad
+        #endif
+    }
+
+    static var localClipboardPlatformName: String {
+        #if targetEnvironment(macCatalyst)
+        return "Mac"
+        #else
+        return "iOS"
+        #endif
+    }
+
     @State private var session = VNCTunnelSession()
     @State private var remoteHostInput: String = "127.0.0.1"
     @State private var remotePortInput: String = "5900"
@@ -40,13 +56,14 @@ struct VNCViewerView: View {
     @State private var detectedPorts: [UInt16] = []
     @State private var isDetectingPorts: Bool = false
     @State private var fitToScreenTrigger: Int = 0
-    @State private var interactionMode: VNCInteractionMode = .trackpad
+    @State private var interactionMode: VNCInteractionMode = VNCViewerView.defaultInteractionMode
     @State private var displayScaleMode: VNCDisplayScaleMode = .fit
     @State private var isImmersiveFullscreen: Bool = false
     @State private var showingGesturesGuide: Bool = false
     @State private var canvasViewportSize: CGSize = .zero
     @State private var isKeyboardActive: Bool = false
     @State private var showingSettingsPopover: Bool = false
+    @State private var pendingConnectAfterPopoverDismiss: Bool = false
     @State private var usernameInput: String = ""
     @State private var passwordInput: String = ""
     @State private var savePasswordToKeychain: Bool = true
@@ -250,6 +267,27 @@ struct VNCViewerView: View {
                 await detectPorts()
             }
         }
+        .onChange(of: showingSettingsPopover) { wasPresented, isPresented in
+            if wasPresented && !isPresented && pendingConnectAfterPopoverDismiss {
+                pendingConnectAfterPopoverDismiss = false
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    startConnection()
+                }
+            }
+        }
+        #if targetEnvironment(macCatalyst)
+        .onChange(of: isConnected) { _, connected in
+            if connected && !session.viewOnly {
+                isKeyboardActive = true
+            }
+        }
+        .onChange(of: session.viewOnly) { _, viewOnly in
+            if isConnected && !viewOnly {
+                isKeyboardActive = true
+            }
+        }
+        #endif
         .onDisappear {
             isKeyboardActive = false
             let activeSession = session
@@ -268,9 +306,10 @@ struct VNCViewerView: View {
             Button {
                 AppHaptics.impact(.light)
                 isKeyboardActive = false
-                Task {
-                    await session.disconnect()
-                    dismiss()
+                let activeSession = session
+                dismiss()
+                Task.detached(priority: .utility) {
+                    await activeSession.disconnect()
                 }
             } label: {
                 Image(systemName: "xmark")
@@ -352,6 +391,9 @@ struct VNCViewerView: View {
 
                     Button {
                         AppHaptics.impact(.light)
+                        if !isImmersiveFullscreen {
+                            showingSettingsPopover = false
+                        }
                         withAnimation(.easeInOut(duration: 0.22)) {
                             isImmersiveFullscreen.toggle()
                         }
@@ -694,16 +736,16 @@ struct VNCViewerView: View {
                 modifierPill("Cmd", isActive: $session.cmdLatched)
 
                 Menu {
-                    Button("Send iOS Clipboard to Remote", systemImage: "arrow.up.doc") {
+                    Button("Send \(Self.localClipboardPlatformName) Clipboard to Remote", systemImage: "arrow.up.doc") {
                         if let text = UIPasteboard.general.string, !text.isEmpty {
                             session.sendClipboard(text)
                             showToast("Sent clipboard to remote")
                         } else {
-                            showToast("iOS clipboard is empty")
+                            showToast("\(Self.localClipboardPlatformName) clipboard is empty")
                         }
                     }
 
-                    Button("Copy Remote Clipboard to iOS", systemImage: "arrow.down.doc") {
+                    Button("Copy Remote Clipboard to \(Self.localClipboardPlatformName)", systemImage: "arrow.down.doc") {
                         if let remote = session.lastClipboardText, !remote.isEmpty {
                             UIPasteboard.general.string = remote
                             showToast("Copied remote clipboard")
@@ -1003,6 +1045,9 @@ struct VNCViewerView: View {
                     Toggle("Immersive Fullscreen", isOn: Binding(
                         get: { isImmersiveFullscreen },
                         set: { newValue in
+                            if newValue {
+                                showingSettingsPopover = false
+                            }
                             withAnimation(.easeInOut(duration: 0.22)) {
                                 isImmersiveFullscreen = newValue
                             }
@@ -1013,8 +1058,8 @@ struct VNCViewerView: View {
             }
 
             Button {
+                pendingConnectAfterPopoverDismiss = true
                 showingSettingsPopover = false
-                startConnection()
             } label: {
                 Text(isConnected ? "Reconnect" : "Connect")
                     .fontWeight(.semibold)
@@ -1155,8 +1200,11 @@ struct VNCViewerView: View {
             showToast(isKeyboardActive ? "Keyboard shown" : "Keyboard hidden")
 
         case .toggleFullscreen:
+            if !isImmersiveFullscreen {
+                showingSettingsPopover = false
+            }
             withAnimation(.easeInOut(duration: 0.22)) {
-                isImmersiveFullscreen.toggle()
+                isImmersiveFullscreen = !isImmersiveFullscreen
             }
             showToast(isImmersiveFullscreen ? "Immersive Fullscreen" : "Exited Fullscreen")
 

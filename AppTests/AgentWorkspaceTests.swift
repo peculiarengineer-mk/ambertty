@@ -614,4 +614,51 @@ final class AgentWorkspaceTests: XCTestCase {
         XCTAssertEqual(doneSession3?.inboxStatus, .done)
         XCTAssertEqual(blockedSession3?.inboxStatus, .blocked)
     }
+
+    func testRegularSplitLayoutMetricsPreservesCenterPaneAndGatesInlineInspectorAt1040pt() {
+        // Below 1040pt (iPad portrait, Split View, default 1024px Mac Catalyst): inline inspector must not crush center chat.
+        for width in [CGFloat(768), CGFloat(900), CGFloat(1024), CGFloat(1039)] {
+            let metrics = AgentsDashboardView.RegularSplitLayoutMetrics.resolve(
+                availableWidth: width,
+                wantsInspector: true
+            )
+            XCTAssertFalse(metrics.showsInlineInspector, "Width \(width) should present inspector as sheet")
+            XCTAssertEqual(metrics.inspectorWidth, 0)
+            XCTAssertGreaterThanOrEqual(metrics.sidebarWidth, 260)
+            XCTAssertLessThanOrEqual(metrics.sidebarWidth, 300)
+            XCTAssertGreaterThanOrEqual(metrics.centerWidth, 420)
+        }
+
+        // At and above 1040pt: inline inspector is shown with tighter sidebar & inspector while center stays >= 420pt.
+        for width in [CGFloat(1040), CGFloat(1100), CGFloat(1280), CGFloat(1440)] {
+            let metrics = AgentsDashboardView.RegularSplitLayoutMetrics.resolve(
+                availableWidth: width,
+                wantsInspector: true
+            )
+            XCTAssertTrue(metrics.showsInlineInspector, "Width \(width) should show inline inspector")
+            XCTAssertGreaterThanOrEqual(metrics.sidebarWidth, 260)
+            XCTAssertLessThanOrEqual(metrics.sidebarWidth, 300)
+            XCTAssertGreaterThanOrEqual(metrics.inspectorWidth, 320)
+            XCTAssertLessThanOrEqual(metrics.inspectorWidth, 356)
+            XCTAssertGreaterThanOrEqual(metrics.centerWidth, 420)
+        }
+
+        // When user toggles inspector off on wide screen, inspector hides cleanly.
+        let hidden = AgentsDashboardView.RegularSplitLayoutMetrics.resolve(
+            availableWidth: 1440,
+            wantsInspector: false
+        )
+        XCTAssertFalse(hidden.showsInlineInspector)
+        XCTAssertEqual(hidden.inspectorWidth, 0)
+        XCTAssertGreaterThanOrEqual(hidden.centerWidth, 420)
+    }
+
+    func testHostScanFooterTextUsesPlatformAppropriateRefreshCopy() {
+        let macCopy = AgentsDashboardView.hostScanFooterText(isMacCatalyst: true)
+        XCTAssertFalse(macCopy.localizedCaseInsensitiveContains("pull down"))
+        XCTAssertTrue(macCopy.localizedCaseInsensitiveContains("refresh"))
+
+        let iosCopy = AgentsDashboardView.hostScanFooterText(isMacCatalyst: false)
+        XCTAssertTrue(iosCopy.localizedCaseInsensitiveContains("pull down to refresh"))
+    }
 }

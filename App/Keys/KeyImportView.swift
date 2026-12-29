@@ -4,6 +4,12 @@ import UniformTypeIdentifiers
 import Store
 
 struct KeyImportView: View {
+    private enum Field: Hashable {
+        case name
+        case privateKey
+        case passphrase
+    }
+
     private static let maxKeyFileBytes = 1024 * 1024
 
     let onCreated: (() -> Void)?
@@ -19,6 +25,7 @@ struct KeyImportView: View {
     @State private var showPicker = false
     @State private var fileImportTask: Task<Void, Never>?
     @State private var error: String?
+    @FocusState private var focusedField: Field?
 
     init(
         onCreated: (() -> Void)? = nil,
@@ -50,6 +57,7 @@ struct KeyImportView: View {
             Form {
                 Section {
                     TextField("Name", text: $name)
+                        .focused($focusedField, equals: .name)
                 } footer: {
                     if trimmedName.isEmpty {
                         Text(parsed != nil ? "Enter a name above to enable Import." : "Give this key a name to identify it.")
@@ -72,6 +80,7 @@ struct KeyImportView: View {
                             .frame(minHeight: 140)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($focusedField, equals: .privateKey)
                     }
 
                     HStack(spacing: 16) {
@@ -98,6 +107,7 @@ struct KeyImportView: View {
                         Toggle("Save passphrase in Keychain", isOn: $savePassphrase)
                         if savePassphrase {
                             SecureField("Passphrase", text: $passphrase)
+                                .focused($focusedField, equals: .passphrase)
                         }
                     }
                 case .failure(let parseError):
@@ -115,6 +125,7 @@ struct KeyImportView: View {
                         .foregroundStyle(.red)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: savePassphrase) { _, on in if !on { passphrase = "" } }
             .onChange(of: text) { _, newValue in
                 error = nil
@@ -152,6 +163,10 @@ struct KeyImportView: View {
                         }
                     }
                     .disabled(trimmedName.isEmpty || parsed == nil || (savePassphrase && passphrase.isEmpty))
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { focusedField = nil }
                 }
             }
             .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data, .text]) { result in

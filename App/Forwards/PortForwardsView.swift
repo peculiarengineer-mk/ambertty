@@ -186,9 +186,13 @@ struct PortForwardsView: View {
                         openURL(url)
                     } label: {
                         Label("Open in Safari", systemImage: "safari")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.pillFill(for: palette.accent), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.borderless)
                 }
 
                 Spacer()
@@ -197,15 +201,21 @@ struct PortForwardsView: View {
                     AppHaptics.impact(.light)
                     Task { await stopForward(id: active.id) }
                 } label: {
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label("Stop", systemImage: "stop.fill")
+                    Group {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label("Stop", systemImage: "stop.fill")
+                        }
                     }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.critical)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(palette.pillFill(for: palette.critical), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.borderless)
                 .disabled(isBusy)
             }
         }
@@ -256,12 +266,17 @@ struct PortForwardsView: View {
                         openURL(url)
                     } label: {
                         Image(systemName: "safari")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(palette.pillFill(for: palette.accent), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.borderless)
                     .accessibilityLabel("Open in Safari")
                 }
 
+                let actionTint = isRunning ? palette.critical : palette.accent
                 Button {
                     AppHaptics.impact(.light)
                     Task {
@@ -272,17 +287,21 @@ struct PortForwardsView: View {
                         }
                     }
                 } label: {
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text(isRunning ? "Stop" : "Start")
-                            .fontWeight(.medium)
+                    Group {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(isRunning ? "Stop" : "Start")
+                                .font(.caption.weight(.semibold))
+                        }
                     }
+                    .foregroundStyle(actionTint)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(palette.pillFill(for: actionTint), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(isRunning ? palette.critical : palette.accent)
+                .buttonStyle(.borderless)
                 .disabled(isBusy)
             }
         }

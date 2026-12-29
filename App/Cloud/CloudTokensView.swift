@@ -11,6 +11,10 @@ struct CloudTokensView: View {
 
     private var authState: CloudAuthState { CloudAuthState.shared }
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
 
     @State private var doTokenInput = ""
     @State private var doBusy = false
@@ -46,10 +50,13 @@ struct CloudTokensView: View {
                 }
                 .padding(.vertical, 2)
             }
+            .listRowBackground(listRowFill)
 
             digitalOceanSection
             cloudflareSection
         }
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .navigationTitle("Cloud Tokens")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -62,20 +69,18 @@ struct CloudTokensView: View {
         .onAppear {
             authState.refresh()
         }
-        .confirmationDialog(
+        .alert(
             "Remove DigitalOcean token?",
-            isPresented: $confirmRemoveDO,
-            titleVisibility: .visible
+            isPresented: $confirmRemoveDO
         ) {
             Button("Remove Token", role: .destructive) { removeDigitalOceanToken() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This removes the DigitalOcean token from this device's Keychain. Synced hosts remain saved until you remove them.")
         }
-        .confirmationDialog(
+        .alert(
             "Remove Cloudflare token?",
-            isPresented: $confirmRemoveCF,
-            titleVisibility: .visible
+            isPresented: $confirmRemoveCF
         ) {
             Button("Remove Token", role: .destructive) { removeCloudflareToken() }
             Button("Cancel", role: .cancel) {}
@@ -182,6 +187,7 @@ struct CloudTokensView: View {
         } footer: {
             Text("Stored locally in this device's Keychain only — never synced to iCloud.")
         }
+        .listRowBackground(listRowFill)
     }
 
     private var cloudflareSection: some View {
@@ -282,6 +288,7 @@ struct CloudTokensView: View {
         } footer: {
             Text("Stored locally in this device's Keychain only — never synced to iCloud.")
         }
+        .listRowBackground(listRowFill)
     }
 
     private func saveDigitalOceanToken() async {

@@ -282,6 +282,62 @@ final class AgentChatTextSelectionTests: XCTestCase {
         XCTAssertTrue(codeFont.fontDescriptor.symbolicTraits.contains(.traitMonoSpace))
     }
 
+    func testStyledInlineMarkdownPreservesFullPathForBacktickFileLinks() throws {
+        let fullPath = "/Users/dev/.gemini/brain/conv-1234/plan.md"
+        let markdown = "Review [`plan.md`](file://\(fullPath)) and [`README.md`](https://example.com/README.md) plus `App/RootView.swift`."
+        let styled = AgentRichMarkdownStyler.styledInlineMarkdown(
+            markdown,
+            isDark: true,
+            enableFileLinks: true
+        )
+        let ns = SelectableRichTextView.makeNSAttributedString(
+            attributedString: styled,
+            baseFont: SelectableRichTextView.scaledFont(textStyle: .subheadline),
+            baseColor: UIColor(P3PhosphorPalette.dark.warmIvory)
+        )
+        let text = ns.string as NSString
+
+        let planRange = text.range(of: "plan.md")
+        XCTAssertNotEqual(planRange.location, NSNotFound)
+        let planURL = try XCTUnwrap(ns.attribute(.link, at: planRange.location, effectiveRange: nil) as? URL)
+        XCTAssertEqual(planURL.scheme, AgentRichMarkdownStyler.fileLinkScheme)
+        XCTAssertEqual(AgentRichMarkdownStyler.extractFilePath(from: planURL), fullPath)
+
+        let webRange = text.range(of: "README.md")
+        XCTAssertNotEqual(webRange.location, NSNotFound)
+        let webURL = try XCTUnwrap(ns.attribute(.link, at: webRange.location, effectiveRange: nil) as? URL)
+        XCTAssertEqual(webURL.absoluteString, "https://example.com/README.md")
+
+        let inlineCodeRange = text.range(of: "App/RootView.swift")
+        XCTAssertNotEqual(inlineCodeRange.location, NSNotFound)
+        let inlineCodeFont = try XCTUnwrap(ns.attribute(.font, at: inlineCodeRange.location, effectiveRange: nil) as? UIFont)
+        XCTAssertTrue(inlineCodeFont.fontDescriptor.symbolicTraits.contains(.traitMonoSpace))
+        let inlineCodeURL = try XCTUnwrap(ns.attribute(.link, at: inlineCodeRange.location, effectiveRange: nil) as? URL)
+        XCTAssertEqual(AgentRichMarkdownStyler.extractFilePath(from: inlineCodeURL), "App/RootView.swift")
+    }
+
+    func testNonScrollingSelectableTextViewLayoutSubviewsSynchronizesTextContainerWidth() {
+        let wrappingView = NonScrollingSelectableTextView()
+        wrappingView.textContainer.lineBreakMode = .byWordWrapping
+        wrappingView.frame = CGRect(x: 0, y: 0, width: 420, height: 80)
+        wrappingView.layoutSubviews()
+        XCTAssertEqual(wrappingView.textContainer.size.width, 420, accuracy: 0.5)
+
+        wrappingView.frame = CGRect(x: 0, y: 0, width: 640, height: 80)
+        wrappingView.layoutSubviews()
+        XCTAssertEqual(wrappingView.textContainer.size.width, 640, accuracy: 0.5)
+
+        let unwrappedCodeView = NonScrollingSelectableTextView()
+        unwrappedCodeView.textContainer.lineBreakMode = .byClipping
+        unwrappedCodeView.frame = CGRect(x: 0, y: 0, width: 320, height: 40)
+        unwrappedCodeView.layoutSubviews()
+        XCTAssertEqual(
+            unwrappedCodeView.textContainer.size.width,
+            NonScrollingSelectableTextView.unboundedLayoutExtent,
+            accuracy: 0.5
+        )
+    }
+
     // MARK: - Helpers
 
     private struct RGBA: Equatable {

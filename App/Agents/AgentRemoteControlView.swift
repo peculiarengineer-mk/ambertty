@@ -764,6 +764,37 @@ struct AgentRemoteControlView: View {
         cachedSnapshot.reconciliation.blocks
     }
 
+    private var displayedBlocks: [AgentChatBlock] {
+        AgentTranscriptParser.blocksForDisplay(
+            parsedBlocks,
+            activeDecisionQuestion: shouldShowDecisionCard ? interactiveQuestion : nil
+        )
+    }
+
+    static func shouldSuppressActiveSessionPill(for style: AgentRemotePresentationStyle) -> Bool {
+        style == .pushed || style == .splitPane
+    }
+
+    static func compactHeaderSubtitle(for item: AgentInboxItem) -> String {
+        let host = item.hostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let agent = item.agentName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleContainsAgent = !agent.isEmpty
+            && item.displayTitle.localizedCaseInsensitiveContains(agent)
+        if titleContainsAgent {
+            if !host.isEmpty {
+                return host
+            }
+            return item.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if host.isEmpty {
+            return agent
+        }
+        if agent.isEmpty {
+            return host
+        }
+        return "\(agent) · \(host)"
+    }
+
     private var slashCommandResult: AgentSlashCommandResult? {
         cachedSnapshot.reconciliation.slashCommandResult
     }
@@ -843,7 +874,7 @@ struct AgentRemoteControlView: View {
             case .splitPane:
                 mainContent
             case .pushed:
-                #if os(iOS)
+                #if os(iOS) && !targetEnvironment(macCatalyst)
                 mainContent
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar(.hidden, for: .tabBar)
@@ -887,10 +918,9 @@ struct AgentRemoteControlView: View {
                 }
             }
         }
-        .confirmationDialog(
+        .alert(
             "Kill remote tmux session?",
-            isPresented: $confirmingKill,
-            titleVisibility: .visible
+            isPresented: $confirmingKill
         ) {
             Button("Kill Session", role: .destructive) {
                 if presentationStyle != .splitPane {
@@ -916,10 +946,9 @@ struct AgentRemoteControlView: View {
         } message: {
             Text("Enter a model ID or alias to send via /model to \(item.agentName).")
         }
-        .confirmationDialog(
+        .alert(
             "Compact agent context?",
-            isPresented: $confirmingCompact,
-            titleVisibility: .visible
+            isPresented: $confirmingCompact
         ) {
             Button("Send /compact") {
                 AppHaptics.impact(.medium)
@@ -945,7 +974,7 @@ struct AgentRemoteControlView: View {
         }
         .onAppear {
             refreshClipboardImageAvailability()
-            if presentationStyle == .pushed && !didRegisterAgentControlPresentation {
+            if Self.shouldSuppressActiveSessionPill(for: presentationStyle) && !didRegisterAgentControlPresentation {
                 didRegisterAgentControlPresentation = true
                 sessionManager.beginAgentControlPresentation()
             }
@@ -1225,15 +1254,11 @@ struct AgentRemoteControlView: View {
                         pulse: liveStatus == .blocked
                     )
 
-                    Text(
-                        item.hostLabel.isEmpty
-                            ? item.agentName
-                            : "\(item.agentName) · \(item.hostLabel)"
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(p3.calmMutedText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    Text(Self.compactHeaderSubtitle(for: item))
+                        .font(.caption2)
+                        .foregroundStyle(p3.calmMutedText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
         }
@@ -1861,7 +1886,7 @@ struct AgentRemoteControlView: View {
                     }
                 }
                 .onChange(of: scrollToBlockTrigger) { _, _ in
-                    let displayItems = AgentChatActivityGrouper.group(parsedBlocks)
+                    let displayItems = AgentChatActivityGrouper.group(displayedBlocks)
                     guard let targetID = AgentChatActivityGrouper.displayItemID(
                         forBlockID: scrollToBlockID,
                         in: displayItems
@@ -1942,7 +1967,7 @@ struct AgentRemoteControlView: View {
     }
 
     private var chatStreamContent: some View {
-        let blocks = parsedBlocks
+        let blocks = displayedBlocks
         let displayItems = AgentChatActivityGrouper.group(blocks)
         let slashResult = slashCommandResult
         let activeMatchID = activeSearchMatchID
@@ -3068,10 +3093,32 @@ struct AgentRemoteControlView: View {
         _ key: String,
         refreshDelay: Duration = .milliseconds(250)
     ) async {
-        guard !isSending else { return }
-        isSending = true
-        lastSentAt = Date()
-        defer { isSending = false }
+        let isInterruptOrEscape = (key == "C-c" || key == "Escape")
+        if isInterruptOrEscape {
+            lastSentAt = nil
+            lastTranscriptChangedAt = nil
+        } else {
+            guard !isSending else { return }
+            isSending = true
+            lastSentAt = Date()
+        }
+        defer {
+            if !isInterruptOrEscape {
+                isSending = false
+            }
+        }
+
+        if isInterruptOrEscape, selectedPaneID == nil, let live = connectedLiveSession {
+            let byte: UInt8 = key == "C-c" ? 0x03 : 0x1B
+            live.bridge.send([byte])
+            lastError = nil
+            AppHaptics.notify(.success)
+            onDidSendAction()
+            try? await Task.sleep(for: refreshDelay)
+            guard !Task.isCancelled else { return }
+            await refreshTranscript()
+            return
+        }
 
         guard let target = makeHostTarget() else {
             lastError = "Host is unavailable."
@@ -3322,6 +3369,30 @@ struct AgentChatComposerSection: View {
         palette.isDark ? p3.machinedGraphite : palette.inputFill
     }
 
+    enum ReturnKeyRoute: Equatable, Sendable {
+        case send
+        case queue
+        case ignore
+    }
+
+    static func resolveReturnKeyRoute(
+        primaryActionMode: AgentComposerPrimaryAction,
+        isBareReturn: Bool,
+        canSend: Bool,
+        canQueue: Bool
+    ) -> ReturnKeyRoute {
+        if isBareReturn && primaryActionMode == .sendWithQueue {
+            return canQueue ? .queue : .ignore
+        }
+        if canSend {
+            return .send
+        }
+        if primaryActionMode == .sendWithQueue && canQueue {
+            return .queue
+        }
+        return .ignore
+    }
+
     private var primaryActionMode: AgentComposerPrimaryAction {
         AgentComposerPrimaryAction.resolve(liveStatus: liveStatus, draftPrompt: draftPrompt)
     }
@@ -3394,9 +3465,7 @@ struct AgentChatComposerSection: View {
                     palette: palette,
                     onSelect: { cmd in
                         voiceDictation.stopRecording()
-                        draftPrompt = ""
-                        isSlashPickerPinned = false
-                        composerFieldRevision &+= 1
+                        resetComposerDraft(preserveFocus: true)
                         onDispatchSlashCommand(cmd.command)
                     },
                     onSelectSkill: { skill in
@@ -3522,7 +3591,19 @@ struct AgentChatComposerSection: View {
                     .submitLabel(.send)
                     .focused($isPromptFocused)
                     .onSubmit {
-                        handleSendDraftPrompt()
+                        switch Self.resolveReturnKeyRoute(
+                            primaryActionMode: primaryActionMode,
+                            isBareReturn: true,
+                            canSend: canSendDraftPrompt,
+                            canQueue: canQueuePrompt
+                        ) {
+                        case .send:
+                            handleSendDraftPrompt()
+                        case .queue:
+                            handleQueueDraftPrompt()
+                        case .ignore:
+                            break
+                        }
                     }
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
@@ -3531,11 +3612,21 @@ struct AgentChatComposerSection: View {
                         guard press.modifiers.isEmpty || press.modifiers == [.command] else {
                             return .ignored
                         }
-                        guard canSendDraftPrompt else {
+                        switch Self.resolveReturnKeyRoute(
+                            primaryActionMode: primaryActionMode,
+                            isBareReturn: press.modifiers.isEmpty,
+                            canSend: canSendDraftPrompt,
+                            canQueue: canQueuePrompt
+                        ) {
+                        case .send:
+                            handleSendDraftPrompt()
+                            return .handled
+                        case .queue:
+                            handleQueueDraftPrompt()
+                            return .handled
+                        case .ignore:
                             return .ignored
                         }
-                        handleSendDraftPrompt()
-                        return .handled
                     }
                     .padding(.horizontal, 14)
                     .padding(.top, 12)
@@ -3673,26 +3764,18 @@ struct AgentChatComposerSection: View {
                 AppHaptics.impact(.medium)
                 onInterruptTurn()
             } label: {
-                Group {
-                    if isSending {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                .frame(width: 34, height: 34)
-                .background(
-                    p3.avionicsVermilion,
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                )
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        p3.avionicsVermilion,
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    )
             }
             .buttonStyle(.plain)
-            .disabled(isSending || !canDispatchRemote)
-            .opacity((isSending || !canDispatchRemote) ? 0.55 : 1)
+            .disabled(!canDispatchRemote)
+            .opacity(canDispatchRemote ? 1 : 0.55)
             .accessibilityLabel("Stop active turn")
 
         case .sendWithQueue:
@@ -3912,7 +3995,7 @@ struct AgentChatComposerSection: View {
             } label: {
                 Label("Interrupt (Ctrl+C)", systemImage: "stop.circle")
             }
-            .disabled(isSending || !canDispatchRemote)
+            .disabled(!canDispatchRemote)
 
             Button {
                 AppHaptics.impact(.light)
@@ -3920,7 +4003,7 @@ struct AgentChatComposerSection: View {
             } label: {
                 Label("Escape", systemImage: "escape")
             }
-            .disabled(isSending || !canDispatchRemote)
+            .disabled(!canDispatchRemote)
 
             Button {
                 AppHaptics.impact(.light)
@@ -3943,9 +4026,7 @@ struct AgentChatComposerSection: View {
             Button {
                 AppHaptics.impact(.light)
                 voiceDictation.stopRecording()
-                draftPrompt = ""
-                isSlashPickerPinned = false
-                composerFieldRevision &+= 1
+                resetComposerDraft(preserveFocus: true)
                 onDispatchSlashCommand("/compact")
             } label: {
                 Label("Send /compact", systemImage: "arrow.down.right.and.arrow.up.left")
@@ -4009,6 +4090,20 @@ struct AgentChatComposerSection: View {
         .accessibilityLabel("Composer and session actions")
     }
 
+    private func resetComposerDraft(preserveFocus: Bool) {
+        let wasFocused = isPromptFocused
+        draftPrompt = ""
+        isSlashPickerPinned = false
+        #if !targetEnvironment(macCatalyst)
+        composerFieldRevision &+= 1
+        #endif
+        if preserveFocus && wasFocused {
+            DispatchQueue.main.async {
+                isPromptFocused = true
+            }
+        }
+    }
+
     private func toggleSlashCommandPicker() {
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         withAnimation(.easeInOut(duration: 0.16)) {
@@ -4017,9 +4112,7 @@ struct AgentChatComposerSection: View {
                 isSlashPickerPinned = false
                 isPromptFocused = true
             } else if trimmed == "/" {
-                draftPrompt = ""
-                isSlashPickerPinned = false
-                composerFieldRevision &+= 1
+                resetComposerDraft(preserveFocus: true)
             } else {
                 isSlashPickerPinned.toggle()
             }
@@ -4030,9 +4123,7 @@ struct AgentChatComposerSection: View {
         voiceDictation.stopRecording()
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isSending, canDispatchRemote else { return }
-        draftPrompt = ""
-        isSlashPickerPinned = false
-        composerFieldRevision &+= 1
+        resetComposerDraft(preserveFocus: true)
         onSendPrompt(trimmed)
     }
 
@@ -4041,9 +4132,7 @@ struct AgentChatComposerSection: View {
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, canDispatchRemote else { return }
         withAnimation(.easeInOut(duration: 0.16)) {
-            draftPrompt = ""
-            isSlashPickerPinned = false
-            composerFieldRevision &+= 1
+            resetComposerDraft(preserveFocus: true)
         }
         onQueuePrompt(trimmed)
     }

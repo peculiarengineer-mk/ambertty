@@ -304,7 +304,13 @@ final class SSHKeyInstallerModel {
     }
 
     let key: StoredKey
-    var targetMode: TargetMode
+    var targetMode: TargetMode {
+        didSet {
+            if !isSyncingHosts {
+                hasUserCustomizedTargetMode = true
+            }
+        }
+    }
     var selectedHostID: UUID?
     var savedHostUsernameOverride: String = ""
 
@@ -326,6 +332,9 @@ final class SSHKeyInstallerModel {
     @ObservationIgnored private let knownHosts: KnownHostsStore
     @ObservationIgnored private let knownHostsService: String
     @ObservationIgnored private let passwordReader: (UUID) -> String?
+    @ObservationIgnored private let initialPreselectedHostID: UUID?
+    @ObservationIgnored private var hasUserCustomizedTargetMode: Bool = false
+    @ObservationIgnored private var isSyncingHosts: Bool = false
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var pendingHostKeyDecision: CheckedContinuation<HostKeyDecision, Never>?
     @ObservationIgnored private var pendingTrustEndpoint: (hostname: String, port: Int)?
@@ -347,6 +356,7 @@ final class SSHKeyInstallerModel {
         self.knownHosts = knownHosts
         self.knownHostsService = knownHostsService
         self.passwordReader = passwordReader
+        self.initialPreselectedHostID = preselectedHostID
 
         if let preselectedHostID, initialHosts.contains(where: { $0.id == preselectedHostID }) {
             self.targetMode = .savedHost
@@ -361,6 +371,9 @@ final class SSHKeyInstallerModel {
     }
 
     func syncAvailableHosts(_ hosts: [Host]) {
+        isSyncingHosts = true
+        defer { isSyncingHosts = false }
+
         if hosts.isEmpty {
             if targetMode == .savedHost {
                 targetMode = .adHoc
@@ -368,8 +381,20 @@ final class SSHKeyInstallerModel {
             selectedHostID = nil
             return
         }
+
+        let hasTypedAdHocInput = !adHocHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !adHocUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasUserCustomizedTargetMode && !hasTypedAdHocInput {
+            targetMode = .savedHost
+        }
+
         if selectedHostID == nil || !hosts.contains(where: { $0.id == selectedHostID }) {
-            selectedHostID = hosts.first?.id
+            if let preselected = initialPreselectedHostID,
+               hosts.contains(where: { $0.id == preselected }) {
+                selectedHostID = preselected
+            } else {
+                selectedHostID = hosts.first?.id
+            }
         }
     }
 
@@ -1584,22 +1609,43 @@ struct SSHKeyInstallerSheet: View {
         passwordPlaceholder: String,
         needsKeyPassphrase: Bool
     ) -> some View {
+        let selectedHostTitle = selectedSaved.map { SSHOptionsBuilder.displayName(for: $0) } ?? "Select Host"
+
         AdaptiveKeyValueRow {
             Text("Saved Host")
                 .font(.subheadline)
                 .foregroundStyle(primaryInk)
+                .fixedSize(horizontal: true, vertical: false)
         } trailing: {
-            Picker("Host", selection: $model.selectedHostID) {
+            Menu {
                 ForEach(hosts) { candidate in
-                    Text(savedHostOptionLabel(candidate))
-                        .tag(UUID?.some(candidate.id))
+                    Button {
+                        AppHaptics.impact(.light)
+                        model.selectedHostID = candidate.id
+                    } label: {
+                        if candidate.id == selectedSaved?.id {
+                            Label(savedHostOptionLabel(candidate), systemImage: "checkmark")
+                        } else {
+                            Text(savedHostOptionLabel(candidate))
+                        }
+                    }
                 }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(selectedHostTitle)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(palette.proBrandAmber)
             }
-            .labelsHidden()
-            .tint(palette.proBrandAmber)
+            .accessibilityLabel("Saved Host")
+            .accessibilityValue(selectedHostTitle)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
 
         if let selected = selectedSaved {
             groupedRowDivider()
@@ -1687,41 +1733,29 @@ struct SSHKeyInstallerSheet: View {
 
         groupedRowDivider()
 
-        AdaptiveKeyValueRow {
-            Text("Hostname")
-                .font(.subheadline)
-                .foregroundStyle(primaryInk)
-        } trailing: {
-            HStack(spacing: 6) {
-                TextField("host.local or IP", text: $model.adHocHostname)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(.subheadline, design: .monospaced))
-                    .foregroundStyle(primaryInk)
-                    .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
-                    .focused($focusedField, equals: .adHocHostname)
-                    .submitLabel(.next)
-                    .onSubmit { focusedField = .oneTimePassword }
+        inlineFormTextFieldRow(
+            title: "Hostname",
+            placeholder: "host.local or IP",
+            text: $model.adHocHostname,
+            field: .adHocHostname,
+            keyboardType: .URL,
+            monospaced: true,
+            submitLabel: .next,
+            onSubmit: { focusedField = .adHocPort }
+        )
 
-                Text("· Port")
-                    .font(.caption)
-                    .foregroundStyle(secondaryInk)
-                    .fixedSize()
+        groupedRowDivider()
 
-                TextField("22", text: $model.adHocPort)
-                    .keyboardType(.numberPad)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(.subheadline, design: .monospaced))
-                    .foregroundStyle(primaryInk)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 44)
-                    .focused($focusedField, equals: .adHocPort)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        inlineFormTextFieldRow(
+            title: "Port",
+            placeholder: "22",
+            text: $model.adHocPort,
+            field: .adHocPort,
+            keyboardType: .numberPad,
+            monospaced: true,
+            submitLabel: .next,
+            onSubmit: { focusedField = .oneTimePassword }
+        )
 
         groupedRowDivider()
 

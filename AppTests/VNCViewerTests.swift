@@ -586,4 +586,107 @@ final class VNCViewerTests: XCTestCase {
         XCTAssertEqual(VNCDisplayScaleMode.fill.title, "Fill Screen")
         XCTAssertEqual(VNCDisplayScaleMode.native.title, "1:1 Native")
     }
+
+    @MainActor
+    func testKeyboardProxyForwardsModifiedHardwareKeysAndReleasesCleanly() {
+        let inputView = VNCKeyInputView()
+        var events: [(keysym: UInt32, down: Bool)] = []
+        inputView.onKeyEvent = { keysym, down in
+            events.append((keysym, down))
+        }
+
+        // Unmodified and Shift-only printable keys are left for UIKeyInput.insertText(_:).
+        XCTAssertNil(
+            VNCKeyInputView.modifiedHardwareKeysym(
+                keyCode: .keyboardC,
+                charactersIgnoringModifiers: "c",
+                modifierFlags: []
+            )
+        )
+        XCTAssertNil(
+            VNCKeyInputView.modifiedHardwareKeysym(
+                keyCode: .keyboardC,
+                charactersIgnoringModifiers: "C",
+                modifierFlags: .shift
+            )
+        )
+        XCTAssertFalse(
+            inputView.handleHardwareKeyDown(
+                keyCode: .keyboardC,
+                charactersIgnoringModifiers: "c",
+                modifierFlags: []
+            )
+        )
+        XCTAssertTrue(events.isEmpty)
+
+        // Ctrl pressed, then C pressed & released, then Ctrl released -> no duplicate Ctrl events.
+        XCTAssertTrue(inputView.handleHardwareKeyDown(keyCode: .keyboardLeftControl, charactersIgnoringModifiers: "", modifierFlags: .control))
+        XCTAssertTrue(inputView.handleHardwareKeyDown(keyCode: .keyboardC, charactersIgnoringModifiers: "c", modifierFlags: .control))
+        XCTAssertTrue(inputView.handleHardwareKeyUp(keyCode: .keyboardC))
+        XCTAssertTrue(inputView.handleHardwareKeyUp(keyCode: .keyboardLeftControl))
+
+        XCTAssertEqual(events.map(\.keysym), [
+            VNCSpecialKey.controlLeft.keysym,
+            0x0063,
+            0x0063,
+            VNCSpecialKey.controlLeft.keysym,
+        ])
+        XCTAssertEqual(events.map(\.down), [true, true, false, false])
+
+        // Synthesized Cmd+V (without prior GUI press) synthesizes superLeft down/up around 'v'.
+        events.removeAll()
+        XCTAssertTrue(inputView.handleHardwareKeyDown(keyCode: .keyboardV, charactersIgnoringModifiers: "v", modifierFlags: .command))
+        XCTAssertTrue(inputView.handleHardwareKeyUp(keyCode: .keyboardV))
+        XCTAssertEqual(events.map(\.keysym), [
+            VNCSpecialKey.superLeft.keysym,
+            0x0076,
+            0x0076,
+            VNCSpecialKey.superLeft.keysym,
+        ])
+        XCTAssertEqual(events.map(\.down), [true, true, false, false])
+
+        // Alt+Return forwards altLeft + returnKey even though Return normally goes via insertText.
+        events.removeAll()
+        XCTAssertTrue(inputView.handleHardwareKeyDown(keyCode: .keyboardReturnOrEnter, charactersIgnoringModifiers: "\r", modifierFlags: .alternate))
+        XCTAssertTrue(inputView.handleHardwareKeyUp(keyCode: .keyboardReturnOrEnter))
+        XCTAssertEqual(events.map(\.keysym), [
+            VNCSpecialKey.altLeft.keysym,
+            VNCSpecialKey.returnKey.keysym,
+            VNCSpecialKey.returnKey.keysym,
+            VNCSpecialKey.altLeft.keysym,
+        ])
+        XCTAssertEqual(events.map(\.down), [true, true, false, false])
+    }
+
+    @MainActor
+    func testVNCPlatformDefaultsAndCanvasPointerGestures() {
+        #if targetEnvironment(macCatalyst)
+        XCTAssertEqual(VNCViewerView.defaultInteractionMode, .directTouch)
+        XCTAssertEqual(VNCViewerView.localClipboardPlatformName, "Mac")
+        #else
+        XCTAssertEqual(VNCViewerView.defaultInteractionMode, .trackpad)
+        XCTAssertEqual(VNCViewerView.localClipboardPlatformName, "iOS")
+        #endif
+
+        let canvas = VNCCanvasView(
+            image: nil,
+            viewOnly: false,
+            interactionMode: .directTouch,
+            displayScaleMode: .fit,
+            fitToScreenTrigger: 0,
+            onPointer: { _, _, _ in }
+        )
+        let scrollView = VNCScrollContainerView()
+        let coordinator = canvas.makeCoordinator()
+        coordinator.scrollView = scrollView
+        let hover = UIHoverGestureRecognizer(target: coordinator, action: #selector(VNCCanvasView.Coordinator.handleHover(_:)))
+        let secondaryClick = UITapGestureRecognizer(target: coordinator, action: #selector(VNCCanvasView.Coordinator.handleSecondaryClick(_:)))
+        secondaryClick.buttonMaskRequired = .secondary
+        scrollView.addGestureRecognizer(hover)
+        scrollView.addGestureRecognizer(secondaryClick)
+
+        let recognizers = scrollView.gestureRecognizers ?? []
+        XCTAssertTrue(recognizers.contains { $0 is UIHoverGestureRecognizer })
+        XCTAssertTrue(recognizers.contains { ($0 as? UITapGestureRecognizer)?.buttonMaskRequired == .secondary })
+    }
 }

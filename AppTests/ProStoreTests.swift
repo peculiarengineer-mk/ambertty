@@ -1,4 +1,5 @@
 import Foundation
+import StoreKit
 import SwiftUI
 import TermUI
 import UIKit
@@ -98,6 +99,10 @@ final class ProStoreTests: XCTestCase {
         XCTAssertTrue(ProStore.isSandboxReceipt(receiptURL: sandboxURL))
         XCTAssertFalse(ProStore.isSandboxReceipt(receiptURL: productionURL))
         XCTAssertFalse(ProStore.isSandboxReceipt(receiptURL: nil))
+
+        XCTAssertTrue(ProStore.isSandboxEnvironment(.sandbox))
+        XCTAssertFalse(ProStore.isSandboxEnvironment(.production))
+        XCTAssertFalse(ProStore.isSandboxEnvironment(.xcode))
     }
 
     @MainActor

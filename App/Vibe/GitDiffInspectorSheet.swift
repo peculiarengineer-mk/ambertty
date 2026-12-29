@@ -149,10 +149,9 @@ struct GitDiffInspectorSheet: View {
                     .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                     .tint(theme.accentColor)
             }
-            .confirmationDialog(
-                "Discard file changes?",
+            .alert(
+                discardingFile?.isUntracked == true ? "Delete Untracked File?" : "Discard File Changes?",
                 isPresented: Binding(get: { discardingFile != nil }, set: { if !$0 { discardingFile = nil } }),
-                titleVisibility: .visible,
                 presenting: discardingFile
             ) { file in
                 Button(file.isUntracked ? "Delete Untracked File" : "Discard Changes", role: .destructive) {

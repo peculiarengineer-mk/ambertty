@@ -542,6 +542,37 @@ final class SSHKeyInstallerAndBonjourTests: XCTestCase {
             XCTFail("Expected .hostKeyMismatch phase when server fingerprint changes, got \(mismatchModel.phase)")
         }
     }
+
+    @MainActor
+    func testSyncAvailableHostsSwitchesToSavedHostAndRestoresPreselectedHost() {
+        let key = StoredKey(
+            name: "Dev Key",
+            type: .ed25519,
+            publicKey: Self.sampleEd25519Pub
+        )
+        let hostA = Host(label: "Alpha", hostname: "alpha.internal", username: "dev")
+        let hostB = Host(label: "Beta", hostname: "beta.internal", username: "dev")
+
+        // Simulates SSHKeyInstallerSheet cold init before SwiftData @Query populates hosts.
+        let model = SSHKeyInstallerModel(key: key, initialHosts: [], preselectedHostID: hostB.id)
+        XCTAssertEqual(model.targetMode, .adHoc)
+        XCTAssertNil(model.selectedHostID)
+
+        model.syncAvailableHosts([hostA, hostB])
+        XCTAssertEqual(model.targetMode, .savedHost)
+        XCTAssertEqual(model.selectedHostID, hostB.id)
+
+        // Once the user explicitly switches to New Host (adHoc), subsequent syncs respect their choice.
+        model.targetMode = .adHoc
+        model.syncAvailableHosts([hostA, hostB])
+        XCTAssertEqual(model.targetMode, .adHoc)
+
+        // Missing preselectedHostID falls back to the first available host.
+        let fallbackModel = SSHKeyInstallerModel(key: key, initialHosts: [], preselectedHostID: UUID())
+        fallbackModel.syncAvailableHosts([hostA, hostB])
+        XCTAssertEqual(fallbackModel.targetMode, .savedHost)
+        XCTAssertEqual(fallbackModel.selectedHostID, hostA.id)
+    }
 }
 
 // MARK: - Test Doubles

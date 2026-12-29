@@ -159,7 +159,7 @@ struct HostConnectionView: View {
                             Button(role: .cancel) {
                                 closeConnection()
                             } label: {
-                                Text(onCancel == nil ? "Close" : "Close Tab")
+                                Text(externalModel != nil ? "Close Tab" : "Close")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
@@ -173,12 +173,17 @@ struct HostConnectionView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.backgroundColor.ignoresSafeArea())
-        .navigationTitle(hostTitle)
-        .navigationBarTitleDisplayMode(.inline)
+        .modifier(ConditionalNavigationTitleModifier(title: onCancel == nil ? hostTitle : nil))
         .toolbar {
-            if onCancel == nil {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") { closeConnection() }
+            if externalModel == nil {
+                if onCancel == nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Close") { closeConnection() }
+                    }
+                } else {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { closeConnection() }
+                    }
                 }
             }
         }
@@ -305,5 +310,19 @@ struct HostConnectionView: View {
                 .strokeBorder(theme.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08), lineWidth: 1)
         )
         .padding(24)
+    }
+}
+
+private struct ConditionalNavigationTitleModifier: ViewModifier {
+    let title: String?
+
+    func body(content: Content) -> some View {
+        if let title {
+            content
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+        } else {
+            content
+        }
     }
 }

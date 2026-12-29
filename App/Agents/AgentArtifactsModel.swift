@@ -505,6 +505,18 @@ enum AgentArtifactsHelper {
         return hasHexDigit
     }
 
+    /// Returns `true` when cold-opening `rawPath` should wait for `loadDiffs` before resolving
+    /// so modified workspace files land on the `Diffs` tab instead of falling through to raw `Files`.
+    /// External Antigravity brain and Claude plan artifacts return `false` so they open immediately.
+    static func shouldWaitForDiffsBeforeFocus(
+        rawPath: String,
+        workingDirectory: String
+    ) -> Bool {
+        let normalized = normalizeFocusPath(rawPath, workingDirectory: workingDirectory)
+        guard !normalized.isEmpty else { return false }
+        return externalSource(for: normalized) == nil
+    }
+
     /// Returns the preferred initial tab when presenting `AgentArtifactsView` with an optional `focusFilePath`.
     static func initialTab(
         forFocusFilePath rawPath: String?,
@@ -943,11 +955,35 @@ enum AgentArtifactsHelper {
         return "Regarding `\(trimmedPath)`:\n\(trimmedComment)"
     }
 
-    /// Normalizes a diff hunk header line for display and prompt scoping.
+    /// Normalizes a diff hunk header line for display and prompt scoping, trimming stray
+    /// trailing open delimiters (such as trailing `{`, `(`, `[`, `,`, `;`) left by `git diff`
+    /// function-context snippets so UI strings don't render awkward `"...ClassName {)"`.
     static func compactHunkContext(_ rawHunkHeader: String?) -> String? {
         guard let rawHunkHeader else { return nil }
         let trimmed = rawHunkHeader.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.isEmpty else { return nil }
+
+        let trailingDelimiters = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "{[(,;"))
+
+        if trimmed.hasPrefix("@@"),
+           let closingRange = trimmed.range(
+               of: "@@",
+               range: trimmed.index(trimmed.startIndex, offsetBy: 2)..<trimmed.endIndex
+           )
+        {
+            let rangePrefix = String(trimmed[..<closingRange.upperBound])
+            let rawContext = String(trimmed[closingRange.upperBound...])
+            let cleanedContext = trimTrailingScalars(from: rawContext, in: trailingDelimiters)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanedContext.isEmpty {
+                return rangePrefix
+            }
+            return "\(rangePrefix) \(cleanedContext)"
+        }
+
+        let cleaned = trimTrailingScalars(from: trimmed, in: trailingDelimiters)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     /// Builds the exact `userInfo` payload expected by `.termInsertAgentDraftPrompt` listeners.
@@ -1398,7 +1434,8 @@ enum AgentArtifactsHelper {
             return canonicalExternal
         }
 
-        // Strip leading workingDirectory/ prefix if present.
+        // Strip leading workingDirectory/ prefix if present, including cross-matching
+        // `~` / `$HOME` against `/Users/<user>`, `/home/<user>`, and `/root`.
         let trimmedWD = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedWD.isEmpty {
             let normalizedWD = trimmedWD == "/" ? "/" : trimmedWD.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -1410,6 +1447,22 @@ enum AgentArtifactsHelper {
             }
             if !prefix.isEmpty && path.hasPrefix(prefix) {
                 path.removeFirst(prefix.count)
+            } else if let wdHome = parseHomePathForm(trimmedWD),
+                      let pathHome = parseHomePathForm(path),
+                      wdHome.isAbstract || pathHome.isAbstract
+            {
+                let wdSuffix = wdHome.suffix
+                let pathSuffix = pathHome.suffix
+                if wdSuffix.isEmpty {
+                    if !pathSuffix.isEmpty {
+                        path = pathSuffix
+                    }
+                } else {
+                    let homeRelativePrefix = "\(wdSuffix)/"
+                    if pathSuffix.hasPrefix(homeRelativePrefix) {
+                        path = String(pathSuffix.dropFirst(homeRelativePrefix.count))
+                    }
+                }
             }
         }
 
@@ -1842,6 +1895,70 @@ enum AgentArtifactsHelper {
         return path
     }
 
+    private enum HomePathForm {
+        case abstract(suffix: String)
+        case concrete(suffix: String)
+
+        var suffix: String {
+            switch self {
+            case .abstract(let suffix), .concrete(let suffix):
+                suffix
+            }
+        }
+
+        var isAbstract: Bool {
+            if case .abstract = self { return true }
+            return false
+        }
+    }
+
+    private static func parseHomePathForm(_ raw: String) -> HomePathForm? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+
+        if trimmed == "~" || trimmed == "$HOME" {
+            return .abstract(suffix: "")
+        }
+        if trimmed.hasPrefix("~/") {
+            let suffix = String(trimmed.dropFirst(2)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return .abstract(suffix: suffix)
+        }
+        if trimmed.hasPrefix("$HOME/") {
+            let suffix = String(trimmed.dropFirst("$HOME/".count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return .abstract(suffix: suffix)
+        }
+        if trimmed == "/root" {
+            return .concrete(suffix: "")
+        }
+        if trimmed.hasPrefix("/root/") {
+            let suffix = String(trimmed.dropFirst("/root/".count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return .concrete(suffix: suffix)
+        }
+        if trimmed.hasPrefix("/Users/") || trimmed.hasPrefix("/home/") {
+            let parts = trimmed.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: true)
+            guard parts.count >= 2 else { return nil }
+            let username = String(parts[1])
+            guard !username.isEmpty, username != ".", username != ".." else { return nil }
+            if parts.count == 2 {
+                return .concrete(suffix: "")
+            }
+            let suffix = String(parts[2]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return .concrete(suffix: suffix)
+        }
+        return nil
+    }
+
+    private static func trimTrailingScalars(from text: String, in characterSet: CharacterSet) -> String {
+        var scalars = text.unicodeScalars
+        while let last = scalars.last, characterSet.contains(last) {
+            scalars.removeLast()
+        }
+        return String(scalars)
+    }
+
     private static func isSafeAbsoluteOrHomePath(_ raw: String) -> Bool {
         guard !raw.contains("\0"),
               !raw.contains("\r"),
@@ -1987,7 +2104,12 @@ final class AgentArtifactsModel {
     }
 
     /// Loads all four artifact categories concurrently over SSH exec.
-    func refreshAll(using target: AgentHostTarget) async {
+    /// When `onDiffsLoaded` is provided, it runs as soon as `loadDiffs` completes while the other tabs
+    /// continue loading in parallel.
+    func refreshAll(
+        using target: AgentHostTarget,
+        onDiffsLoaded: (@MainActor () async -> Void)? = nil
+    ) async {
         loadGeneration += 1
         let gen = loadGeneration
 
@@ -1996,7 +2118,12 @@ final class AgentArtifactsModel {
         async let filesTask: Void = loadFiles(using: target, generation: gen)
         async let previewTask: Void = loadPreview(using: target, generation: gen)
 
-        _ = await (diffsTask, plansTask, filesTask, previewTask)
+        await diffsTask
+        if let onDiffsLoaded, gen == loadGeneration {
+            await onDiffsLoaded()
+        }
+
+        _ = await (plansTask, filesTask, previewTask)
     }
 
     /// Refreshes only the currently selected tab.

@@ -81,6 +81,7 @@ struct DigitalOceanView: View {
         .toolbar {
             if !showsInlineHeaderActions && authState.hasDigitalOceanToken {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    refreshDropletsButton
                     syncDropletsButton
                     createDropletButton
                 }
@@ -119,10 +120,9 @@ struct DigitalOceanView: View {
             .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
             .tint(theme.accentColor)
         }
-        .confirmationDialog(
+        .alert(
             "Destroy Droplet?",
             isPresented: Binding(get: { confirmingDestroy != nil }, set: { if !$0 { confirmingDestroy = nil } }),
-            titleVisibility: .visible,
             presenting: confirmingDestroy
         ) { droplet in
             Button("Destroy Droplet", role: .destructive) {
@@ -161,7 +161,7 @@ struct DigitalOceanView: View {
                                 .foregroundStyle(.secondary)
                                 .minTapTarget()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                         .accessibilityLabel("Dismiss notice")
                     }
                 }
@@ -176,19 +176,31 @@ struct DigitalOceanView: View {
                             .foregroundStyle(.red)
 
                         HStack(spacing: 10) {
-                            Button("Retry") {
+                            Button {
                                 AppHaptics.impact(.light)
                                 Task { await loadDroplets(showSpinner: true) }
+                            } label: {
+                                Text("Retry")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(palette.accent)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(palette.pillFill(for: palette.accent), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.borderless)
 
-                            Button("Cloud Tokens") {
+                            Button {
                                 AppHaptics.impact(.light)
                                 onOpenTokenSettings()
+                            } label: {
+                                Text("Cloud Tokens")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.borderless)
                         }
                     }
                     .padding(.vertical, 2)
@@ -213,7 +225,7 @@ struct DigitalOceanView: View {
                                 .foregroundStyle(.secondary)
                                 .minTapTarget()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                         .accessibilityLabel("Dismiss SSH key warning")
                     }
                 }
@@ -278,13 +290,22 @@ struct DigitalOceanView: View {
                     Text("Connected")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(palette.healthy)
+                        .lineLimit(1)
                 }
 
-                HStack(spacing: 2) {
+                HStack(spacing: 4) {
+                    refreshDropletsButton
+                        .labelStyle(.iconOnly)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                     syncDropletsButton
-                        .minTapTarget()
+                        .labelStyle(.iconOnly)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                     createDropletButton
-                        .minTapTarget()
+                        .labelStyle(.iconOnly)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
             } else {
                 Text("Token Required")
@@ -293,7 +314,7 @@ struct DigitalOceanView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, isConnected ? 4 : 10)
+        .padding(.vertical, 10)
         .frame(minHeight: 52)
         .background {
             if palette.isDark {
@@ -302,6 +323,21 @@ struct DigitalOceanView: View {
                 Rectangle().fill(.bar)
             }
         }
+    }
+
+    private var refreshDropletsButton: some View {
+        Button {
+            AppHaptics.impact(.light)
+            Task { await loadDroplets(showSpinner: false) }
+        } label: {
+            if isLoading && !droplets.isEmpty {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+        }
+        .disabled(isLoading || isSyncing)
     }
 
     private var syncDropletsButton: some View {

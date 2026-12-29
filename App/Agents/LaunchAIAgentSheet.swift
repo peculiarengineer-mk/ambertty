@@ -695,9 +695,12 @@ struct LaunchAIAgentSheet: View {
                     AppHaptics.impact(.light)
                     showingCustomPresetSheet = true
                 } label: {
-                    Label("Custom", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                        .textCase(nil)
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                        Text("Custom")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .textCase(nil)
                 }
             }
         } footer: {
@@ -1579,6 +1582,22 @@ struct LaunchAIAgentSheet: View {
         favorites = HostProjectStore.favorites(for: host.id)
     }
 
+    static func detachedLaunchCommand(
+        agent: AIAgentDescriptor,
+        workingDirectory: String,
+        extraArgs: String,
+        sessionName: String,
+        reattachExisting: Bool
+    ) -> String {
+        TMuxSessionHelper.launchDetachedCommand(
+            agent: agent,
+            workingDirectory: workingDirectory,
+            extraArgs: extraArgs,
+            sessionName: sessionName,
+            forceNewSession: !reattachExisting
+        )
+    }
+
     private func launchSession() {
         guard proStore.isProUnlocked else {
             showingPaywall = true
@@ -1601,24 +1620,9 @@ struct LaunchAIAgentSheet: View {
         let agent = selectedAgent
         let sessionName = resolvedSessionName
         let trimmedExtra = effectiveExtraArgs
+        let shouldReattachExisting = reattachExisting
 
         if let onLaunchedDetached, !isTmuxKnownMissing {
-            if reattachExisting {
-                HostProjectStore.recordRecent(dir, for: host.id)
-                HostProjectStore.setLastAgentID(agent.id, for: host.id)
-                let context = AIAgentLaunchContext(
-                    agent: agent,
-                    sessionName: sessionName,
-                    workingDirectory: dir,
-                    hostID: host.id,
-                    isTmuxBacked: tmuxAvailability?.isInstalled ?? true
-                )
-                AppHaptics.notify(.success)
-                onLaunchedDetached(host, context)
-                dismiss()
-                return
-            }
-
             detachedLaunchTask?.cancel()
             detachedLaunchTask = Task {
                 await launchDetachedSession(
@@ -1627,6 +1631,7 @@ struct LaunchAIAgentSheet: View {
                     workingDirectory: dir,
                     extraArgs: trimmedExtra,
                     sessionName: sessionName,
+                    reattachExisting: shouldReattachExisting,
                     onLaunchedDetached: onLaunchedDetached
                 )
             }
@@ -1641,7 +1646,7 @@ struct LaunchAIAgentSheet: View {
             workingDirectory: dir,
             extraArgs: trimmedExtra,
             sessionName: sessionName,
-            forceNewSession: !reattachExisting
+            forceNewSession: !shouldReattachExisting
         )
         let context = AIAgentLaunchContext(
             agent: agent,
@@ -1662,6 +1667,7 @@ struct LaunchAIAgentSheet: View {
         workingDirectory: String,
         extraArgs: String,
         sessionName: String,
+        reattachExisting: Bool = false,
         onLaunchedDetached: @escaping (Host, AIAgentLaunchContext) -> Void
     ) async {
         let hostID = host.id
@@ -1669,12 +1675,12 @@ struct LaunchAIAgentSheet: View {
         isLaunchingDetached = true
         launchError = nil
 
-        let detachedCommand = TMuxSessionHelper.launchDetachedCommand(
+        let detachedCommand = Self.detachedLaunchCommand(
             agent: agent,
             workingDirectory: workingDirectory,
             extraArgs: extraArgs,
             sessionName: sessionName,
-            forceNewSession: true
+            reattachExisting: reattachExisting
         )
         let target = AgentHostTarget(
             host: host,
@@ -1702,7 +1708,7 @@ struct LaunchAIAgentSheet: View {
                     workingDirectory: workingDirectory,
                     extraArgs: extraArgs,
                     sessionName: sessionName,
-                    forceNewSession: true
+                    forceNewSession: !reattachExisting
                 )
                 let context = AIAgentLaunchContext(
                     agent: agent,

@@ -289,6 +289,13 @@ struct HostListView: View {
     @State private var activeSFTPLaunch: ActiveSFTPLaunch?
     @State private var activePortForwardsLaunch: ActivePortForwardsLaunch?
     @State private var pendingSSHTunnelLaunch: PendingSSHTunnelLaunch?
+    @State private var queuedPostTunnelLaunch: QueuedPostTunnelLaunch?
+
+    private enum QueuedPostTunnelLaunch {
+        case vnc(ActiveVNCLaunch)
+        case sftp(ActiveSFTPLaunch)
+        case portForwards(ActivePortForwardsLaunch)
+    }
 
     private enum ActiveVNCLaunch: Identifiable {
         case saved(VNCSavedConnection, tunnelConnection: SSHConnection?)
@@ -454,14 +461,32 @@ struct HostListView: View {
     var body: some View {
         hostsContent
             .navigationTitle("Hosts")
-            .sheet(isPresented: $adding) { NavigationStack { HostEditorView(host: nil) } }
+            .sheet(isPresented: $adding) {
+                NavigationStack {
+                    HostEditorView(host: nil)
+                }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
             .sheet(isPresented: $addingVNC) {
                 NavigationStack {
                     VNCEditorView(connection: nil, onSaved: reloadSavedVNCConnections)
                 }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
             }
-            .sheet(isPresented: $importingConfig) { SSHConfigImportView() }
-            .sheet(item: $editing) { host in NavigationStack { HostEditorView(host: host) } }
+            .sheet(isPresented: $importingConfig) {
+                SSHConfigImportView()
+                    .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                    .tint(palette.accent)
+            }
+            .sheet(item: $editing) { host in
+                NavigationStack {
+                    HostEditorView(host: host)
+                }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
             .sheet(item: $editingVNC) { vnc in
                 NavigationStack {
                     VNCEditorView(
@@ -470,43 +495,47 @@ struct HostListView: View {
                         onDeleted: reloadSavedVNCConnections
                     )
                 }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
             }
-            .sheet(item: $pendingSSHTunnelLaunch) { pending in
+            .sheet(item: $pendingSSHTunnelLaunch, onDismiss: presentQueuedPostTunnelLaunchIfNeeded) { pending in
                 NavigationStack {
                     HostConnectionView(
                         host: pending.sshHost,
                         onConnected: { liveID in
-                            pendingSSHTunnelLaunch = nil
-                            guard let live = manager.sessions.first(where: { $0.id == liveID }),
-                                  let sshConn = live.session as? SSHConnection else {
-                                return
-                            }
-                            let title = hostDisplayTitle(for: pending.sshHost)
-                            let hostID = pending.sshHost.id
-                            let destination = pending.destination
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(350))
-                                switch destination {
+                            if let live = manager.sessions.first(where: { $0.id == liveID }),
+                               let sshConn = live.session as? SSHConnection {
+                                let title = hostDisplayTitle(for: pending.sshHost)
+                                let hostID = pending.sshHost.id
+                                switch pending.destination {
                                 case .savedVNC(let savedVNC):
-                                    activeVNCLaunch = .saved(savedVNC, tunnelConnection: sshConn)
+                                    queuedPostTunnelLaunch = .vnc(.saved(savedVNC, tunnelConnection: sshConn))
                                 case .hostVNC:
-                                    activeVNCLaunch = .hostSession(sshConn, hostID: hostID, hostTitle: title)
+                                    queuedPostTunnelLaunch = .vnc(.hostSession(sshConn, hostID: hostID, hostTitle: title))
                                 case .sftp:
-                                    activeSFTPLaunch = ActiveSFTPLaunch(
-                                        connection: sshConn,
-                                        hostID: hostID,
-                                        hostTitle: title
+                                    queuedPostTunnelLaunch = .sftp(
+                                        ActiveSFTPLaunch(
+                                            connection: sshConn,
+                                            hostID: hostID,
+                                            hostTitle: title
+                                        )
                                     )
                                 case .portForwards:
-                                    activePortForwardsLaunch = ActivePortForwardsLaunch(
-                                        connection: sshConn,
-                                        hostID: hostID,
-                                        hostTitle: title
+                                    queuedPostTunnelLaunch = .portForwards(
+                                        ActivePortForwardsLaunch(
+                                            connection: sshConn,
+                                            hostID: hostID,
+                                            hostTitle: title
+                                        )
                                     )
                                 }
+                            } else {
+                                queuedPostTunnelLaunch = nil
                             }
+                            pendingSSHTunnelLaunch = nil
                         },
                         onCancel: {
+                            queuedPostTunnelLaunch = nil
                             pendingSSHTunnelLaunch = nil
                         }
                     )
@@ -559,13 +588,12 @@ struct HostListView: View {
             .alert("Error", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
                 Button("OK") {}
             } message: { Text(deleteError ?? "") }
-            .confirmationDialog(
+            .alert(
                 "Delete host?",
                 isPresented: Binding(
                     get: { deletingHost != nil },
                     set: { if !$0 { deletingHost = nil } }
                 ),
-                titleVisibility: .visible,
                 presenting: deletingHost
             ) { host in
                 Button("Delete Host", role: .destructive) {
@@ -576,13 +604,12 @@ struct HostListView: View {
                 let name = hostDisplayTitle(for: host)
                 Text("Deleting \"\(name)\" will also remove its saved password, port-forward rules, and project presets.")
             }
-            .confirmationDialog(
+            .alert(
                 "Delete VNC desktop?",
                 isPresented: Binding(
                     get: { deletingVNC != nil },
                     set: { if !$0 { deletingVNC = nil } }
                 ),
-                titleVisibility: .visible,
                 presenting: deletingVNC
             ) { vnc in
                 Button("Delete VNC Desktop", role: .destructive) {
@@ -594,10 +621,36 @@ struct HostListView: View {
             }
     }
 
+    private func presentQueuedPostTunnelLaunchIfNeeded() {
+        guard let next = queuedPostTunnelLaunch else { return }
+        queuedPostTunnelLaunch = nil
+        switch next {
+        case .vnc(let launch):
+            activeVNCLaunch = launch
+        case .sftp(let launch):
+            activeSFTPLaunch = launch
+        case .portForwards(let launch):
+            activePortForwardsLaunch = launch
+        }
+    }
+
     private var hostsContent: some View {
         let sections = partitionedHosts
 
         return List {
+            Section {
+                VStack(spacing: 0) {
+                    calmSearchBar
+                    if !allTags.isEmpty {
+                        tagFilterBar
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            }
+            .listSectionSeparator(.hidden)
+
             if let target = quickConnectTarget {
                 Section {
                     quickConnectRow(for: target)
@@ -614,7 +667,8 @@ struct HostListView: View {
                         hostRow(
                             host,
                             liveSessions: sessionsByHost[host.id] ?? [],
-                            position: HostGroupedRowPosition.forIndex(index, count: items.count)
+                            position: HostGroupedRowPosition.forIndex(index, count: items.count),
+                            inPinnedSection: true
                         )
                     }
                 } header: {
@@ -669,62 +723,93 @@ struct HostListView: View {
                 }
                 .listSectionSeparator(.hidden)
             }
+
+            if quickConnectTarget == nil {
+                if hosts.isEmpty && savedVNCConnections.isEmpty {
+                    Section {
+                        ContentUnavailableView {
+                            Label("No Hosts", systemImage: "server.rack")
+                        } description: {
+                            Text("Add an SSH server, a VNC desktop, or import your existing ~/.ssh/config.")
+                        } actions: {
+                            VStack(spacing: 10) {
+                                Button {
+                                    AppHaptics.impact(.light)
+                                    adding = true
+                                } label: {
+                                    Label("Add SSH Host", systemImage: "server.rack")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(palette.proBrandAmberButtonInk)
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 10)
+                                        .background(palette.proBrandAmber, in: Capsule())
+                                }
+                                .buttonStyle(.borderless)
+
+                                Button {
+                                    AppHaptics.impact(.light)
+                                    addingVNC = true
+                                } label: {
+                                    Label("Add VNC Desktop", systemImage: "display")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(titleColor)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 9)
+                                        .background(palette.cardFill, in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.borderless)
+
+                                Button {
+                                    AppHaptics.impact(.light)
+                                    importingConfig = true
+                                } label: {
+                                    Label("Import ~/.ssh/config", systemImage: "doc.text")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(titleColor)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 9)
+                                        .background(palette.cardFill, in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
+                    .listSectionSeparator(.hidden)
+                } else if filtered.isEmpty && filteredVNCConnections.isEmpty {
+                    Section {
+                        ContentUnavailableView(
+                            "No matching hosts",
+                            systemImage: "magnifyingglass",
+                            description: Text("Try clearing the search or tag filter.")
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 44)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
+                    .listSectionSeparator(.hidden)
+                }
+            }
         }
         .listStyle(.grouped)
+        .listSectionSpacing(.compact)
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .background(palette.surfaceCanvas)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                calmSearchBar
-                if !allTags.isEmpty {
-                    tagFilterBar
-                }
-            }
-            .background(palette.surfaceCanvas)
-        }
-        .overlay {
-            if quickConnectTarget == nil {
-                if hosts.isEmpty && savedVNCConnections.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Hosts", systemImage: "server.rack")
-                    } description: {
-                        Text("Add an SSH server, a VNC desktop, or import your existing ~/.ssh/config.")
-                    } actions: {
-                        Button {
-                            AppHaptics.impact(.light)
-                            adding = true
-                        } label: {
-                            Label("Add SSH Host", systemImage: "server.rack")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(palette.accent)
-
-                        Button {
-                            AppHaptics.impact(.light)
-                            addingVNC = true
-                        } label: {
-                            Label("Add VNC Desktop", systemImage: "display")
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            AppHaptics.impact(.light)
-                            importingConfig = true
-                        } label: {
-                            Label("Import ~/.ssh/config", systemImage: "doc.text")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                } else if filtered.isEmpty && filteredVNCConnections.isEmpty {
-                    ContentUnavailableView(
-                        "No matching hosts",
-                        systemImage: "magnifyingglass",
-                        description: Text("Try clearing the search or tag filter.")
-                    )
-                }
-            }
-        }
         .toolbar {
             hostsToolbarContent
         }
@@ -871,9 +956,8 @@ struct HostListView: View {
                 .strokeBorder(borderColor, lineWidth: 1)
         )
         .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, allTags.isEmpty ? 10 : 4)
-        .background(palette.surfaceCanvas)
+        .padding(.top, 4)
+        .padding(.bottom, allTags.isEmpty ? 4 : 2)
     }
 
     private func launchQuickConnect(_ target: QuickConnectTarget) {
@@ -950,28 +1034,22 @@ struct HostListView: View {
     }
 
     private var tagFilterBar: some View {
-        VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    tagPill(title: "All", isSelected: activeTag == nil) {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                tagPill(title: "All", isSelected: activeTag == nil) {
+                    AppHaptics.impact(.light)
+                    selectedTag = nil
+                }
+                ForEach(allTags, id: \.self) { tag in
+                    tagPill(title: tag, isSelected: activeTag == tag) {
                         AppHaptics.impact(.light)
-                        selectedTag = nil
-                    }
-                    ForEach(allTags, id: \.self) { tag in
-                        tagPill(title: tag, isSelected: activeTag == tag) {
-                            AppHaptics.impact(.light)
-                            selectedTag = (activeTag == tag) ? nil : tag
-                        }
+                        selectedTag = (activeTag == tag) ? nil : tag
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
             }
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.5)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
         }
-        .background(palette.surfaceCanvas)
     }
 
     private func tagPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -992,14 +1070,15 @@ struct HostListView: View {
                         .strokeBorder(isSelected ? palette.accent.opacity(0.55) : Color.clear, lineWidth: 1)
                 )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func hostRow(
         _ host: Host,
         liveSessions: [LiveSession],
-        position: HostGroupedRowPosition
+        position: HostGroupedRowPosition,
+        inPinnedSection: Bool = false
     ) -> some View {
         let tags = normalizedTags(for: host)
         let status = aggregateStatus(for: liveSessions)
@@ -1026,8 +1105,9 @@ struct HostListView: View {
                                 .foregroundStyle(titleColor)
                                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                                 .truncationMode(.tail)
+                                .layoutPriority(1)
 
-                            if isPinned {
+                            if isPinned && !inPinnedSection {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(palette.proBrandAmber.opacity(0.92))
@@ -1047,15 +1127,16 @@ struct HostListView: View {
                             .truncationMode(.tail)
 
                         if dynamicTypeSize.isAccessibilitySize, let status {
-                            statusIndicator(status: status, sessions: liveSessions)
+                            statusIndicator(status: status, sessions: liveSessions, compact: false)
                                 .padding(.top, 2)
                         }
                     }
+                    .layoutPriority(1)
 
-                    Spacer(minLength: 6)
+                    Spacer(minLength: 4)
 
                     if let status, !dynamicTypeSize.isAccessibilitySize {
-                        statusIndicator(status: status, sessions: liveSessions)
+                        statusIndicator(status: status, sessions: liveSessions, compact: true)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1219,20 +1300,63 @@ struct HostListView: View {
         return .idle
     }
 
+    @ViewBuilder
     private func statusIndicator(
         status: LiveSession.ConnectionStatus,
-        sessions: [LiveSession]
+        sessions: [LiveSession],
+        compact: Bool = true
     ) -> some View {
-        HStack(spacing: 5) {
-            ConnectionStatusDot(
-                status: status,
-                size: 7,
-                glow: status != .disconnected
-            )
-            Text(statusLabel(for: status, sessions: sessions))
-                .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(statusColor(for: status))
-                .fixedSize()
+        let label = statusLabel(for: status, sessions: sessions)
+        if compact {
+            let connectedCount = sessions.count(where: { $0.connectionStatus == .connected })
+            switch status {
+            case .connected where connectedCount <= 1:
+                ConnectionStatusDot(
+                    status: .connected,
+                    size: 8,
+                    glow: true
+                )
+                .accessibilityLabel(label)
+            case .connected:
+                HStack(spacing: 4) {
+                    ConnectionStatusDot(status: .connected, size: 7, glow: true)
+                    Text("\(connectedCount)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(palette.healthy)
+                        .fixedSize()
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(palette.pillFill(for: palette.healthy), in: Capsule())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+            case .reconnecting, .disconnected:
+                HStack(spacing: 4) {
+                    ConnectionStatusDot(
+                        status: status,
+                        size: 7,
+                        glow: status != .disconnected
+                    )
+                    Text(status == .reconnecting ? "Retry" : "Offline")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(statusColor(for: status))
+                        .fixedSize()
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+            }
+        } else {
+            HStack(spacing: 5) {
+                ConnectionStatusDot(
+                    status: status,
+                    size: 7,
+                    glow: status != .disconnected
+                )
+                Text(label)
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(statusColor(for: status))
+                    .fixedSize()
+            }
         }
     }
 

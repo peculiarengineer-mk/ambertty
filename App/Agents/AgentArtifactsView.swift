@@ -134,6 +134,12 @@ struct AgentArtifactsView: View {
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
     private var p3: P3PhosphorPalette { P3PhosphorPalette(isDark: palette.isDark) }
 
+    /// Unified P3 Phosphor accent across Artifacts controls in both Dark and Light modes so
+    /// buttons, badges, checkboxes, and inline comment actions never clash with theme-blue accents.
+    private var artifactsAccent: Color {
+        p3.p3Phosphor
+    }
+
     /// Smoked Carbon (`#0C0E11`) for dark mode inspector/sheet chrome.
     private var surfaceBackground: Color {
         p3.smokedCarbon
@@ -193,9 +199,25 @@ struct AgentArtifactsView: View {
                 didInitialLoad = true
 
                 if let targetPath, hasFocus {
-                    async let focusTask: Void = applyFocusFilePath(targetPath)
-                    async let refreshTask: Void = refreshAll()
-                    _ = await (focusTask, refreshTask)
+                    if AgentArtifactsHelper.shouldWaitForDiffsBeforeFocus(
+                        rawPath: targetPath,
+                        workingDirectory: resolved
+                    ) {
+                        await model.refreshAll(using: hostTarget) {
+                            await applyFocusFilePath(targetPath)
+                        }
+                        if expandedDiffPaths.isEmpty, let firstPath = model.gitSnapshot?.diffs.first?.path {
+                            expandedDiffPaths.insert(firstPath)
+                        }
+                        if let queuedPath = pendingFocusFilePath {
+                            pendingFocusFilePath = nil
+                            await applyFocusFilePath(queuedPath)
+                        }
+                    } else {
+                        async let focusTask: Void = applyFocusFilePath(targetPath)
+                        async let refreshTask: Void = refreshAll()
+                        _ = await (focusTask, refreshTask)
+                    }
 
                     if (model.selectedPlan != nil && model.planContentError != nil)
                         || (model.selectedFile != nil && model.fileContentError != nil)
@@ -268,44 +290,41 @@ struct AgentArtifactsView: View {
         .sheet(isPresented: $showingCommitSheet) {
             commitSheet
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
-                .tint(theme.accentColor)
+                .tint(artifactsAccent)
         }
         .sheet(isPresented: $showingCreatePRSheet) {
             createPRSheet
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
-                .tint(theme.accentColor)
+                .tint(artifactsAccent)
         }
         .sheet(item: $previewTarget) { target in
             InAppSafariView(url: target.url, theme: theme)
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 .ignoresSafeArea()
         }
-        .confirmationDialog(
+        .alert(
             pendingDiscardTarget?.isUntracked == true ? "Delete Untracked File?" : "Discard File Changes?",
             isPresented: Binding(
                 get: { pendingDiscardTarget != nil },
                 set: { if !$0 { pendingDiscardTarget = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            if let target = pendingDiscardTarget {
-                Button(target.isUntracked ? "Delete File" : "Discard Changes", role: .destructive) {
-                    let discardTarget = target
-                    pendingDiscardTarget = nil
-                    Task {
-                        let ok = await model.discardFile(
-                            path: discardTarget.path,
-                            isUntracked: discardTarget.isUntracked,
-                            using: hostTarget
-                        )
-                        if ok {
-                            AppHaptics.notify(.success)
-                            expandedDiffPaths.remove(discardTarget.path)
-                            if diffCommentTarget?.filePath == discardTarget.path {
-                                isDiffCommentFocused = false
-                                diffCommentTarget = nil
-                                diffCommentText = ""
-                            }
+            presenting: pendingDiscardTarget
+        ) { target in
+            Button(target.isUntracked ? "Delete File" : "Discard Changes", role: .destructive) {
+                pendingDiscardTarget = nil
+                Task {
+                    let ok = await model.discardFile(
+                        path: target.path,
+                        isUntracked: target.isUntracked,
+                        using: hostTarget
+                    )
+                    if ok {
+                        AppHaptics.notify(.success)
+                        expandedDiffPaths.remove(target.path)
+                        if diffCommentTarget?.filePath == target.path {
+                            isDiffCommentFocused = false
+                            diffCommentTarget = nil
+                            diffCommentText = ""
                         }
                     }
                 }
@@ -313,14 +332,12 @@ struct AgentArtifactsView: View {
             Button("Cancel", role: .cancel) {
                 pendingDiscardTarget = nil
             }
-        } message: {
-            if let target = pendingDiscardTarget {
-                Text(
-                    target.isUntracked
-                        ? "This permanently removes untracked file \(target.path)."
-                        : "This reverts all unstaged changes in \(target.path) back to HEAD."
-                )
-            }
+        } message: { target in
+            Text(
+                target.isUntracked
+                    ? "This permanently removes untracked file \(target.path)."
+                    : "This reverts all unstaged changes in \(target.path) back to HEAD."
+            )
         }
         .alert(
             "Discard Error",
@@ -338,12 +355,11 @@ struct AgentArtifactsView: View {
         } message: {
             Text(previewActionError ?? "")
         }
-        .confirmationDialog(
+        .alert(
             hasUncommittedChangesForWorktreeRemoval
                 ? "Remove Worktree with Uncommitted Changes?"
                 : "Remove Linked Git Worktree?",
-            isPresented: $confirmingRemoveWorktree,
-            titleVisibility: .visible
+            isPresented: $confirmingRemoveWorktree
         ) {
             Button(
                 hasUncommittedChangesForWorktreeRemoval ? "Force Remove Worktree" : "Remove Worktree",
@@ -416,6 +432,7 @@ struct AgentArtifactsView: View {
                     }
                 }
         }
+        .tint(artifactsAccent)
     }
 
     private var embeddedInspectorContainer: some View {
@@ -447,6 +464,7 @@ struct AgentArtifactsView: View {
             artifactsContent
                 .background(surfaceBackground)
         }
+        .tint(artifactsAccent)
     }
 
     private var refreshButton: some View {
@@ -495,10 +513,10 @@ struct AgentArtifactsView: View {
             if let copiedBanner {
                 Text(copiedBanner)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.proBrandAmberButtonInk)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(palette.accent, in: Capsule())
+                    .background(artifactsAccent, in: Capsule())
                     .padding(.top, 54)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -531,7 +549,7 @@ struct AgentArtifactsView: View {
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
                                 .background(
-                                    isSelected ? palette.accent : palette.cardFill,
+                                    isSelected ? artifactsAccent : palette.cardFill,
                                     in: Capsule()
                                 )
                         }
@@ -659,59 +677,77 @@ struct AgentArtifactsView: View {
     }
 
     private func diffSummaryCard(_ snapshot: GitRepoSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let selectAllButton = Button {
+            AppHaptics.impact(.light)
+            model.toggleSelectAllDiffs()
+        } label: {
+            Text(model.areAllDiffFilesSelected ? "Select None" : "Select All")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(artifactsAccent)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.areAllDiffFilesSelected ? "Deselect all changed files" : "Select all changed files")
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 branchPill(snapshot.branch)
 
-                if model.isLinkedWorktree {
-                    worktreeHeaderMenu
-                }
-
-                Spacer(minLength: 4)
+                Spacer(minLength: 8)
 
                 Button {
                     copyText(snapshot.rawDiff, feedback: "Copied diff")
                 } label: {
-                    Label("Copy Diff", systemImage: "doc.on.doc")
+                    Label("Copy", systemImage: "doc.on.doc")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .tint(palette.accent)
+                .tint(artifactsAccent)
                 .disabled(snapshot.rawDiff.isEmpty)
+                .accessibilityLabel("Copy Diff")
             }
 
-            HStack(spacing: 6) {
-                Text("\(snapshot.files.count) \(snapshot.files.count == 1 ? "file" : "files") changed")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+            if model.isLinkedWorktree {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        diffStatsLabel(fileCount: snapshot.files.count, verbose: true)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 6)
+                        worktreeHeaderMenu
+                        selectAllButton
+                    }
 
-                Text("·")
-                    .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        diffStatsLabel(fileCount: snapshot.files.count, verbose: false)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 6)
+                        worktreeHeaderMenu
+                        selectAllButton
+                    }
 
-                Text("+\(model.totalAdditions)")
-                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(p3.p31Mint)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            diffStatsLabel(fileCount: snapshot.files.count, verbose: true)
+                            Spacer(minLength: 6)
+                            selectAllButton
+                        }
 
-                Text("/")
-                    .foregroundStyle(.secondary)
-
-                Text("-\(model.totalDeletions)")
-                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(p3.avionicsVermilion)
-
-                Spacer(minLength: 4)
-
-                Button {
-                    AppHaptics.impact(.light)
-                    model.toggleSelectAllDiffs()
-                } label: {
-                    Text(model.areAllDiffFilesSelected ? "Select None" : "Select All")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.accent)
+                        HStack(spacing: 8) {
+                            worktreeHeaderMenu
+                            Spacer(minLength: 0)
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(model.areAllDiffFilesSelected ? "Deselect all changed files" : "Select all changed files")
+            } else {
+                HStack(spacing: 6) {
+                    diffStatsLabel(fileCount: snapshot.files.count, verbose: true)
+                    Spacer(minLength: 6)
+                    selectAllButton
+                }
             }
         }
         .padding(12)
@@ -721,6 +757,56 @@ struct AgentArtifactsView: View {
             RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
                 .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
         )
+    }
+
+    private func diffStatsLabel(fileCount: Int, verbose: Bool) -> some View {
+        let countText = verbose
+            ? "\(fileCount) \(fileCount == 1 ? "file" : "files") changed"
+            : "\(fileCount) \(fileCount == 1 ? "file" : "files")"
+        return HStack(spacing: 5) {
+            Text(countText)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Text("·")
+                .foregroundStyle(.secondary)
+
+            Text("+\(model.totalAdditions)")
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                .foregroundStyle(p3.p31Mint)
+                .lineLimit(1)
+
+            Text("/")
+                .foregroundStyle(.secondary)
+
+            Text("-\(model.totalDeletions)")
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                .foregroundStyle(p3.avionicsVermilion)
+                .lineLimit(1)
+        }
+    }
+
+    private func diffFilePathLabel(_ path: String, fontWeight: Font.Weight = .semibold) -> some View {
+        let nsPath = path as NSString
+        let fileName = nsPath.lastPathComponent
+        let directory = nsPath.deletingLastPathComponent
+
+        return VStack(alignment: .leading, spacing: 1.5) {
+            Text(fileName.isEmpty ? path : fileName)
+                .font(.system(.caption, design: .monospaced).weight(fontWeight))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if !directory.isEmpty && directory != "." {
+                Text(directory)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
+        }
     }
 
     private func expandableDiffCard(_ fileDiff: GitFileDiff, isUntracked: Bool) -> some View {
@@ -759,11 +845,7 @@ struct AgentArtifactsView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 12)
 
-                        Text(fileDiff.path)
-                            .font(.system(.caption, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        diffFilePathLabel(fileDiff.path, fontWeight: .semibold)
 
                         Spacer(minLength: 6)
 
@@ -778,6 +860,7 @@ struct AgentArtifactsView: View {
                             }
                         }
                         .font(.system(.caption2, design: .monospaced).weight(.bold))
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     .contentShape(Rectangle())
                 }
@@ -791,7 +874,7 @@ struct AgentArtifactsView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(
                             diffCommentTarget?.filePath == fileDiff.path && diffCommentTarget?.hunkHeader == nil
-                                ? p3.p3Phosphor
+                                ? artifactsAccent
                                 : p3.calmMutedText
                         )
                         .frame(width: 22, height: 22)
@@ -833,63 +916,74 @@ struct AgentArtifactsView: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                        ScrollView(.horizontal, showsIndicators: true) {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                if let hunkLine = section.hunkLine {
-                                    let normalizedHunk = section.normalizedHunkHeader
-                                    HStack(spacing: 8) {
-                                        Text(hunkLine.text)
-                                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                            .foregroundStyle(diffLineForeground(for: .hunk))
-
-                                        Button {
-                                            AppHaptics.impact(.light)
-                                            openDiffCommentComposer(filePath: fileDiff.path, hunkHeader: hunkLine.text)
-                                        } label: {
-                                            HStack(spacing: 3) {
-                                                Image(systemName: "text.bubble")
-                                                    .font(.system(size: 9.5, weight: .semibold))
-                                                Text("Ask / Comment")
-                                                    .font(.system(size: 9.5, weight: .semibold))
-                                            }
-                                            .foregroundStyle(
-                                                activeFileCommentTarget?.hunkHeader == normalizedHunk
-                                                    && normalizedHunk != nil
-                                                    ? p3.p3Phosphor
-                                                    : p3.calmMutedText
-                                            )
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(p3.machinedGraphite.opacity(0.9), in: Capsule())
-                                            .overlay(
-                                                Capsule()
-                                                    .strokeBorder(p3.subtleCardBorder, lineWidth: 0.75)
-                                            )
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("Ask or comment on hunk \(hunkLine.text) in \(fileDiff.path)")
-
-                                        Spacer(minLength: 0)
-                                    }
+                        if let hunkLine = section.hunkLine {
+                            let normalizedHunk = section.normalizedHunkHeader
+                            let isActiveHunk = activeFileCommentTarget?.hunkHeader == normalizedHunk
+                                && normalizedHunk != nil
+                            HStack(spacing: 8) {
+                                Text(hunkLine.text)
+                                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                    .foregroundStyle(diffLineForeground(for: .hunk))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 2)
-                                    .background(diffLineBackground(for: .hunk))
-                                }
 
-                                ForEach(section.lines) { line in
-                                    let kind = AgentArtifactsHelper.classifyDiffLine(line.text)
-                                    Text(line.text.isEmpty ? " " : line.text)
-                                        .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                        .foregroundStyle(diffLineForeground(for: kind))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 1.5)
-                                        .background(diffLineBackground(for: kind))
+                                Button {
+                                    AppHaptics.impact(.light)
+                                    openDiffCommentComposer(filePath: fileDiff.path, hunkHeader: hunkLine.text)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "text.bubble")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                        Text("Ask / Comment")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(
+                                        isActiveHunk
+                                            ? artifactsAccent
+                                            : p3.calmMutedText
+                                    )
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(p3.machinedGraphite.opacity(0.92), in: Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                isActiveHunk
+                                                    ? artifactsAccent.opacity(0.55)
+                                                    : p3.subtleCardBorder,
+                                                lineWidth: 0.75
+                                            )
+                                    )
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Ask or comment on hunk \(hunkLine.text) in \(fileDiff.path)")
                             }
-                            .padding(.top, index == 0 ? 6 : 2)
-                            .padding(.bottom, index == sections.count - 1 ? 6 : 2)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(diffLineBackground(for: .hunk))
+                            .padding(.top, index == 0 ? 4 : 2)
+                        }
+
+                        if !section.lines.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: true) {
+                                LazyVStack(alignment: .leading, spacing: 0) {
+                                    ForEach(section.lines) { line in
+                                        let kind = AgentArtifactsHelper.classifyDiffLine(line.text)
+                                        Text(line.text.isEmpty ? " " : line.text)
+                                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                            .foregroundStyle(diffLineForeground(for: kind))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 1.5)
+                                            .background(diffLineBackground(for: kind))
+                                    }
+                                }
+                                .padding(.top, section.hunkLine == nil && index == 0 ? 6 : 2)
+                                .padding(.bottom, index == sections.count - 1 ? 6 : 2)
+                            }
                         }
 
                         if let target = activeFileCommentTarget, matchedHunkSectionID == section.id {
@@ -935,13 +1029,9 @@ struct AgentArtifactsView: View {
 
             statusBadge(file.displayBadge)
 
-            Text(file.path)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            diffFilePathLabel(file.path, fontWeight: .medium)
 
-            Spacer()
+            Spacer(minLength: 6)
 
             if file.isUntracked {
                 Text("New")
@@ -957,7 +1047,7 @@ struct AgentArtifactsView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(
                         diffCommentTarget?.filePath == file.path && diffCommentTarget?.hunkHeader == nil
-                            ? p3.p3Phosphor
+                            ? artifactsAccent
                             : p3.calmMutedText
                     )
                     .frame(width: 22, height: 22)
@@ -995,12 +1085,16 @@ struct AgentArtifactsView: View {
     private func diffSelectionCheckbox(isSelected: Bool) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                .fill(isSelected ? p3.machinedGraphite : Color.clear)
+                .fill(
+                    isSelected
+                        ? (palette.isDark ? p3.machinedGraphite : artifactsAccent.opacity(0.12))
+                        : Color.clear
+                )
                 .frame(width: 17, height: 17)
                 .overlay(
                     RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                         .strokeBorder(
-                            isSelected ? p3.p3Phosphor.opacity(0.45) : p3.hairlineBorder,
+                            isSelected ? artifactsAccent.opacity(palette.isDark ? 0.55 : 0.70) : p3.hairlineBorder,
                             lineWidth: 1
                         )
                 )
@@ -1008,7 +1102,7 @@ struct AgentArtifactsView: View {
             if isSelected {
                 Image(systemName: "checkmark")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(p3.p3Phosphor)
+                    .foregroundStyle(artifactsAccent)
             }
         }
         .contentShape(Rectangle())
@@ -1017,6 +1111,7 @@ struct AgentArtifactsView: View {
     private func stickyCommitBar(_ snapshot: GitRepoSnapshot) -> some View {
         let total = snapshot.files.count
         let selected = model.selectedDiffFileCount
+        let isCommitDisabled = selected == 0 || model.isCommitting || model.isDiscardingFile != nil
         let commitLabel: String
         if selected == total {
             commitLabel = "Commit \(total) \(total == 1 ? "File" : "Files")…"
@@ -1036,12 +1131,14 @@ struct AgentArtifactsView: View {
                 } label: {
                     Label(commitLabel, systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isCommitDisabled ? Color.secondary : palette.proBrandAmberButtonInk)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(palette.accent)
-                .disabled(selected == 0 || model.isCommitting || model.isDiscardingFile != nil)
+                .tint(artifactsAccent)
+                .foregroundStyle(isCommitDisabled ? Color.secondary : palette.proBrandAmberButtonInk)
+                .disabled(isCommitDisabled)
 
                 Button {
                     AppHaptics.impact(.light)
@@ -1052,9 +1149,10 @@ struct AgentArtifactsView: View {
                     Label("Create PR…", systemImage: "arrow.triangle.pull")
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
-                .tint(palette.accent)
+                .tint(artifactsAccent)
                 .disabled(model.isCreatingPR)
             }
             .padding(.horizontal, 12)
@@ -1082,11 +1180,12 @@ struct AgentArtifactsView: View {
             Text(branch.isEmpty ? "HEAD" : branch)
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .lineLimit(1)
+                .truncationMode(.tail)
         }
-        .foregroundStyle(palette.accent)
+        .foregroundStyle(artifactsAccent)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(palette.pillFill(for: palette.accent), in: Capsule())
+        .background(palette.pillFill(for: artifactsAccent), in: Capsule())
     }
 
     private var worktreeHeaderMenu: some View {
@@ -1140,6 +1239,7 @@ struct AgentArtifactsView: View {
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(p3.calmMutedText)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(p3.warmIvory)
             .padding(.horizontal, 9)
             .padding(.vertical, 4.5)
@@ -1263,10 +1363,24 @@ struct AgentArtifactsView: View {
             )
             .font(.subheadline)
             .foregroundStyle(p3.warmIvory)
-            .tint(p3.p3Phosphor)
+            .tint(artifactsAccent)
             .lineLimit(2...5)
             .textInputAutocapitalization(.sentences)
+            .submitLabel(.send)
             .focused($isDiffCommentFocused)
+            .onKeyPress(.return, phases: .down) { press in
+                if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
+                    return .ignored
+                }
+                guard press.modifiers.isEmpty || press.modifiers == [.command] else {
+                    return .ignored
+                }
+                guard canSend else {
+                    return .ignored
+                }
+                submitDiffComment()
+                return .handled
+            }
 
             HStack(spacing: 12) {
                 Spacer(minLength: 0)
@@ -1292,11 +1406,12 @@ struct AgentArtifactsView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(
-                            p3.p3Phosphor.opacity(canSend ? 1.0 : 0.42),
+                            artifactsAccent.opacity(canSend ? 1.0 : 0.42),
                             in: Capsule()
                         )
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canSend)
                 .accessibilityLabel("Send comment to agent")
             }
@@ -1309,7 +1424,7 @@ struct AgentArtifactsView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(p3.p3Phosphor.opacity(0.48), lineWidth: 1)
+                .strokeBorder(artifactsAccent.opacity(0.48), lineWidth: 1)
         )
         .shadow(color: .black.opacity(palette.isDark ? 0.28 : 0.06), radius: 8, x: 0, y: 3)
     }
@@ -1350,13 +1465,13 @@ struct AgentArtifactsView: View {
 
         return VStack(spacing: 0) {
             Divider()
-                .overlay(p3.p3Phosphor.opacity(0.32))
+                .overlay(artifactsAccent.opacity(0.32))
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "text.bubble.fill")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(p3.p3Phosphor)
+                        .foregroundStyle(artifactsAccent)
 
                     Text(target.filePath)
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
@@ -1408,9 +1523,24 @@ struct AgentArtifactsView: View {
                 )
                 .font(.subheadline)
                 .foregroundStyle(p3.warmIvory)
+                .tint(artifactsAccent)
                 .lineLimit(2...5)
                 .textInputAutocapitalization(.sentences)
+                .submitLabel(.send)
                 .focused($isDiffCommentFocused)
+                .onKeyPress(.return, phases: .down) { press in
+                    if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
+                        return .ignored
+                    }
+                    guard press.modifiers.isEmpty || press.modifiers == [.command] else {
+                        return .ignored
+                    }
+                    guard canSend else {
+                        return .ignored
+                    }
+                    submitDiffComment()
+                    return .handled
+                }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(
@@ -1420,7 +1550,7 @@ struct AgentArtifactsView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
                         .strokeBorder(
-                            isDiffCommentFocused ? p3.p3Phosphor.opacity(0.65) : p3.subtleCardBorder,
+                            isDiffCommentFocused ? artifactsAccent.opacity(0.65) : p3.subtleCardBorder,
                             lineWidth: 1
                         )
                 )
@@ -1445,11 +1575,13 @@ struct AgentArtifactsView: View {
                     } label: {
                         Label("Send to Agent", systemImage: "paperplane.fill")
                             .font(.caption.weight(.semibold))
+                            .foregroundStyle(canSend ? palette.proBrandAmberButtonInk : Color.secondary)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .tint(p3.p3Phosphor)
-                    .foregroundStyle(palette.proBrandAmberButtonInk)
+                    .tint(artifactsAccent)
+                    .foregroundStyle(canSend ? palette.proBrandAmberButtonInk : Color.secondary)
+                    .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canSend)
                 }
             }
@@ -1475,7 +1607,7 @@ struct AgentArtifactsView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .tint(palette.accent)
+                .tint(artifactsAccent)
                 .disabled(model.isCreatingPR)
             }
             .padding(.horizontal, 12)
@@ -1582,10 +1714,11 @@ struct AgentArtifactsView: View {
                                     } label: {
                                         Label("Open PR", systemImage: "safari")
                                             .font(.caption.weight(.semibold))
+                                            .foregroundStyle(palette.proBrandAmberButtonInk)
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
-                                    .tint(palette.accent)
+                                    .tint(artifactsAccent)
                                 }
 
                                 Button {
@@ -1596,7 +1729,7 @@ struct AgentArtifactsView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                                .tint(palette.accent)
+                                .tint(artifactsAccent)
                             }
                         }
                         .padding(.vertical, 4)
@@ -1773,7 +1906,7 @@ struct AgentArtifactsView: View {
                 return p3.p3Phosphor
             case .workspace:
                 if plan.isKeyPlan {
-                    return palette.accent
+                    return artifactsAccent
                 }
                 return p3.mutedSlate
             }
@@ -1884,10 +2017,10 @@ struct AgentArtifactsView: View {
             } else if plan.isKeyPlan {
                 Text("Plan")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(artifactsAccent)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
-                    .background(palette.pillFill(for: palette.accent), in: Capsule())
+                    .background(palette.pillFill(for: artifactsAccent), in: Capsule())
             }
         }
     }
@@ -2045,7 +2178,7 @@ struct AgentArtifactsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .tint(palette.accent)
+                .tint(artifactsAccent)
                 .disabled(model.selectedPlanContent == nil)
             }
             .padding(.horizontal, 12)
@@ -2121,14 +2254,16 @@ struct AgentArtifactsView: View {
                             if model.isSavingPlan {
                                 ProgressView()
                                     .controlSize(.small)
+                                    .tint(palette.proBrandAmberButtonInk)
                                     .frame(minWidth: 52)
                             } else {
                                 Label("Save", systemImage: "checkmark")
                                     .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(palette.proBrandAmberButtonInk)
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(p3.p3Phosphor)
+                        .tint(artifactsAccent)
                         .disabled(model.isSavingPlan)
                     }
                     .padding(.horizontal, 12)
@@ -2200,10 +2335,10 @@ struct AgentArtifactsView: View {
                                             } else if file.isImage && file.gitStatusBadge != nil {
                                                 Image(systemName: "photo")
                                                     .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(palette.accent)
+                                                    .foregroundStyle(artifactsAccent)
                                                     .padding(.horizontal, 5)
                                                     .padding(.vertical, 2)
-                                                    .background(palette.pillFill(for: palette.accent), in: Capsule())
+                                                    .background(palette.pillFill(for: artifactsAccent), in: Capsule())
                                             }
                                         }
 
@@ -2283,7 +2418,7 @@ struct AgentArtifactsView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .tint(palette.accent)
+                    .tint(artifactsAccent)
                     .disabled(model.selectedFileImage == nil)
                 } else {
                     Button {
@@ -2296,7 +2431,7 @@ struct AgentArtifactsView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .tint(palette.accent)
+                    .tint(artifactsAccent)
                     .disabled(model.selectedFileContent == nil)
                 }
             }
@@ -2411,7 +2546,7 @@ struct AgentArtifactsView: View {
     }
 
     private func devServerCard(_ server: DetectedDevServer) -> some View {
-        let accent = server.isLikelyDevServer ? palette.accent : palette.neutral
+        let accent = server.isLikelyDevServer ? artifactsAccent : palette.neutral
         let isForwarding = forwardingPort == server.port
 
         return HStack(spacing: 12) {
@@ -2454,14 +2589,16 @@ struct AgentArtifactsView: View {
                 if isForwarding {
                     ProgressView()
                         .controlSize(.small)
+                        .tint(palette.proBrandAmberButtonInk)
                 } else {
                     Label("Open Preview", systemImage: "safari")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.proBrandAmberButtonInk)
                 }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .tint(palette.accent)
+            .tint(artifactsAccent)
             .disabled(forwardingPort != nil)
         }
         .padding(12)
@@ -2718,12 +2855,12 @@ struct AgentArtifactsView: View {
     private var imageIconBadge: some View {
         Image(systemName: "photo")
             .font(.caption.weight(.semibold))
-            .foregroundStyle(palette.accent)
+            .foregroundStyle(artifactsAccent)
             .frame(minWidth: 24)
             .padding(.horizontal, 4)
             .padding(.vertical, 4)
             .background(
-                palette.badgeFill(for: palette.accent),
+                palette.badgeFill(for: artifactsAccent),
                 in: RoundedRectangle(cornerRadius: ProDesign.Radius.tagChip, style: .continuous)
             )
     }
@@ -2735,7 +2872,7 @@ struct AgentArtifactsView: View {
         case "A", "??": palette.healthy
         case "D": palette.critical
         case "R": palette.running
-        default: palette.accent
+        default: artifactsAccent
         }
 
         return Text(badge)
@@ -2796,9 +2933,12 @@ struct AgentArtifactsView: View {
         } description: {
             Text(message)
         } actions: {
-            Button("Retry", action: retry)
-                .buttonStyle(.borderedProminent)
-                .tint(palette.accent)
+            Button(action: retry) {
+                Text("Retry")
+                    .foregroundStyle(palette.proBrandAmberButtonInk)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(artifactsAccent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

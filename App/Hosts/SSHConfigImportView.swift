@@ -25,6 +25,7 @@ struct SSHConfigImportView: View {
     @State private var showFileImporter = false
     @State private var fileImportTask: Task<Void, Never>?
     @State private var errorMessage: String?
+    @FocusState private var isConfigFocused: Bool
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
 
@@ -50,6 +51,7 @@ struct SSHConfigImportView: View {
                             .frame(minHeight: 150)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($isConfigFocused)
                     }
 
                     HStack(spacing: 16) {
@@ -106,6 +108,7 @@ struct SSHConfigImportView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: configText) { _, newValue in
                 errorMessage = nil
                 reparseConfig(newValue)
@@ -125,6 +128,10 @@ struct SSHConfigImportView: View {
                         importSelected()
                     }
                     .disabled(selectedEntries.isEmpty)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { isConfigFocused = false }
                 }
             }
             .fileImporter(

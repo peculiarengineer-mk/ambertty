@@ -46,6 +46,9 @@ struct SFTPBrowserView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
     private var isMutating: Bool { workingStatus != nil }
 
     private static let textExtensions: Set<String> = [
@@ -539,6 +542,10 @@ private struct SFTPDirectoryView: View {
         ProDesign.Palette(theme: theme)
     }
 
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
+
     private var displayPath: String {
         if !directoryPath.isEmpty {
             return directoryPath
@@ -564,17 +571,20 @@ private struct SFTPDirectoryView: View {
         List {
             ForEach(filteredEntries) { entry in
                 entryRowView(entry)
+                    .listRowBackground(listRowFill)
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
         .searchable(text: $searchQuery, prompt: "Filter files")
+        .overlay {
+            stateOverlay
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
             if !displayPath.isEmpty {
                 breadcrumbBar(for: displayPath)
             }
-        }
-        .overlay {
-            stateOverlay
         }
         .refreshable {
             if displayPath.isEmpty {
@@ -823,9 +833,17 @@ private struct SFTPDirectoryView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .background(.bar)
+            .background {
+                if palette.isDark {
+                    palette.surfaceCanvas
+                } else {
+                    Rectangle().fill(.bar)
+                }
+            }
 
-            Divider()
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(height: 0.5)
         }
     }
 
@@ -954,6 +972,9 @@ private struct SFTPFileDetailSheet: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var listRowFill: Color {
+        palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
+    }
     private var fileExtension: String { URL(fileURLWithPath: entry.name).pathExtension.lowercased() }
     private var isImageFile: Bool { SFTPBrowserView.imageExtensions.contains(fileExtension) }
     private var previewByteLimit: UInt64 { SFTPBrowserView.previewByteLimit(for: entry.name) }
@@ -1127,6 +1148,7 @@ private struct SFTPFileDetailSheet: View {
                     LabeledContent("Modified", value: modifiedAt.formatted(date: .abbreviated, time: .shortened))
                 }
             }
+            .listRowBackground(listRowFill)
 
             Section {
                 if isLoadingPreview {
@@ -1162,6 +1184,7 @@ private struct SFTPFileDetailSheet: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .listRowBackground(listRowFill)
 
             Section {
                 if isDownloadingForExport {
@@ -1196,8 +1219,11 @@ private struct SFTPFileDetailSheet: View {
                     .disabled(isLoadingPreview)
                 }
             }
+            .listRowBackground(listRowFill)
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.surfaceCanvas)
     }
 
     private var formattedSizeAndDate: String {
@@ -1350,27 +1376,17 @@ private struct SFTPAlertsModifier: ViewModifier {
     private enum ActiveAlert {
         case newFolder
         case rename(SFTPEntry)
+        case delete(SFTPEntry)
+        case overwrite(SFTPBrowserView.PendingUpload)
         case error(String)
 
         var title: String {
             switch self {
             case .newFolder: "New Folder"
             case .rename: "Rename"
+            case .delete(let entry): "Delete \"\(entry.name)\"?"
+            case .overwrite(let upload): "Replace \"\(upload.fileName)\"?"
             case .error: "SFTP Error"
-            }
-        }
-    }
-
-    private enum ActiveConfirmation {
-        case delete(SFTPEntry)
-        case overwrite(SFTPBrowserView.PendingUpload)
-
-        var title: String {
-            switch self {
-            case .delete(let entry):
-                "Delete \"\(entry.name)\"?"
-            case .overwrite(let upload):
-                "Replace \"\(upload.fileName)\"?"
             }
         }
     }
@@ -1391,16 +1407,6 @@ private struct SFTPAlertsModifier: ViewModifier {
 
     @State private var presentedAlert: ActiveAlert?
     @State private var syncAlertTask: Task<Void, Never>?
-
-    private var activeConfirmation: ActiveConfirmation? {
-        if let deletingEntry {
-            return .delete(deletingEntry)
-        }
-        if let pendingOverwriteUpload {
-            return .overwrite(pendingOverwriteUpload)
-        }
-        return nil
-    }
 
     private var isNewFolderNameValid: Bool {
         SFTPBrowserView.isValidEntryName(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1447,6 +1453,24 @@ private struct SFTPAlertsModifier: ViewModifier {
                         renamingEntry = nil
                     }
 
+                case .delete(let entry):
+                    Button("Delete", role: .destructive) {
+                        deletingEntry = nil
+                        onDelete(entry)
+                    }
+                    Button("Cancel", role: .cancel) {
+                        deletingEntry = nil
+                    }
+
+                case .overwrite(let upload):
+                    Button("Replace", role: .destructive) {
+                        pendingOverwriteUpload = nil
+                        onConfirmOverwrite(upload)
+                    }
+                    Button("Cancel", role: .cancel) {
+                        pendingOverwriteUpload = nil
+                    }
+
                 case .error:
                     Button("OK") {}
                 }
@@ -1456,39 +1480,6 @@ private struct SFTPAlertsModifier: ViewModifier {
                     Text("Create a new directory inside \(currentPath).")
                 case .rename(let entry):
                     Text("Enter a new name for \"\(entry.name)\".")
-                case .error(let message):
-                    Text(message)
-                }
-            }
-            .confirmationDialog(
-                activeConfirmation?.title ?? "",
-                isPresented: Binding(
-                    get: { activeConfirmation != nil },
-                    set: { isPresented in
-                        if !isPresented {
-                            deletingEntry = nil
-                            pendingOverwriteUpload = nil
-                        }
-                    }
-                ),
-                titleVisibility: .visible,
-                presenting: activeConfirmation
-            ) { confirmation in
-                switch confirmation {
-                case .delete(let entry):
-                    Button("Delete", role: .destructive) { onDelete(entry) }
-                    Button("Cancel", role: .cancel) {}
-                case .overwrite(let upload):
-                    Button("Replace", role: .destructive) {
-                        pendingOverwriteUpload = nil
-                        onConfirmOverwrite(upload)
-                    }
-                    Button("Cancel", role: .cancel) {
-                        pendingOverwriteUpload = nil
-                    }
-                }
-            } message: { confirmation in
-                switch confirmation {
                 case .delete(let entry):
                     if entry.isDirectory {
                         Text("This removes the empty directory \"\(entry.name)\" from the remote server.")
@@ -1497,6 +1488,8 @@ private struct SFTPAlertsModifier: ViewModifier {
                     }
                 case .overwrite(let upload):
                     Text("A file named \"\(upload.fileName)\" already exists in \(upload.targetDirectory). Replacing it will overwrite its contents.")
+                case .error(let message):
+                    Text(message)
                 }
             }
             .onAppear {
@@ -1506,6 +1499,12 @@ private struct SFTPAlertsModifier: ViewModifier {
                 syncAlertPresentation()
             }
             .onChange(of: showingRenameAlert) { _, _ in
+                syncAlertPresentation()
+            }
+            .onChange(of: deletingEntry != nil) { _, _ in
+                syncAlertPresentation()
+            }
+            .onChange(of: pendingOverwriteUpload != nil) { _, _ in
                 syncAlertPresentation()
             }
             .onChange(of: actionError) { _, _ in
@@ -1523,6 +1522,12 @@ private struct SFTPAlertsModifier: ViewModifier {
         }
         if showingRenameAlert, let renamingEntry {
             return .rename(renamingEntry)
+        }
+        if let deletingEntry {
+            return .delete(deletingEntry)
+        }
+        if let pendingOverwriteUpload {
+            return .overwrite(pendingOverwriteUpload)
         }
         if let actionError {
             return .error(actionError)
@@ -1546,6 +1551,10 @@ private struct SFTPAlertsModifier: ViewModifier {
         case .rename:
             showingRenameAlert = false
             renamingEntry = nil
+        case .delete:
+            deletingEntry = nil
+        case .overwrite:
+            pendingOverwriteUpload = nil
         case .error:
             actionError = nil
         case nil:

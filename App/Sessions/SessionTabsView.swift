@@ -444,6 +444,23 @@ struct SessionTabsView<HostList: View>: View {
         activeToolSheet != nil || switching || inspectingSecurity != nil || splitPickerRequest != nil
     }
 
+    private var isModalFree: Bool {
+        activeToolSheet == nil
+            && !switching
+            && closingTab == nil
+            && inspectingSecurity == nil
+            && splitPickerRequest == nil
+            && !appLock.isLocked
+    }
+
+    private static var hasHardwareKeyboardAttached: Bool {
+        #if targetEnvironment(macCatalyst)
+        return true
+        #else
+        return GCKeyboard.coalesced != nil
+        #endif
+    }
+
     private var activeSessionPill: ActiveSessionPill? {
         guard selection == nil else {
             return nil
@@ -596,6 +613,7 @@ struct SessionTabsView<HostList: View>: View {
                 } else {
                     TerminalPane(
                         live: live,
+                        terminalTabCount: tabEntries.count,
                         findTriggerSequence: findTriggerBySessionID[live.id, default: 0],
                         onOpenGitDiff: { openGitDiffShortcut() },
                         onOpenDevPreview: { openDevServerPreviewShortcut() }
@@ -623,12 +641,14 @@ struct SessionTabsView<HostList: View>: View {
         }
         .background(SceneReader(scene: $scene))
         .background {
-            if let scene, !appLock.isLocked {
+            if let scene, isModalFree {
                 TabNotifications(
                     scene: scene,
                     onNewTab: { newTab() },
                     onCloseTab: { closeCurrent() },
-                    onSwitchTab: { switchTab($0) }
+                    onSwitchTab: { switchTab($0) },
+                    onFindInScrollback: { triggerFindInScrollback() },
+                    onClearTerminal: { focusedLive?.controller.clear() }
                 )
             }
         }
@@ -1634,7 +1654,7 @@ struct SessionTabsView<HostList: View>: View {
 
     fileprivate func switchTab(_ index: Int) {
         let entries = tabEntries
-        guard entries.indices.contains(index) else { return }
+        guard entries.count > 1, entries.indices.contains(index) else { return }
         selectOrFocusTab(entries[index].id)
     }
 
@@ -1800,6 +1820,7 @@ struct SessionTabsView<HostList: View>: View {
         ) {
             TerminalPane(
                 live: primary,
+                terminalTabCount: tabEntries.count,
                 isFocusedPane: isFocused,
                 explicitFocusSequence: splitState.focusSequence,
                 findTriggerSequence: findTriggerBySessionID[primary.id, default: 0],
@@ -1830,6 +1851,7 @@ struct SessionTabsView<HostList: View>: View {
             ) {
                 TerminalPane(
                     live: secondary,
+                    terminalTabCount: tabEntries.count,
                     isFocusedPane: isFocused,
                     explicitFocusSequence: splitState.focusSequence,
                     findTriggerSequence: findTriggerBySessionID[secondary.id, default: 0],
@@ -1973,7 +1995,7 @@ struct SessionTabsView<HostList: View>: View {
         let targetLive = (pane == .primary) ? selectedLive : secondaryLive
         if let targetLive {
             if activateTerminal {
-                if GCKeyboard.coalesced != nil {
+                if Self.hasHardwareKeyboardAttached {
                     targetLive.shouldAutoFocus = true
                 }
                 splitState.focusSequence &+= 1
@@ -2091,9 +2113,8 @@ struct SessionTabsView<HostList: View>: View {
 
     @ViewBuilder
     private var keyboardShortcutsLayer: some View {
-        let modalFree = activeToolSheet == nil && !switching && closingTab == nil && inspectingSecurity == nil && splitPickerRequest == nil && !appLock.isLocked
         ZStack {
-            if isTerminalActive && modalFree {
+            if isTerminalActive && isModalFree {
                 SessionShortcutButton("Hosts Quick Connect", key: "t", modifiers: .command) {
                     newTab()
                 }
@@ -2101,14 +2122,16 @@ struct SessionTabsView<HostList: View>: View {
                     closeCurrent()
                 }
 
-                ForEach(1...9, id: \.self) { number in
-                    if tabEntries.indices.contains(number - 1) {
-                        SessionShortcutButton(
-                            "Switch to Tab \(number)",
-                            key: KeyEquivalent(Character(String(number))),
-                            modifiers: .command
-                        ) {
-                            switchTab(number - 1)
+                if tabEntries.count > 1 {
+                    ForEach(1...9, id: \.self) { number in
+                        if tabEntries.indices.contains(number - 1) {
+                            SessionShortcutButton(
+                                "Switch to Tab \(number)",
+                                key: KeyEquivalent(Character(String(number))),
+                                modifiers: .command
+                            ) {
+                                switchTab(number - 1)
+                            }
                         }
                     }
                 }
@@ -2149,6 +2172,9 @@ struct SessionTabsView<HostList: View>: View {
                     }
                     SessionShortcutButton("Find in Scrollback", key: "f", modifiers: .command) {
                         triggerFindInScrollback()
+                    }
+                    SessionShortcutButton("Clear Terminal", key: "k", modifiers: [.command, .shift]) {
+                        focusedLive?.controller.clear()
                     }
                     SessionShortcutButton("Git Diff Inspector", key: "d", modifiers: [.command, .shift]) {
                         openGitDiffShortcut()
@@ -2236,12 +2262,14 @@ struct ConnectionSecuritySheet: View {
     }
 }
 
-/// Observes T6's tab notifications with this window's scene as the object.
+/// Observes T6's tab notifications and menu-bar terminal commands with this window's scene as the object.
 private struct TabNotifications: View {
     let scene: UIWindowScene
     let onNewTab: () -> Void
     let onCloseTab: () -> Void
     let onSwitchTab: (Int) -> Void
+    let onFindInScrollback: () -> Void
+    let onClearTerminal: () -> Void
     private let center = NotificationCenter.default
 
     var body: some View {
@@ -2251,6 +2279,8 @@ private struct TabNotifications: View {
             .onReceive(center.publisher(for: .termSwitchTab, object: scene)) { note in
                 if let i = note.userInfo?[HardwareKeyCommands.tabIndexKey] as? Int { onSwitchTab(i) }
             }
+            .onReceive(center.publisher(for: .termFindInScrollback, object: scene)) { _ in onFindInScrollback() }
+            .onReceive(center.publisher(for: .termClearTerminal, object: scene)) { _ in onClearTerminal() }
             .allowsHitTesting(false)
     }
 }
@@ -2355,9 +2385,6 @@ enum SessionToolSheet: Identifiable {
 
 /// Shared 44×44 tools menu organized into Workspace, Developer, and Terminal sections.
 struct SessionToolsMenu: View {
-    private static let minMenuFontSize: Double = 9
-    private static let maxMenuFontSize: Double = 28
-
     let live: LiveSession
     let isProUnlocked: Bool
     let foregroundColor: Color
@@ -2466,15 +2493,15 @@ struct SessionToolsMenu: View {
 
                 Button("Increase Font Size", systemImage: "textformat.size.larger") {
                     AppHaptics.impact(.light)
-                    fontSize = min(max(fontSize + 1, Self.minMenuFontSize), Self.maxMenuFontSize)
+                    fontSize = min(max(fontSize + 1, AppearanceSettings.minFontSize), AppearanceSettings.maxFontSize)
                 }
-                .disabled(fontSize >= Self.maxMenuFontSize)
+                .disabled(fontSize >= AppearanceSettings.maxFontSize)
 
                 Button("Decrease Font Size", systemImage: "textformat.size.smaller") {
                     AppHaptics.impact(.light)
-                    fontSize = min(max(fontSize - 1, Self.minMenuFontSize), Self.maxMenuFontSize)
+                    fontSize = min(max(fontSize - 1, AppearanceSettings.minFontSize), AppearanceSettings.maxFontSize)
                 }
-                .disabled(fontSize <= Self.minMenuFontSize)
+                .disabled(fontSize <= AppearanceSettings.minFontSize)
 
                 Button("Clear Screen", systemImage: "eraser") {
                     AppHaptics.impact(.light)

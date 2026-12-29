@@ -153,6 +153,8 @@ struct WelcomeSheetView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @State private var currentPage = 0
+    @State private var pageViewportHeights: [Int: CGFloat] = [:]
+    @State private var pageContentHeights: [Int: CGFloat] = [:]
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
@@ -213,27 +215,31 @@ struct WelcomeSheetView: View {
             }
             .font(.subheadline.weight(.medium))
             .foregroundStyle(theme.secondaryForegroundColor)
-            .frame(minHeight: 44)
+            .frame(minHeight: 36)
             .contentShape(Rectangle())
             .opacity(isLastPage ? 0 : 1)
             .disabled(isLastPage)
             .accessibilityHidden(isLastPage)
         }
         .padding(.horizontal, 20)
-        .padding(.top, 8)
+        .padding(.top, 4)
     }
 
     private func pageView(_ page: WelcomePage) -> some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: isCompactHeight ? 14 : 20) {
-                VStack(spacing: isCompactHeight ? 8 : 12) {
+        let viewportHeight = pageViewportHeights[page.id] ?? 0
+        let contentHeight = pageContentHeights[page.id] ?? 0
+        let overflows = viewportHeight > 0 && contentHeight > viewportHeight + 2
+
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: isCompactHeight ? 10 : 14) {
+                VStack(spacing: isCompactHeight ? 6 : 8) {
                     let heroTint = resolvedTint(page.heroTint)
                     SquircleIcon(
                         symbolName: page.heroSymbol,
                         tint: heroTint,
                         fillOpacity: theme.isDark ? 0.22 : 0.14,
                         rimOpacity: 0.45,
-                        size: isCompactHeight ? 52 : 64
+                        size: isCompactHeight ? 44 : 52
                     )
 
                     Text(page.eyebrow)
@@ -241,32 +247,35 @@ struct WelcomeSheetView: View {
                         .textCase(.uppercase)
                         .tracking(0.6)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 3)
                         .foregroundStyle(heroTint)
                         .background(heroTint.opacity(theme.isDark ? 0.18 : 0.12), in: Capsule())
 
                     Text(page.title)
-                        .font(.title2.bold())
+                        .font(.title3.bold())
                         .foregroundStyle(theme.foregroundColor)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Text(page.subtitle)
-                        .font(.subheadline)
+                        .font(.footnote)
                         .foregroundStyle(theme.secondaryForegroundColor)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(page.highlights.enumerated()), id: \.element.id) { index, item in
                         if index > 0 {
                             Divider()
                         }
                         highlightRow(item)
+                            .padding(.top, index == 0 ? 0 : 9)
+                            .padding(.bottom, index == page.highlights.count - 1 ? 0 : 9)
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
                 .background(cardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -275,21 +284,42 @@ struct WelcomeSheetView: View {
             }
             .frame(maxWidth: 480)
             .padding(.horizontal, 20)
-            .padding(.top, 4)
-            .padding(.bottom, 16)
+            .padding(.top, 2)
+            .padding(.bottom, 10)
             .frame(maxWidth: .infinity)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                pageContentHeights[page.id] = newHeight
+            }
         }
         .scrollBounceBehavior(.basedOnSize)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            pageViewportHeights[page.id] = newHeight
+        }
+        .overlay(alignment: .bottom) {
+            if overflows {
+                LinearGradient(
+                    colors: [palette.surfaceCanvas.opacity(0), palette.surfaceCanvas],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 24)
+                .allowsHitTesting(false)
+            }
+        }
     }
 
     private func highlightRow(_ item: WelcomeHighlight) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 11) {
             SquircleIcon(
                 symbolName: item.symbolName,
                 tint: resolvedTint(item.tint),
                 fillOpacity: theme.isDark ? 0.20 : 0.14,
                 rimOpacity: 0.36,
-                size: 36
+                size: 32
             )
 
             VStack(alignment: .leading, spacing: 2) {
@@ -299,7 +329,7 @@ struct WelcomeSheetView: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 Text(item.detail)
-                    .font(.footnote)
+                    .font(.caption)
                     .foregroundStyle(theme.secondaryForegroundColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -325,7 +355,7 @@ struct WelcomeSheetView: View {
     }
 
     private var bottomBar: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 10) {
             pageIndicator
 
             Button {
@@ -349,8 +379,8 @@ struct WelcomeSheetView: View {
         }
         .frame(maxWidth: 480)
         .padding(.horizontal, 20)
-        .padding(.top, 12)
-        .padding(.bottom, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
         .frame(maxWidth: .infinity)
     }
 }

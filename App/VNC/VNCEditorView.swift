@@ -205,7 +205,7 @@ struct VNCEditorView: View {
             } header: {
                 Text("Authentication & Options")
             } footer: {
-                Text("Passwords are stored securely in the iOS Keychain.")
+                Text("Passwords are stored securely in the Keychain.")
             }
 
             if connection != nil {
@@ -219,6 +219,7 @@ struct VNCEditorView: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(connection == nil ? "New VNC Desktop" : "Edit VNC Desktop")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -229,6 +230,12 @@ struct VNCEditorView: View {
                 Button("Save") { save() }
                     .fontWeight(.semibold)
                     .disabled(!isValid)
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") {
+                    focusedField = nil
+                }
             }
         }
         .onAppear {
@@ -245,10 +252,9 @@ struct VNCEditorView: View {
         } message: {
             Text(errorMessage ?? "")
         }
-        .confirmationDialog(
+        .alert(
             "Delete VNC desktop?",
-            isPresented: $confirmingDelete,
-            titleVisibility: .visible
+            isPresented: $confirmingDelete
         ) {
             Button("Delete VNC Desktop", role: .destructive) {
                 deleteExisting()

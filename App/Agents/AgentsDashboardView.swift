@@ -157,6 +157,70 @@ struct AgentsDashboardView: View {
         let hostCount: Int
     }
 
+    struct RegularSplitLayoutMetrics: Equatable, Sendable {
+        static let inlineInspectorMinWidth: CGFloat = 1040
+        static let minimumCenterWidth: CGFloat = 420
+        static let sidebarMinWidth: CGFloat = 260
+        static let sidebarMaxWidth: CGFloat = 300
+        static let inspectorMinWidth: CGFloat = 320
+        static let inspectorMaxWidth: CGFloat = 356
+
+        let showsInlineInspector: Bool
+        let sidebarWidth: CGFloat
+        let inspectorWidth: CGFloat
+        let centerWidth: CGFloat
+
+        static func resolve(
+            availableWidth: CGFloat,
+            wantsInspector: Bool
+        ) -> RegularSplitLayoutMetrics {
+            let canShowInline = availableWidth >= inlineInspectorMinWidth
+            let showsInline = wantsInspector && canShowInline
+
+            if showsInline {
+                let dividerTotal: CGFloat = 1.0
+                let extra = max(0, availableWidth - minimumCenterWidth - sidebarMinWidth - inspectorMinWidth - dividerTotal)
+                let sidebarGrowth = min(sidebarMaxWidth - sidebarMinWidth, extra * 0.35)
+                let inspectorGrowth = min(inspectorMaxWidth - inspectorMinWidth, extra * 0.35)
+                let sidebarW = floor(sidebarMinWidth + sidebarGrowth)
+                let inspectorW = floor(inspectorMinWidth + inspectorGrowth)
+                let centerW = max(minimumCenterWidth, availableWidth - sidebarW - inspectorW - dividerTotal)
+                return RegularSplitLayoutMetrics(
+                    showsInlineInspector: true,
+                    sidebarWidth: sidebarW,
+                    inspectorWidth: inspectorW,
+                    centerWidth: centerW
+                )
+            } else {
+                let dividerTotal: CGFloat = 0.5
+                let maxAllowedSidebar = max(sidebarMinWidth, availableWidth - minimumCenterWidth - dividerTotal)
+                let preferredSidebar = min(sidebarMaxWidth, max(sidebarMinWidth, floor(availableWidth * 0.30)))
+                let sidebarW = min(preferredSidebar, maxAllowedSidebar)
+                let centerW = max(minimumCenterWidth, availableWidth - sidebarW - dividerTotal)
+                return RegularSplitLayoutMetrics(
+                    showsInlineInspector: false,
+                    sidebarWidth: sidebarW,
+                    inspectorWidth: 0,
+                    centerWidth: centerW
+                )
+            }
+        }
+    }
+
+    static func hostScanFooterText(isMacCatalyst: Bool) -> String {
+        if isMacCatalyst {
+            return "Connect once to trust host keys or sign in, then refresh."
+        }
+        return "Connect once to trust host keys or sign in, then pull down to refresh."
+    }
+
+    private enum PendingCommandPaletteAction {
+        case selectAgent(AgentInboxItem)
+        case quickAction(AgentCommandPaletteQuickAction)
+        case insertMacro(AgentPromptMacro)
+        case launchOnHost(AgentCommandPaletteHostEntry)
+    }
+
     private struct LaunchSheetTarget: Identifiable {
         let id = UUID()
         let initialHost: Host?
@@ -266,7 +330,9 @@ struct AgentsDashboardView: View {
     @State private var launchSheetTarget: LaunchSheetTarget?
     @State private var showingPaywall = false
     @State private var showingCommandPalette = false
+    @State private var pendingCommandPaletteAction: PendingCommandPaletteAction? = nil
     @State private var showingMacroManager = false
+    @State private var regularWorkspaceWidth: CGFloat = 0
     @State private var pendingDraftPromptForPush = ""
     @State private var pinnedSessionKeys: Set<String> = AgentPinnedSessionsStore.loadPinnedKeys()
     @State private var macroStore = AgentPromptMacroStore.shared
@@ -274,6 +340,9 @@ struct AgentsDashboardView: View {
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
     private var isRegularWorkspace: Bool { horizontalSizeClass == .regular }
+    private var canShowInlineArtifactsInspector: Bool {
+        isRegularWorkspace && regularWorkspaceWidth >= RegularSplitLayoutMetrics.inlineInspectorMinWidth
+    }
     private var sidebarSurface: Color {
         P3PhosphorPalette(isDark: palette.isDark).smokedCarbon
     }
@@ -608,6 +677,33 @@ struct AgentsDashboardView: View {
     }
 
     var body: some View {
+        baseContentWithLifecycle
+            .alert(
+                "Kill remote tmux session?",
+                isPresented: Binding(get: { killingTarget != nil }, set: { if !$0 { killingTarget = nil } }),
+                presenting: killingTarget
+            ) { target in
+                Button("Kill Session", role: .destructive) {
+                    Task { await killSession(target) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { target in
+                let detail = target.isAISession
+                    ? "Unsaved agent state in that tmux session will stop."
+                    : "Running processes in that tmux session will stop."
+                Text("This terminates \"\(target.sessionName)\" on \(target.hostLabel). \(detail)")
+            }
+            .alert(
+                "Action Failed",
+                isPresented: Binding(get: { killError != nil }, set: { if !$0 { killError = nil } })
+            ) {
+                Button("OK") {}
+            } message: {
+                Text(killError ?? "")
+            }
+    }
+
+    private var baseContentWithSheets: some View {
         rootContent
             .background { workspaceKeyboardShortcuts }
             .navigationTitle("Agents")
@@ -641,38 +737,8 @@ struct AgentsDashboardView: View {
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 .tint(palette.accent)
             }
-            .sheet(isPresented: $showingCommandPalette) {
-                AgentCommandPaletteView(
-                    agents: allInboxItems,
-                    hosts: hosts.map {
-                        AgentCommandPaletteHostEntry(
-                            id: $0.id,
-                            label: $0.label,
-                            hostname: $0.hostname,
-                            username: $0.username
-                        )
-                    },
-                    macros: macroStore.allMacros,
-                    theme: theme,
-                    onSelectAgent: { item in
-                        jumpToAgentFromPalette(item)
-                    },
-                    onSelectAction: { action in
-                        handleCommandPaletteAction(action)
-                    },
-                    onSelectMacro: { macro in
-                        insertMacroIntoActiveAgent(macro)
-                    },
-                    onSelectHost: { hostEntry in
-                        if let host = hosts.first(where: { $0.id == hostEntry.id }) {
-                            launchSheetTarget = LaunchSheetTarget(initialHost: host)
-                        }
-                    }
-                )
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
-                .tint(palette.accent)
+            .sheet(isPresented: $showingCommandPalette, onDismiss: handleCommandPaletteDismiss) {
+                commandPaletteSheet
             }
             .sheet(isPresented: $showingMacroManager) {
                 AgentPromptMacroManagerSheet(theme: theme) { macro in
@@ -682,57 +748,12 @@ struct AgentsDashboardView: View {
                 .tint(palette.accent)
             }
             .sheet(item: $artifactsSheetTarget) { target in
-                AgentArtifactsView(
-                    host: target.host,
-                    workingDirectory: target.workingDirectory,
-                    agentSlug: target.item?.agentSlug,
-                    preferredBrainConversationIDs: target.preferredBrainConversationIDs.union(
-                        resolvedBrainConversationIDs(for: target.item)
-                    ),
-                    isEmbeddedInspector: false,
-                    focusFilePath: target.focusFilePath,
-                    focusRequestID: target.id,
-                    targetAgentItemID: target.item?.id ?? remoteControlItem?.id,
-                    onSendDraftPrompt: { prompt in
-                        if !isRegularWorkspace,
-                           let targetItem = target.item,
-                           remoteControlItem?.id != targetItem.id {
-                            pendingDraftPromptForPush = prompt
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                remoteControlItem = targetItem
-                            }
-                        }
-                    }
-                )
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
-                .tint(palette.accent)
+                artifactsSheet(for: target)
             }
-            .confirmationDialog(
-                "Kill remote tmux session?",
-                isPresented: Binding(get: { killingTarget != nil }, set: { if !$0 { killingTarget = nil } }),
-                titleVisibility: .visible,
-                presenting: killingTarget
-            ) { target in
-                Button("Kill Session", role: .destructive) {
-                    Task { await killSession(target) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { target in
-                let detail = target.isAISession
-                    ? "Unsaved agent state in that tmux session will stop."
-                    : "Running processes in that tmux session will stop."
-                Text("This terminates \"\(target.sessionName)\" on \(target.hostLabel). \(detail)")
-            }
-            .alert(
-                "Action Failed",
-                isPresented: Binding(get: { killError != nil }, set: { if !$0 { killError = nil } })
-            ) {
-                Button("OK") {}
-            } message: {
-                Text(killError ?? "")
-            }
+    }
+
+    private var baseContentWithLifecycle: some View {
+        baseContentWithSheets
             .onAppear {
                 pinnedSessionKeys = AgentPinnedSessionsStore.loadPinnedKeys()
                 guard proStore.isProUnlocked else { return }
@@ -760,6 +781,11 @@ struct AgentsDashboardView: View {
             .onChange(of: selectedSplitItemID) { _, _ in
                 focusedArtifactFilePath = nil
             }
+            .onChange(of: showArtifactsInspector) { _, isVisible in
+                if !isVisible {
+                    focusedArtifactFilePath = nil
+                }
+            }
             .onChange(of: allInboxItems.map(\.id)) { _, _ in
                 syncSplitSelectionIfNeeded()
             }
@@ -785,6 +811,67 @@ struct AgentsDashboardView: View {
             }
     }
 
+    private var commandPaletteSheet: some View {
+        AgentCommandPaletteView(
+            agents: allInboxItems,
+            hosts: hosts.map {
+                AgentCommandPaletteHostEntry(
+                    id: $0.id,
+                    label: $0.label,
+                    hostname: $0.hostname,
+                    username: $0.username
+                )
+            },
+            macros: macroStore.allMacros,
+            theme: theme,
+            onSelectAgent: { item in
+                pendingCommandPaletteAction = .selectAgent(item)
+            },
+            onSelectAction: { action in
+                pendingCommandPaletteAction = .quickAction(action)
+            },
+            onSelectMacro: { macro in
+                pendingCommandPaletteAction = .insertMacro(macro)
+            },
+            onSelectHost: { hostEntry in
+                pendingCommandPaletteAction = .launchOnHost(hostEntry)
+            }
+        )
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+        .tint(palette.accent)
+    }
+
+    private func artifactsSheet(for target: ArtifactsSheetTarget) -> some View {
+        AgentArtifactsView(
+            host: target.host,
+            workingDirectory: target.workingDirectory,
+            agentSlug: target.item?.agentSlug,
+            preferredBrainConversationIDs: target.preferredBrainConversationIDs.union(
+                resolvedBrainConversationIDs(for: target.item)
+            ),
+            isEmbeddedInspector: false,
+            focusFilePath: target.focusFilePath,
+            focusRequestID: target.id,
+            targetAgentItemID: target.item?.id ?? (isRegularWorkspace ? selectedSplitItem?.id : remoteControlItem?.id),
+            onSendDraftPrompt: { prompt in
+                if !isRegularWorkspace,
+                   let targetItem = target.item,
+                   remoteControlItem?.id != targetItem.id {
+                    pendingDraftPromptForPush = prompt
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        remoteControlItem = targetItem
+                    }
+                }
+            }
+        )
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+        .tint(palette.accent)
+    }
+
     @ViewBuilder
     private var rootContent: some View {
         if proStore.isProUnlocked {
@@ -801,22 +888,6 @@ struct AgentsDashboardView: View {
     @ToolbarContentBuilder
     private var agentsToolbarContent: some ToolbarContent {
         if proStore.isProUnlocked {
-            ToolbarItem(placement: .topBarLeading) {
-                if isScanning {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("Syncing…")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("Syncing remote tmux sessions")
-                }
-            }
-
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
                     Section("Group By") {
@@ -894,7 +965,7 @@ struct AgentsDashboardView: View {
                         AppHaptics.impact(.light)
                         showingCommandPalette = true
                     } label: {
-                        Label("Command Palette (⌘K)", systemImage: "command")
+                        Label("Command Palette (⌘⇧P)", systemImage: "command")
                     }
 
                     Button {
@@ -909,12 +980,12 @@ struct AgentsDashboardView: View {
 
                         Button {
                             AppHaptics.impact(.light)
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showArtifactsInspector.toggle()
-                            }
+                            toggleArtifactsInspectorFromUserAction()
                         } label: {
                             Label(
-                                showArtifactsInspector ? "Hide Artifacts Inspector" : "Show Artifacts Inspector",
+                                (canShowInlineArtifactsInspector && showArtifactsInspector)
+                                    ? "Hide Artifacts Inspector"
+                                    : "Show Artifacts Inspector",
                                 systemImage: "sidebar.right"
                             )
                         }
@@ -1093,36 +1164,30 @@ struct AgentsDashboardView: View {
                     key: "i",
                     modifiers: [.command, .option]
                 ) {
-                    if isRegularWorkspace {
-                        AppHaptics.impact(.light)
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showArtifactsInspector.toggle()
-                        }
-                    } else if let current = remoteControlItem,
-                              let host = resolvedHost(for: current) {
-                        AppHaptics.impact(.light)
-                        if pushedArtifactsSheetTarget != nil {
-                            pushedArtifactsSheetTarget = nil
-                        } else {
-                            pushedArtifactsSheetTarget = ArtifactsSheetTarget(
-                                host: host,
-                                workingDirectory: resolvedWorkingDirectory(for: current),
-                                item: current,
-                                preferredBrainConversationIDs: resolvedBrainConversationIDs(for: current)
-                            )
-                        }
-                    }
+                    AppHaptics.impact(.light)
+                    toggleArtifactsInspectorFromUserAction()
                 }
 
                 SessionShortcutButton(
                     "Command Palette",
-                    key: "k",
-                    modifiers: .command
+                    key: "p",
+                    modifiers: [.command, .shift]
                 ) {
                     AppHaptics.impact(.light)
                     showingCommandPalette.toggle()
                 }
 
+                #if targetEnvironment(macCatalyst)
+                SessionShortcutButton(
+                    "Launch New Agent",
+                    key: "n",
+                    modifiers: [.command, .shift]
+                ) {
+                    guard !hosts.isEmpty else { return }
+                    AppHaptics.impact(.light)
+                    launchSheetTarget = LaunchSheetTarget(initialHost: nil)
+                }
+                #else
                 SessionShortcutButton(
                     "Launch New Agent",
                     key: "n",
@@ -1132,6 +1197,7 @@ struct AgentsDashboardView: View {
                     AppHaptics.impact(.light)
                     launchSheetTarget = LaunchSheetTarget(initialHost: nil)
                 }
+                #endif
             }
             .frame(width: 0, height: 0)
             .opacity(0)
@@ -1140,95 +1206,202 @@ struct AgentsDashboardView: View {
         }
     }
 
-    private var regularWorkspaceSplitView: some View {
-        HStack(spacing: 0) {
-            dashboardList
-                .scrollContentBackground(.hidden)
-                .background(sidebarSurface)
-                .frame(minWidth: 290, idealWidth: 310, maxWidth: 320)
-                .frame(maxHeight: .infinity)
-
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(width: 0.5)
-
-            Group {
-                if let selected = selectedSplitItem {
-                    let host = resolvedHost(for: selected)
-                    AgentRemoteControlView(
-                        item: selected,
-                        host: host,
-                        theme: theme,
-                        embeddedInSplitView: true,
-                        presentationStyle: .splitPane,
-                        onOpenArtifacts: host != nil ? { liveDir in
-                            updateLiveWorkingDirectory(liveDir, for: selected.id)
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showArtifactsInspector.toggle()
-                            }
-                        } : nil,
-                        onOpenArtifactFile: host != nil ? { path, liveDir in
-                            updateLiveWorkingDirectory(liveDir, for: selected.id)
-                            let extraIDs = AgentArtifactsHelper.extractBrainConversationIDs(from: path)
-                            if !extraIDs.isEmpty {
-                                updateLiveBrainConversationIDs(extraIDs, for: selected.id)
-                            }
-                            focusedArtifactFilePath = path
-                            focusArtifactRequestID = UUID()
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showArtifactsInspector = true
-                            }
-                        } : nil,
-                        onWorkingDirectoryResolved: { liveDir in
-                            updateLiveWorkingDirectory(liveDir, for: selected.id)
-                        },
-                        onBrainConversationIDsResolved: { ids in
-                            updateLiveBrainConversationIDs(ids, for: selected.id)
-                        },
-                        onOpenTerminal: {
-                            openInboxItem(selected, forceNewTab: false)
-                        },
-                        onKillSession: {
-                            Task { await killSession(KillTarget(inboxItem: selected)) }
-                        },
-                        onDidSendAction: {
-                            Task { await rescanHost(id: selected.hostID) }
-                        }
-                    )
-                    .id(selected.id)
-                } else {
-                    splitWorkspaceEmptyState
+    private func toggleArtifactsInspectorFromUserAction() {
+        if isRegularWorkspace {
+            if canShowInlineArtifactsInspector {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    let nextVisible = !showArtifactsInspector
+                    if !nextVisible {
+                        focusedArtifactFilePath = nil
+                    }
+                    showArtifactsInspector = nextVisible
                 }
+            } else if artifactsSheetTarget != nil {
+                artifactsSheetTarget = nil
+            } else if let selected = selectedSplitItem ?? allInboxItems.first,
+                      let host = resolvedHost(for: selected) {
+                artifactsSheetTarget = ArtifactsSheetTarget(
+                    host: host,
+                    workingDirectory: resolvedWorkingDirectory(for: selected),
+                    item: selected,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: selected),
+                    focusFilePath: nil
+                )
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let current = remoteControlItem,
+                  let host = resolvedHost(for: current) {
+            if pushedArtifactsSheetTarget != nil {
+                pushedArtifactsSheetTarget = nil
+            } else {
+                pushedArtifactsSheetTarget = ArtifactsSheetTarget(
+                    host: host,
+                    workingDirectory: resolvedWorkingDirectory(for: current),
+                    item: current,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: current)
+                )
+            }
+        } else if let current = allInboxItems.first,
+                  let host = resolvedHost(for: current) {
+            if artifactsSheetTarget != nil {
+                artifactsSheetTarget = nil
+            } else {
+                artifactsSheetTarget = ArtifactsSheetTarget(
+                    host: host,
+                    workingDirectory: resolvedWorkingDirectory(for: current),
+                    item: current,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: current)
+                )
+            }
+        }
+    }
 
-            if showArtifactsInspector,
-               let selected = selectedSplitItem,
-               let host = resolvedHost(for: selected) {
-                let workingDir = resolvedWorkingDirectory(for: selected)
+    private var regularWorkspaceSplitView: some View {
+        GeometryReader { geometry in
+            let metrics = RegularSplitLayoutMetrics.resolve(
+                availableWidth: geometry.size.width,
+                wantsInspector: showArtifactsInspector
+            )
+            let canShowInlineHere = geometry.size.width >= RegularSplitLayoutMetrics.inlineInspectorMinWidth
+
+            HStack(spacing: 0) {
+                dashboardList
+                    .scrollContentBackground(.hidden)
+                    .background(sidebarSurface)
+                    .frame(width: metrics.sidebarWidth)
+                    .frame(maxHeight: .infinity)
 
                 Rectangle()
                     .fill(palette.hairline)
                     .frame(width: 0.5)
 
-                AgentArtifactsView(
-                    host: host,
-                    workingDirectory: workingDir,
-                    agentSlug: selected.agentSlug,
-                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: selected),
-                    isEmbeddedInspector: true,
-                    focusFilePath: focusedArtifactFilePath,
-                    focusRequestID: focusArtifactRequestID,
-                    targetAgentItemID: selected.id
+                Group {
+                    if let selected = selectedSplitItem {
+                        let host = resolvedHost(for: selected)
+                        AgentRemoteControlView(
+                            item: selected,
+                            host: host,
+                            theme: theme,
+                            embeddedInSplitView: true,
+                            presentationStyle: .splitPane,
+                            onOpenArtifacts: host.map { resolved in
+                                { liveDir in
+                                    let effectiveDir = AgentRemotePaneResolver.preferSpecificPath(
+                                        liveDir,
+                                        fallback: resolvedWorkingDirectory(for: selected)
+                                    )
+                                    updateLiveWorkingDirectory(effectiveDir, for: selected.id)
+                                    if canShowInlineHere {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            let nextVisible = !showArtifactsInspector
+                                            if !nextVisible {
+                                                focusedArtifactFilePath = nil
+                                            }
+                                            showArtifactsInspector = nextVisible
+                                        }
+                                    } else {
+                                        artifactsSheetTarget = ArtifactsSheetTarget(
+                                            host: resolved,
+                                            workingDirectory: effectiveDir,
+                                            item: selected,
+                                            preferredBrainConversationIDs: resolvedBrainConversationIDs(for: selected),
+                                            focusFilePath: nil
+                                        )
+                                    }
+                                }
+                            },
+                            onOpenArtifactFile: host.map { resolved in
+                                { path, liveDir in
+                                    let effectiveDir = AgentRemotePaneResolver.preferSpecificPath(
+                                        liveDir,
+                                        fallback: resolvedWorkingDirectory(for: selected)
+                                    )
+                                    updateLiveWorkingDirectory(effectiveDir, for: selected.id)
+                                    let extraIDs = AgentArtifactsHelper.extractBrainConversationIDs(from: path)
+                                    if !extraIDs.isEmpty {
+                                        updateLiveBrainConversationIDs(extraIDs, for: selected.id)
+                                    }
+                                    if canShowInlineHere {
+                                        focusedArtifactFilePath = path
+                                        focusArtifactRequestID = UUID()
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            showArtifactsInspector = true
+                                        }
+                                    } else {
+                                        artifactsSheetTarget = ArtifactsSheetTarget(
+                                            host: resolved,
+                                            workingDirectory: effectiveDir,
+                                            item: selected,
+                                            preferredBrainConversationIDs: resolvedBrainConversationIDs(for: selected)
+                                                .union(extraIDs),
+                                            focusFilePath: path
+                                        )
+                                    }
+                                }
+                            },
+                            onWorkingDirectoryResolved: { liveDir in
+                                updateLiveWorkingDirectory(liveDir, for: selected.id)
+                            },
+                            onBrainConversationIDsResolved: { ids in
+                                updateLiveBrainConversationIDs(ids, for: selected.id)
+                            },
+                            onOpenTerminal: {
+                                openInboxItem(selected, forceNewTab: false)
+                            },
+                            onKillSession: {
+                                Task { await killSession(KillTarget(inboxItem: selected)) }
+                            },
+                            onDidSendAction: {
+                                Task { await rescanHost(id: selected.hostID) }
+                            }
+                        )
+                        .id(selected.id)
+                    } else {
+                        splitWorkspaceEmptyState
+                    }
+                }
+                .frame(
+                    minWidth: min(
+                        RegularSplitLayoutMetrics.minimumCenterWidth,
+                        max(0, geometry.size.width - metrics.sidebarWidth - 1)
+                    ),
+                    maxWidth: .infinity,
+                    maxHeight: .infinity
                 )
-                .id("\(host.id.uuidString)::\(workingDir)::\(selected.agentSlug)")
-                .frame(minWidth: 340, idealWidth: 356, maxWidth: 370)
-                .frame(maxHeight: .infinity)
-                .background(inspectorSurface)
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+
+                if metrics.showsInlineInspector,
+                   let selected = selectedSplitItem,
+                   let host = resolvedHost(for: selected) {
+                    let workingDir = resolvedWorkingDirectory(for: selected)
+
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(width: 0.5)
+
+                    AgentArtifactsView(
+                        host: host,
+                        workingDirectory: workingDir,
+                        agentSlug: selected.agentSlug,
+                        preferredBrainConversationIDs: resolvedBrainConversationIDs(for: selected),
+                        isEmbeddedInspector: true,
+                        focusFilePath: focusedArtifactFilePath,
+                        focusRequestID: focusArtifactRequestID,
+                        targetAgentItemID: selected.id
+                    )
+                    .id("\(host.id.uuidString)::\(workingDir)::\(selected.agentSlug)")
+                    .frame(width: metrics.inspectorWidth)
+                    .frame(maxHeight: .infinity)
+                    .background(inspectorSurface)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: metrics.showsInlineInspector)
+            .onAppear {
+                regularWorkspaceWidth = geometry.size.width
+            }
+            .onChange(of: geometry.size.width) { _, newWidth in
+                regularWorkspaceWidth = newWidth
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: showArtifactsInspector)
     }
 
     private var splitWorkspaceEmptyState: some View {
@@ -1310,6 +1483,10 @@ struct AgentsDashboardView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
+            } else if isScanning {
+                ProgressView()
+                    .controlSize(.mini)
+                    .accessibilityLabel("Syncing remote tmux sessions")
             }
         }
         .padding(.horizontal, 14)
@@ -1319,10 +1496,6 @@ struct AgentsDashboardView: View {
             Capsule()
                 .strokeBorder(borderColor, lineWidth: 1)
         )
-        .padding(.horizontal, isRegularWorkspace ? 10 : 16)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
-        .background(palette.isDark ? P3PhosphorPalette.dark.smokedCarbon : sidebarSurface)
     }
 
     private var dashboardList: some View {
@@ -1335,6 +1508,21 @@ struct AgentsDashboardView: View {
         let rowHorizontalInset: CGFloat = isRegularWorkspace ? 10 : 16
 
         return List {
+            if hasAnySearchableContent {
+                Section {
+                    calmSearchBar
+                        .listRowInsets(EdgeInsets(
+                            top: 4,
+                            leading: rowHorizontalInset,
+                            bottom: 6,
+                            trailing: rowHorizontalInset
+                        ))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listSectionSeparator(.hidden)
+            }
+
             if !pinnedInboxItems.isEmpty {
                 let items = pinnedInboxItems
                 Section {
@@ -1523,7 +1711,11 @@ struct AgentsDashboardView: View {
                         showSpinner: isScanning && allInboxItems.isEmpty && otherTmuxSessions.isEmpty
                     )
                 } footer: {
-                    Text("Connect once to trust host keys or sign in, then pull down to refresh.")
+                    #if targetEnvironment(macCatalyst)
+                    Text(Self.hostScanFooterText(isMacCatalyst: true))
+                    #else
+                    Text(Self.hostScanFooterText(isMacCatalyst: false))
+                    #endif
                 }
                 .listSectionSeparator(.hidden)
             }
@@ -1531,11 +1723,6 @@ struct AgentsDashboardView: View {
         .listStyle(.grouped)
         .scrollContentBackground(.hidden)
         .background(palette.isDark ? P3PhosphorPalette.dark.smokedCarbon : sidebarSurface)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if hasAnySearchableContent {
-                calmSearchBar
-            }
-        }
         .refreshable {
             await scanAllHosts()
         }
@@ -1895,8 +2082,17 @@ struct AgentsDashboardView: View {
         if isRegularWorkspace {
             newlyLaunchedFallbackItem = item
             selectedSplitItemID = item.id
-            withAnimation(.easeInOut(duration: 0.2)) {
-                showArtifactsInspector = true
+            if canShowInlineArtifactsInspector {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showArtifactsInspector = true
+                }
+            } else {
+                artifactsSheetTarget = ArtifactsSheetTarget(
+                    host: host,
+                    workingDirectory: resolvedWorkingDirectory(for: item),
+                    item: item,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: item)
+                )
             }
         } else {
             artifactsSheetTarget = ArtifactsSheetTarget(
@@ -2089,6 +2285,23 @@ struct AgentsDashboardView: View {
         }
     }
 
+    private func handleCommandPaletteDismiss() {
+        guard let pending = pendingCommandPaletteAction else { return }
+        pendingCommandPaletteAction = nil
+        switch pending {
+        case .selectAgent(let item):
+            jumpToAgentFromPalette(item)
+        case .quickAction(let action):
+            handleCommandPaletteAction(action)
+        case .insertMacro(let macro):
+            insertMacroIntoActiveAgent(macro)
+        case .launchOnHost(let hostEntry):
+            if let host = hosts.first(where: { $0.id == hostEntry.id }) {
+                launchSheetTarget = LaunchSheetTarget(initialHost: host)
+            }
+        }
+    }
+
     private func jumpToAgentFromPalette(_ item: AgentInboxItem) {
         if isRegularWorkspace {
             selectedSplitItemID = item.id
@@ -2104,27 +2317,7 @@ struct AgentsDashboardView: View {
             guard !hosts.isEmpty else { return }
             launchSheetTarget = LaunchSheetTarget(initialHost: nil)
         case .toggleArtifactsInspector:
-            if isRegularWorkspace {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showArtifactsInspector.toggle()
-                }
-            } else if let current = remoteControlItem,
-                      let host = resolvedHost(for: current) {
-                pushedArtifactsSheetTarget = ArtifactsSheetTarget(
-                    host: host,
-                    workingDirectory: resolvedWorkingDirectory(for: current),
-                    item: current,
-                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: current)
-                )
-            } else if let current = allInboxItems.first,
-                      let host = resolvedHost(for: current) {
-                artifactsSheetTarget = ArtifactsSheetTarget(
-                    host: host,
-                    workingDirectory: resolvedWorkingDirectory(for: current),
-                    item: current,
-                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: current)
-                )
-            }
+            toggleArtifactsInspectorFromUserAction()
         case .refreshAllHosts:
             guard !hosts.isEmpty, !isScanning else { return }
             Task { await scanAllHosts() }

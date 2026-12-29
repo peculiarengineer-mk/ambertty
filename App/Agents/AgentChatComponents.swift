@@ -577,6 +577,17 @@ enum AgentRichMarkdownStyler {
             return .horizontalRule
         }
 
+        // Leading indentation level (2 spaces = 1 level)
+        let leadingSpaces = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).reduce(0) { acc, ch in
+            acc + (ch == "\t" ? 2 : 1)
+        }
+        let indent = leadingSpaces / 2
+
+        // Interactive cursor-prefixed numbered choice items (❯ 1. / › 1. / > 1.)
+        if let (number, _, remainder) = parseCursorNumberedPrefix(trimmed) {
+            return .numbered(indent: indent, number: number, text: remainder)
+        }
+
         // Blockquotes (> ...)
         if trimmed.hasPrefix("> ") {
             return .blockquote(String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces))
@@ -602,12 +613,6 @@ enum AgentRichMarkdownStyler {
         if lower.hasPrefix("warning:") && !looksLikeCodePropertyValue(afterColonIn: trimmed) {
             return .statusWarning(trimmed)
         }
-
-        // Leading indentation level (2 spaces = 1 level)
-        let leadingSpaces = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).reduce(0) { acc, ch in
-            acc + (ch == "\t" ? 2 : 1)
-        }
-        let indent = leadingSpaces / 2
 
         // Task list items (- [x] / - [ ] / * [x] / * [ ] / • [x] / • [ ])
         if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
@@ -671,15 +676,16 @@ enum AgentRichMarkdownStyler {
         var claimedRanges: [NSRange] = []
 
         for run in attributed.runs {
-            if enableFileLinks,
-               let existingLink = run.link,
-               existingLink.scheme?.lowercased() == "file" {
-                let rawFilePath = existingLink.path
-                if !rawFilePath.isEmpty,
-                   let fileURL = makeFileLinkURL(for: rawFilePath) {
-                    attributed[run.range].link = fileURL
-                    if let swiftRange = Range(run.range, in: plainString) {
-                        claimedRanges.append(NSRange(swiftRange, in: plainString))
+            if let existingLink = run.link {
+                if let swiftRange = Range(run.range, in: plainString) {
+                    claimedRanges.append(NSRange(swiftRange, in: plainString))
+                }
+                if enableFileLinks,
+                   existingLink.scheme?.lowercased() == "file" {
+                    let rawFilePath = existingLink.path
+                    if !rawFilePath.isEmpty,
+                       let fileURL = makeFileLinkURL(for: rawFilePath) {
+                        attributed[run.range].link = fileURL
                     }
                 }
             }
@@ -690,7 +696,7 @@ enum AgentRichMarkdownStyler {
 
                 if let swiftRange = Range(run.range, in: plainString) {
                     claimedRanges.append(NSRange(swiftRange, in: plainString))
-                    if enableFileLinks {
+                    if run.link == nil, enableFileLinks {
                         let codeText = String(plainString[swiftRange])
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         if isLinkableFileToken(codeText),
@@ -805,6 +811,7 @@ enum AgentRichMarkdownStyler {
         let lower = trimmed.lowercased()
         if trimmed.hasPrefix("✗") || trimmed.hasPrefix("✘") || lower.hasPrefix("error:") { return true }
         if trimmed.hasPrefix("⚠") || lower.hasPrefix("warning:") { return true }
+        if parseCursorNumberedPrefix(trimmed) != nil { return true }
         if parseNumberedPrefix(trimmed) != nil { return true }
         return false
     }
@@ -963,6 +970,15 @@ enum AgentRichMarkdownStyler {
             return nil
         }
         return start..<end
+    }
+
+    private static func parseCursorNumberedPrefix(_ trimmed: String) -> (String, Character, String)? {
+        guard let first = trimmed.first, first == "❯" || first == "›" || first == ">" else {
+            return nil
+        }
+        let afterCursor = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+        guard !afterCursor.isEmpty else { return nil }
+        return parseNumberedPrefix(afterCursor)
     }
 
     private static func parseNumberedPrefix(_ trimmed: String) -> (String, Character, String)? {

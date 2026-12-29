@@ -27,6 +27,18 @@ final class GlobalQuickSwitcherTests: XCTestCase {
         let lightStyle = GlobalQuickSwitcherStyle(theme: .light)
         XCTAssertFalse(lightStyle.isDark)
         XCTAssertNotEqual(try hexRGB(of: lightStyle.canvasBackground), "#0C0E11")
+        XCTAssertEqual(try alphaChannel(of: lightStyle.cardSurface, style: .light), 1.0, accuracy: 0.001)
+        XCTAssertNotEqual(try hexRGB(of: lightStyle.cardSurface, style: .light), "#0C0E11")
+
+        // Working uses green (mintSignal) and Done uses blue (blueSignal) to match AgentsDashboardView.
+        XCTAssertEqual(
+            try hexRGB(of: GlobalQuickSwitcherView.agentStatusColor(for: .working, style: darkStyle)),
+            try hexRGB(of: darkStyle.mintSignal)
+        )
+        XCTAssertEqual(
+            try hexRGB(of: GlobalQuickSwitcherView.agentStatusColor(for: .done, style: darkStyle)),
+            try hexRGB(of: darkStyle.blueSignal)
+        )
 
         XCTAssertEqual(
             Notification.Name.termPresentGlobalQuickSwitcher.rawValue,
@@ -538,19 +550,29 @@ final class GlobalQuickSwitcherTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func hexRGB(of color: Color) throws -> String {
-        let uiColor = UIColor(color)
+    private func hexRGB(of color: Color, style: UIUserInterfaceStyle = .dark) throws -> String {
+        let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
         var r: CGFloat = 0
         var g: CGFloat = 0
         var b: CGFloat = 0
         var a: CGFloat = 0
-        XCTAssertTrue(uiColor.getRed(&r, green: &g, blue: &b, alpha: &a))
+        XCTAssertTrue(resolved.getRed(&r, green: &g, blue: &b, alpha: &a))
         return String(
             format: "#%02X%02X%02X",
             Int((r * 255.0).rounded()),
             Int((g * 255.0).rounded()),
             Int((b * 255.0).rounded())
         )
+    }
+
+    private func alphaChannel(of color: Color, style: UIUserInterfaceStyle) throws -> CGFloat {
+        let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        XCTAssertTrue(resolved.getRed(&r, green: &g, blue: &b, alpha: &a))
+        return a
     }
 }
 

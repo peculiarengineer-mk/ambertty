@@ -166,11 +166,15 @@ struct HostEditorView: View {
                     .focused($focusedField, equals: .hostname)
                     .submitLabel(.next)
                     .onSubmit { focusedField = .port }
-                TextField("Port", text: $port)
-                    .keyboardType(.numberPad)
-                    .focused($focusedField, equals: .port)
-                    .submitLabel(.next)
-                    .onSubmit { focusedField = .user }
+                LabeledContent("Port") {
+                    TextField("22", text: $port)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .font(.system(.body, design: .monospaced))
+                        .focused($focusedField, equals: .port)
+                        .submitLabel(.next)
+                        .onSubmit { focusedField = .user }
+                }
                 TextField("User", text: $user)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -358,7 +362,7 @@ struct HostEditorView: View {
                     .foregroundStyle(.red)
             }
         }
-        .navigationTitle(host == nil ? "New host" : "Edit host")
+        .navigationTitle(host == nil ? "New Host" : "Edit Host")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -372,11 +376,15 @@ struct HostEditorView: View {
             KeyGenerateView(onCreatedKey: { newKey in
                 reloadKeysAndSelect(newKey.id)
             })
+            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            .tint(palette.accent)
         }
         .sheet(isPresented: $showImportKey) {
             KeyImportView(onCreatedKey: { newKey in
                 reloadKeysAndSelect(newKey.id)
             })
+            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            .tint(palette.accent)
         }
         .onAppear {
             guard !didLoad else { return }

@@ -394,12 +394,16 @@ struct GlobalQuickSwitcherStyle: Sendable {
         let p3 = P3PhosphorPalette(isDark: palette.isDark)
         self.isDark = palette.isDark
         self.canvasBackground = palette.surfaceCanvas
-        self.cardSurface = palette.cardFill
+        self.cardSurface = palette.isDark
+            ? palette.cardFill
+            : Color(uiColor: .secondarySystemGroupedBackground)
         self.highlightedRowSurface = palette.isDark
             ? Color(red: 0x1C / 255.0, green: 0x21 / 255.0, blue: 0x29 / 255.0)
-            : p3.p3Phosphor.opacity(0.10)
+            : p3.p3Phosphor.opacity(0.12)
         self.recessedSurface = p3.recessedWell
-        self.hairlineBorder = palette.borderSubtle
+        self.hairlineBorder = palette.isDark
+            ? palette.borderSubtle
+            : Color(uiColor: .separator)
         self.primaryInk = p3.warmIvory
         self.secondaryInk = p3.mutedSlate
         self.accentPhosphor = p3.p3Phosphor
@@ -1215,6 +1219,7 @@ struct GlobalQuickSwitcherView: View {
     @State private var query = ""
     @State private var selectedIndex = 0
     @State private var hasExecuted = false
+    @State private var hoveredItemID: String?
     @FocusState private var isSearchFocused: Bool
 
     private var style: GlobalQuickSwitcherStyle {
@@ -1577,6 +1582,8 @@ struct GlobalQuickSwitcherView: View {
                     Text(entry.hostLabel)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(style.secondaryInk)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(style.recessedSurface, in: Capsule())
@@ -1644,6 +1651,8 @@ struct GlobalQuickSwitcherView: View {
                         Text(firstTag)
                             .font(.system(size: 9, weight: .semibold, design: .monospaced))
                             .foregroundStyle(style.secondaryInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(style.recessedSurface, in: Capsule())
@@ -1773,7 +1782,8 @@ struct GlobalQuickSwitcherView: View {
         isHighlighted: Bool,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        Button {
+        let isHovered = hoveredItemID == item.id
+        return Button {
             execute(item)
         } label: {
             HStack(spacing: 10) {
@@ -1782,11 +1792,18 @@ struct GlobalQuickSwitcherView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .frame(minHeight: 50)
-            .background(rowBackground(isHighlighted: isHighlighted))
+            .background(rowBackground(isHighlighted: isHighlighted, isHovered: isHovered))
             .overlay(rowBorder(isHighlighted: isHighlighted))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                hoveredItemID = item.id
+            } else if hoveredItemID == item.id {
+                hoveredItemID = nil
+            }
+        }
     }
 
     private func badgePill(_ text: String, tint: Color) -> some View {
@@ -1811,9 +1828,17 @@ struct GlobalQuickSwitcherView: View {
             )
     }
 
-    private func rowBackground(isHighlighted: Bool) -> some View {
-        RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
-            .fill(isHighlighted ? style.highlightedRowSurface : Color.clear)
+    private func rowBackground(isHighlighted: Bool, isHovered: Bool) -> some View {
+        let fill: Color
+        if isHighlighted {
+            fill = style.highlightedRowSurface
+        } else if isHovered {
+            fill = style.isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.05)
+        } else {
+            fill = Color.clear
+        }
+        return RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+            .fill(fill)
     }
 
     private func rowBorder(isHighlighted: Bool) -> some View {
@@ -1907,13 +1932,17 @@ struct GlobalQuickSwitcherView: View {
         }
     }
 
-    private func agentStatusColor(for status: AgentInboxStatus) -> Color {
+    static func agentStatusColor(for status: AgentInboxStatus, style: GlobalQuickSwitcherStyle) -> Color {
         switch status {
         case .blocked: style.accentPhosphor
-        case .working: style.blueSignal
-        case .done: style.mintSignal
+        case .working: style.mintSignal
+        case .done: style.blueSignal
         case .idle: style.secondaryInk
         }
+    }
+
+    private func agentStatusColor(for status: AgentInboxStatus) -> Color {
+        Self.agentStatusColor(for: status, style: style)
     }
 
     private func agentStatusBadgeText(for entry: GlobalQuickSwitcherAgentEntry) -> String {

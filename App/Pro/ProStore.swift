@@ -85,12 +85,26 @@ final class ProStore {
         }
     }
 
-    nonisolated static func isSandboxReceipt(receiptURL: URL? = Bundle.main.appStoreReceiptURL) -> Bool {
+    nonisolated static func isSandboxReceipt(receiptURL: URL?) -> Bool {
         receiptURL?.lastPathComponent == "sandboxReceipt"
     }
 
+    nonisolated static func isSandboxEnvironment(_ environment: AppStore.Environment) -> Bool {
+        environment == .sandbox
+    }
+
     func refreshAppEnvironment() async {
-        isTestFlight = Self.isSandboxReceipt()
+        if let verification = try? await AppTransaction.shared {
+            switch verification {
+            case .verified(let appTransaction):
+                isTestFlight = Self.isSandboxEnvironment(appTransaction.environment)
+                return
+            case .unverified(let appTransaction, _):
+                isTestFlight = Self.isSandboxEnvironment(appTransaction.environment)
+                return
+            }
+        }
+        isTestFlight = false
     }
 
     func refreshEntitlements() async {

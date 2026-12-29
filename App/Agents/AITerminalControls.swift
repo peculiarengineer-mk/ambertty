@@ -12,6 +12,7 @@ struct AITerminalControlsOverlay: View {
     var isCompactDockActive: Bool = false
     var onOpenGitDiff: (() -> Void)? = nil
     var onOpenDevPreview: (() -> Void)? = nil
+    var onInlineModalPresentationChanged: ((Bool) -> Void)? = nil
 
     @State private var isComposerExpanded = false
     @State private var isPhotoPickerPresented = false
@@ -49,6 +50,18 @@ struct AITerminalControlsOverlay: View {
 
     private var showNoTmuxNotice: Bool {
         live.aiAgentContext != nil && !live.isTmuxBacked && !live.tmuxNoticeDismissed
+    }
+
+    private var hasPresentedAIModal: Bool {
+        showingGitDiff || showingDevPreview || isPhotoPickerPresented
+    }
+
+    private func reportInlineModalPresentation(_ isPresented: Bool) {
+        if let onInlineModalPresentationChanged {
+            onInlineModalPresentationChanged(isPresented)
+        } else {
+            live.hasInlineModalPresented = isPresented
+        }
     }
 
     var body: some View {
@@ -177,15 +190,18 @@ struct AITerminalControlsOverlay: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
             collapseIfTerminalKeyboardActive()
         }
-        .onChange(of: showingGitDiff || showingDevPreview || isPhotoPickerPresented) { _, isPresented in
-            live.hasInlineModalPresented = isPresented
+        .onAppear {
+            reportInlineModalPresentation(hasPresentedAIModal)
+        }
+        .onChange(of: hasPresentedAIModal) { _, isPresented in
+            reportInlineModalPresentation(isPresented)
         }
         .onDisappear {
             uploadTask?.cancel()
             uploadTask = nil
             composerFocusTask?.cancel()
             composerFocusTask = nil
-            live.hasInlineModalPresented = false
+            reportInlineModalPresentation(false)
         }
     }
 

@@ -9,6 +9,8 @@ public extension Notification.Name {
     static let termCloseTab = Notification.Name("TermUI.closeTab")
     /// Posted for Cmd+1…9; `object` as for `termNewTab`; `userInfo["index"]` is the zero-based tab index (`Int`).
     static let termSwitchTab = Notification.Name("TermUI.switchTab")
+    /// Posted for Cmd+K; `object` is nil so the root quick switcher can present from any active terminal.
+    static let termOpenQuickSwitcher = Notification.Name("termapp.openQuickSwitcher")
 }
 
 /// `UIKeyCommand`s for the hardware-keyboard layer. Pass `commands` and `handle` to
@@ -26,7 +28,9 @@ public enum HardwareKeyCommands {
             return c
         }
         var list = [
-            cmd("New Tab", "t"), cmd("Close Tab", "w"), cmd("Clear", "k"),
+            cmd("New Tab", "t"), cmd("Close Tab", "w"),
+            cmd("Quick Switcher", "k"),
+            cmd("Clear", "k", modifiers: [.command, .shift]),
             cmd("Increase Font Size", "="),
             cmd("Increase Font Size", "+", modifiers: [.command, .shift]),
             cmd("Decrease Font Size", "-"),
@@ -37,14 +41,15 @@ public enum HardwareKeyCommands {
 
     /// Runs the command. Tab actions post notifications whose object is the window scene of
     /// `controller`'s terminal view, so each window observes only its own (`object: scene`).
-    /// `scope` overrides that object (tests). Cmd+K and font size call `controller`.
+    /// `scope` overrides that object (tests). Cmd+K opens Quick Switcher; Cmd+Shift+K and font size call `controller`.
     public static func handle(_ command: UIKeyCommand, controller: TerminalController?, scope: AnyObject? = nil, center: NotificationCenter = .default) {
         guard let input = command.input else { return }
         let windowScene: AnyObject? = scope ?? controller?.view?.window?.windowScene
         switch (input, command.modifierFlags) {
         case ("t", .command): center.post(name: .termNewTab, object: windowScene)
         case ("w", .command): center.post(name: .termCloseTab, object: windowScene)
-        case ("k", .command): controller?.clear()
+        case ("k", .command): center.post(name: .termOpenQuickSwitcher, object: nil)
+        case ("k", [.command, .shift]): controller?.clear()
         case ("=", .command), ("+", [.command, .shift]): controller?.increaseFont()
         case ("-", .command): controller?.decreaseFont()
         default:

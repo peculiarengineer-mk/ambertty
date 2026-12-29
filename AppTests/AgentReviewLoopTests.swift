@@ -57,6 +57,39 @@ final class AgentReviewLoopTests: XCTestCase {
         )
     }
 
+    func testCompactHunkContextTrimsStrayTrailingOpenDelimitersWithoutBreakingSignatures() {
+        XCTAssertEqual(
+            AgentArtifactsHelper.compactHunkContext("@@ -12,4 +12,8 @@ final class ReconnectCoordinator {"),
+            "@@ -12,4 +12,8 @@ final class ReconnectCoordinator"
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.compactHunkContext("@@ -12,4 +12,8 @@ func connect(host: Host) async throws {  "),
+            "@@ -12,4 +12,8 @@ func connect(host: Host) async throws"
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.compactHunkContext("@@ -42,7 +42,9 @@ func loadDiffs()"),
+            "@@ -42,7 +42,9 @@ func loadDiffs()"
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.compactHunkContext("@@ -10,4 +10,6 @@   {  "),
+            "@@ -10,4 +10,6 @@"
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.compactHunkContext("@@ -10,4 +10,6 @@ func foo(bar: Int, "),
+            "@@ -10,4 +10,6 @@ func foo(bar: Int"
+        )
+
+        let prompt = AgentArtifactsHelper.formatDiffCommentPrompt(
+            filePath: "App/Networking/ReconnectCoordinator.swift",
+            hunkContext: "@@ -12,4 +12,8 @@ final class ReconnectCoordinator {",
+            comment: "Cap exponential backoff at 30 seconds."
+        )
+        XCTAssertEqual(
+            prompt,
+            "Regarding `App/Networking/ReconnectCoordinator.swift` (@@ -12,4 +12,8 @@ final class ReconnectCoordinator):\nCap exponential backoff at 30 seconds."
+        )
+    }
+
     func testPostDraftPromptNotificationMatchesRemoteControlContract() {
         let center = NotificationCenter()
         let hostID = UUID()

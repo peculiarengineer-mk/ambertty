@@ -1481,6 +1481,266 @@ enum AgentTranscriptParser {
         return nil
     }
 
+    /// Removes the duplicate trailing interactive question prompt and option lines from the tail
+    /// of an assistant message when `AgentDecisionCard` is actively presenting `question`.
+    static func strippingTrailingInteractiveQuestion(
+        _ question: AgentInteractiveQuestion,
+        fromAssistantText text: String
+    ) -> String {
+        guard !text.isEmpty else { return text }
+
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        var endIndex = lines.count - 1
+        while endIndex >= 0 {
+            let trimmed = lines[endIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || isTUINoiseLine(trimmed) || isBarePromptMarker(trimmed) || isNavigationHintLine(trimmed) {
+                endIndex -= 1
+            } else {
+                break
+            }
+        }
+        guard endIndex >= 0 else { return "" }
+
+        let normalizedPrompt = question.prompt.map(normalizedDecisionMatchText)
+
+        // Case 1: Standalone approval prompt with no options.
+        if question.options.isEmpty {
+            guard let normalizedPrompt, !normalizedPrompt.isEmpty else { return text }
+            let lastTrimmed = lines[endIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+            if normalizedDecisionMatchText(lastTrimmed) == normalizedPrompt {
+                return trimTrailingBlankLines(Array(lines[..<endIndex])).joined(separator: "\n")
+            }
+            return text
+        }
+
+        // Case 2: Horizontal picker (e.g. Effort slider).
+        if question.isHorizontalPicker {
+            var cutIndex = endIndex + 1
+            var matchedOptionCount = 0
+            let optionLabels = question.options.map { normalizedDecisionMatchText($0.label) }
+            let scanFloor = max(0, endIndex - 10)
+            var idx = endIndex
+            while idx >= scanFloor {
+                let trimmed = lines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || isSliderTrackLine(trimmed) || isPaginationFooterLine(trimmed) || isNavigationHintLine(trimmed) {
+                    idx -= 1
+                    continue
+                }
+                let norm = normalizedDecisionMatchText(trimmed)
+                let containsAnyOption = optionLabels.contains { !$0.isEmpty && norm.contains($0) }
+                let matchesPrompt = normalizedPrompt.map { !$0.isEmpty && (norm == $0 || norm.hasPrefix($0)) } ?? false
+                if containsAnyOption {
+                    matchedOptionCount += 1
+                    cutIndex = idx
+                    idx -= 1
+                } else if matchesPrompt && matchedOptionCount > 0 {
+                    cutIndex = idx
+                    break
+                } else if matchedOptionCount == 0 && endIndex - idx <= 2 {
+                    // Allow short description line directly below horizontal options.
+                    idx -= 1
+                } else {
+                    break
+                }
+            }
+            if matchedOptionCount > 0 && cutIndex <= endIndex {
+                return trimTrailingBlankLines(Array(lines[..<cutIndex])).joined(separator: "\n")
+            }
+            return text
+        }
+
+        // Case 3: Vertical numbered or unnumbered option list.
+        var scanIndex = endIndex
+
+        // If the prompt was printed *after* the numbered list, step past that trailing question line.
+        if let normalizedPrompt, !normalizedPrompt.isEmpty {
+            let tailNorm = normalizedDecisionMatchText(lines[scanIndex])
+            if tailNorm == normalizedPrompt {
+                scanIndex -= 1
+                while scanIndex >= 0 && lines[scanIndex].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    scanIndex -= 1
+                }
+            }
+        }
+
+        // Match options backward from the last option to the first.
+        var optionCursor = question.options.count - 1
+        var matchedIndices: [Int] = []
+        var skippedBetweenOptions = 0
+        var skippedAtTail = 0
+        let scanFloor = max(0, scanIndex - 35)
+
+        var idx = scanIndex
+        while idx >= scanFloor && optionCursor >= 0 {
+            let rawLine = lines[idx]
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if trimmed.isEmpty || isNavigationHintLine(trimmed) || isTUINoiseLine(trimmed) {
+                idx -= 1
+                continue
+            }
+
+            let targetOption = question.options[optionCursor]
+            if lineMatchesDecisionOption(trimmed, option: targetOption, isNumbered: question.isNumbered) {
+                matchedIndices.append(idx)
+                optionCursor -= 1
+                skippedBetweenOptions = 0
+                idx -= 1
+                continue
+            }
+
+            // Allow up to 2 short wrapped/indented description lines below an option.
+            let isIndented = rawLine.hasPrefix("  ") || rawLine.hasPrefix("\t")
+            let isContinuation = isIndented || isAllowedOptionContinuationLine(trimmed)
+            if matchedIndices.isEmpty {
+                if isContinuation && skippedAtTail < 2 {
+                    skippedAtTail += 1
+                    idx -= 1
+                    continue
+                }
+                break
+            } else {
+                if isContinuation && skippedBetweenOptions < 2 {
+                    skippedBetweenOptions += 1
+                    idx -= 1
+                    continue
+                }
+                break
+            }
+        }
+
+        let requiredMatches = question.options.count == 1 ? 1 : min(question.options.count, max(2, question.options.count))
+        guard matchedIndices.count >= requiredMatches, let firstOptionIndex = matchedIndices.last else {
+            return text
+        }
+
+        var cutIndex = firstOptionIndex
+
+        // Strip matching question prompt directly above the first option line (handling 1-2 line prompts).
+        if let normalizedPrompt, !normalizedPrompt.isEmpty {
+            var promptIndex = cutIndex - 1
+            while promptIndex >= 0 && lines[promptIndex].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                promptIndex -= 1
+            }
+            if promptIndex >= 0 {
+                let candidateTrimmed = lines[promptIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+                let candidateNorm = normalizedDecisionMatchText(candidateTrimmed)
+                if candidateNorm == normalizedPrompt {
+                    cutIndex = promptIndex
+                } else if !candidateNorm.isEmpty,
+                          normalizedPrompt.hasSuffix(candidateNorm),
+                          promptIndex > 0 {
+                    let prevTrimmed = lines[promptIndex - 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let joinedNorm = normalizedDecisionMatchText("\(prevTrimmed) \(candidateTrimmed)")
+                    if joinedNorm == normalizedPrompt {
+                        cutIndex = promptIndex - 1
+                    }
+                }
+            }
+        }
+
+        return trimTrailingBlankLines(Array(lines[..<cutIndex])).joined(separator: "\n")
+    }
+
+    /// Returns chat blocks prepared for display, stripping any duplicate trailing question + options
+    /// from the final assistant message when `activeDecisionQuestion` is shown in `AgentDecisionCard`.
+    static func blocksForDisplay(
+        _ blocks: [AgentChatBlock],
+        activeDecisionQuestion: AgentInteractiveQuestion?
+    ) -> [AgentChatBlock] {
+        guard let question = activeDecisionQuestion, !blocks.isEmpty else {
+            return blocks
+        }
+
+        // Only strip from the last assistant message if no user message follows it.
+        var lastAssistantIndex: Int?
+        for index in stride(from: blocks.count - 1, through: 0, by: -1) {
+            switch blocks[index] {
+            case .assistantMessage:
+                lastAssistantIndex = index
+            case .userMessage:
+                return blocks
+            case .thinking, .toolActivity, .artifactHint:
+                continue
+            }
+            if lastAssistantIndex != nil {
+                break
+            }
+        }
+
+        guard let targetIndex = lastAssistantIndex,
+              case .assistantMessage(let id, let text) = blocks[targetIndex] else {
+            return blocks
+        }
+
+        let stripped = strippingTrailingInteractiveQuestion(question, fromAssistantText: text)
+        guard stripped != text else { return blocks }
+
+        var updated = blocks
+        if stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.remove(at: targetIndex)
+        } else {
+            updated[targetIndex] = .assistantMessage(id: id, text: stripped)
+        }
+        return updated
+    }
+
+    private static func lineMatchesDecisionOption(
+        _ trimmedLine: String,
+        option: AgentChoiceOption,
+        isNumbered: Bool
+    ) -> Bool {
+        let targetLabel = normalizedDecisionMatchText(option.label)
+        if isNumbered {
+            guard let parsed = parseChoiceOptionWithMeta(from: trimmedLine)?.option,
+                  parsed.number == option.number else {
+                return false
+            }
+            let parsedLabel = normalizedDecisionMatchText(parsed.label)
+            return parsedLabel == targetLabel
+                || (!targetLabel.isEmpty && (parsedLabel.hasPrefix(targetLabel) || targetLabel.hasPrefix(parsedLabel)))
+        }
+
+        var working = trimmedLine
+        let leadingMarkers: Set<Character> = ["❯", "›", ">", "▸", "▶", "•", "*"]
+        while let first = working.first, leadingMarkers.contains(first) || first.isWhitespace {
+            working.removeFirst()
+        }
+        if let checkbox = parseCheckboxPrefix(from: working) {
+            working = checkbox.remainder
+        }
+        let cleaned = normalizedDecisionMatchText(working)
+        guard !cleaned.isEmpty, !targetLabel.isEmpty else { return false }
+        return cleaned == targetLabel
+            || cleaned.hasPrefix(targetLabel)
+            || targetLabel.hasPrefix(cleaned)
+    }
+
+    private static func normalizedDecisionMatchText(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = cleaned.last, last == "◂" || last == "▸" || last.isWhitespace {
+            cleaned.removeLast()
+        }
+        let collapsed = cleaned
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        return collapsed.lowercased()
+    }
+
+    private static func trimTrailingBlankLines(_ lines: [String]) -> [String] {
+        var result = lines
+        while let last = result.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result.removeLast()
+        }
+        return result
+    }
+
     /// Formats a multi-select reply combining selected options and optional custom text.
     static func formatMultiSelectReply(options: [AgentChoiceOption], customText: String) -> String {
         let trimmedCustom = customText.trimmingCharacters(in: .whitespacesAndNewlines)
