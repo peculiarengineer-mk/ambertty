@@ -139,6 +139,55 @@ enum AgentRemotePaneResolver {
         }
         return "Pane \(pane.paneIndex) · \(resolvedCmd)"
     }
+
+    /// Returns `candidate` when it is non-empty and more specific than `"~"`/`"$HOME"`, otherwise falls back to `fallback`.
+    static func preferSpecificPath(_ candidate: String?, fallback: String?) -> String {
+        if let specific = specificWorkingDirectory(from: candidate) {
+            return specific
+        }
+        if let specificFallback = specificWorkingDirectory(from: fallback) {
+            return specificFallback
+        }
+        let trimmedCandidate = (candidate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCandidate.isEmpty {
+            return trimmedCandidate
+        }
+        let trimmedFallback = (fallback ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFallback.isEmpty {
+            return trimmedFallback
+        }
+        return "~"
+    }
+
+    /// Resolves the best live working directory from the selected or active tmux pane,
+    /// preferring a concrete path over `"~"` or a stale fallback.
+    static func resolveLiveWorkingDirectory(
+        selectedPaneID: String?,
+        availablePanes: [TMuxSessionHelper.TMuxPaneInfo],
+        fallbackPath: String?
+    ) -> String {
+        if let selectedPaneID,
+           let selectedPane = availablePanes.first(where: { $0.paneID == selectedPaneID }),
+           let specific = specificWorkingDirectory(from: selectedPane.currentPath) {
+            return specific
+        }
+        if let activePane = availablePanes.first(where: \.isActive),
+           let specific = specificWorkingDirectory(from: activePane.currentPath) {
+            return specific
+        }
+        if let anySpecific = availablePanes.compactMap({ specificWorkingDirectory(from: $0.currentPath) }).first {
+            return anySpecific
+        }
+        return preferSpecificPath(fallbackPath, fallback: availablePanes.first?.currentPath)
+    }
+
+    private static func specificWorkingDirectory(from raw: String?) -> String? {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "~", trimmed != "~/", trimmed != "$HOME", trimmed != "$HOME/" else {
+            return nil
+        }
+        return trimmed
+    }
 }
 
 /// Pure, unit-testable detector for interactive TUI question/choice menus in captured pane output.
@@ -421,6 +470,7 @@ struct CachedTranscriptSnapshot: Equatable, Sendable {
     let promptOutlineItems: [AgentPromptOutlineItem]
     let detectedMenuOptions: [Int]
     let liveActivityLabel: String?
+    let brainConversationIDs: Set<String>
 
     static func build(
         transcript: String,
@@ -445,6 +495,7 @@ struct CachedTranscriptSnapshot: Equatable, Sendable {
         }
         let detectedMenuOptions = AgentQuestionNavigationDetector.detectedOptionNumbers(in: transcript)
         let liveActivityLabel = AgentTranscriptParser.extractLiveActivityLabel(from: transcript)
+        let brainConversationIDs = AgentArtifactsHelper.extractBrainConversationIDs(from: transcript)
         return CachedTranscriptSnapshot(
             reconciliation: reconciliation,
             interactiveQuestion: interactiveQuestion,
@@ -453,7 +504,8 @@ struct CachedTranscriptSnapshot: Equatable, Sendable {
             hasScrollableTranscript: hasScrollableTranscript,
             promptOutlineItems: promptOutlineItems,
             detectedMenuOptions: detectedMenuOptions,
-            liveActivityLabel: liveActivityLabel
+            liveActivityLabel: liveActivityLabel,
+            brainConversationIDs: brainConversationIDs
         )
     }
 
@@ -513,8 +565,10 @@ struct AgentRemoteControlView: View {
     let presentationStyle: AgentRemotePresentationStyle
     let artifactCount: Int
     let initialDraftPrompt: String
-    let onOpenArtifacts: (() -> Void)?
-    let onOpenArtifactFile: ((String) -> Void)?
+    let onOpenArtifacts: ((String) -> Void)?
+    let onOpenArtifactFile: ((String, String) -> Void)?
+    let onWorkingDirectoryResolved: ((String) -> Void)?
+    let onBrainConversationIDsResolved: ((Set<String>) -> Void)?
     let onOpenTerminal: () -> Void
     let onKillSession: () -> Void
     let onDidSendAction: () -> Void
@@ -585,8 +639,10 @@ struct AgentRemoteControlView: View {
         presentationStyle: AgentRemotePresentationStyle? = nil,
         artifactCount: Int = 0,
         initialDraftPrompt: String = "",
-        onOpenArtifacts: (() -> Void)? = nil,
-        onOpenArtifactFile: ((String) -> Void)? = nil,
+        onOpenArtifacts: ((String) -> Void)? = nil,
+        onOpenArtifactFile: ((String, String) -> Void)? = nil,
+        onWorkingDirectoryResolved: ((String) -> Void)? = nil,
+        onBrainConversationIDsResolved: ((Set<String>) -> Void)? = nil,
         onOpenTerminal: @escaping () -> Void,
         onKillSession: @escaping () -> Void,
         onDidSendAction: @escaping () -> Void
@@ -599,6 +655,8 @@ struct AgentRemoteControlView: View {
         self.initialDraftPrompt = initialDraftPrompt
         self.onOpenArtifacts = onOpenArtifacts
         self.onOpenArtifactFile = onOpenArtifactFile
+        self.onWorkingDirectoryResolved = onWorkingDirectoryResolved
+        self.onBrainConversationIDsResolved = onBrainConversationIDsResolved
         self.onOpenTerminal = onOpenTerminal
         self.onKillSession = onKillSession
         self.onDidSendAction = onDidSendAction
@@ -661,6 +719,14 @@ struct AgentRemoteControlView: View {
             return pane.currentCommand
         }
         return panes.first(where: \.isActive)?.currentCommand ?? item.agentSlug
+    }
+
+    private var liveWorkingDirectory: String {
+        AgentRemotePaneResolver.resolveLiveWorkingDirectory(
+            selectedPaneID: selectedPaneID,
+            availablePanes: panes,
+            fallbackPath: item.currentPath
+        )
     }
 
     private var canDispatchRemote: Bool {
@@ -900,10 +966,23 @@ struct AgentRemoteControlView: View {
                 sessionManager.endAgentControlPresentation()
             }
         }
-        .task(id: SkillsTaskID(hostID: host?.id, workingDirectory: item.currentPath)) {
+        .onChange(of: liveWorkingDirectory) { _, newDirectory in
+            onWorkingDirectoryResolved?(newDirectory)
+        }
+        .onChange(of: cachedSnapshot.brainConversationIDs) { _, newIDs in
+            if !newIDs.isEmpty {
+                onBrainConversationIDsResolved?(newIDs)
+            }
+        }
+        .onAppear {
+            if !cachedSnapshot.brainConversationIDs.isEmpty {
+                onBrainConversationIDsResolved?(cachedSnapshot.brainConversationIDs)
+            }
+        }
+        .task(id: SkillsTaskID(hostID: host?.id, workingDirectory: liveWorkingDirectory)) {
             await discoverRemoteSkills()
         }
-        .task(id: SkillsTaskID(hostID: host?.id, workingDirectory: item.currentPath)) {
+        .task(id: SkillsTaskID(hostID: host?.id, workingDirectory: liveWorkingDirectory)) {
             await discoverRepoFiles()
         }
         .task(id: ModelsTaskID(hostID: host?.id, agentSlug: item.agentSlug, agentName: item.agentName)) {
@@ -1231,7 +1310,12 @@ struct AgentRemoteControlView: View {
         if let onOpenArtifacts {
             Button {
                 AppHaptics.impact(.light)
-                onOpenArtifacts()
+                let currentDir = liveWorkingDirectory
+                onWorkingDirectoryResolved?(currentDir)
+                if !cachedSnapshot.brainConversationIDs.isEmpty {
+                    onBrainConversationIDsResolved?(cachedSnapshot.brainConversationIDs)
+                }
+                onOpenArtifacts(currentDir)
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "tray.full")
@@ -1344,7 +1428,12 @@ struct AgentRemoteControlView: View {
                 if let onOpenArtifacts {
                     Button {
                         AppHaptics.impact(.light)
-                        onOpenArtifacts()
+                        let currentDir = liveWorkingDirectory
+                        onWorkingDirectoryResolved?(currentDir)
+                        if !cachedSnapshot.brainConversationIDs.isEmpty {
+                            onBrainConversationIDsResolved?(cachedSnapshot.brainConversationIDs)
+                        }
+                        onOpenArtifacts(currentDir)
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "tray.full")
@@ -1906,7 +1995,19 @@ struct AgentRemoteControlView: View {
                                         isLatestMessage: id == lastAssistantBlockID,
                                         showHeader: false,
                                         palette: palette,
-                                        onOpenFilePath: onOpenArtifactFile
+                                        onOpenFilePath: onOpenArtifactFile.map { handler in
+                                            { path in
+                                                let currentDir = liveWorkingDirectory
+                                                onWorkingDirectoryResolved?(currentDir)
+                                                let combinedIDs = cachedSnapshot.brainConversationIDs.union(
+                                                    AgentArtifactsHelper.extractBrainConversationIDs(from: path)
+                                                )
+                                                if !combinedIDs.isEmpty {
+                                                    onBrainConversationIDsResolved?(combinedIDs)
+                                                }
+                                                handler(path, currentDir)
+                                            }
+                                        }
                                     )
                                 case .thinking(_, let summary, let text):
                                     AgentThinkingPill(summary: summary, text: text, palette: palette)
@@ -1914,12 +2015,30 @@ struct AgentRemoteControlView: View {
                                     AgentToolActivityPill(summary: summary, entries: entries, palette: palette)
                                 case .artifactHint(_, let kind, let title, let subtitle):
                                     let artifactChipTap: (() -> Void)? = {
+                                        let currentDir = liveWorkingDirectory
                                         if (kind == .file || kind == .plan),
                                            !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                                            let onOpenArtifactFile {
-                                            return { onOpenArtifactFile(subtitle) }
+                                            return {
+                                                onWorkingDirectoryResolved?(currentDir)
+                                                let combinedIDs = cachedSnapshot.brainConversationIDs.union(
+                                                    AgentArtifactsHelper.extractBrainConversationIDs(from: subtitle)
+                                                )
+                                                if !combinedIDs.isEmpty {
+                                                    onBrainConversationIDsResolved?(combinedIDs)
+                                                }
+                                                onOpenArtifactFile(subtitle, currentDir)
+                                            }
                                         }
-                                        return onOpenArtifacts
+                                        return onOpenArtifacts.map { handler in
+                                            {
+                                                onWorkingDirectoryResolved?(currentDir)
+                                                if !cachedSnapshot.brainConversationIDs.isEmpty {
+                                                    onBrainConversationIDsResolved?(cachedSnapshot.brainConversationIDs)
+                                                }
+                                                handler(currentDir)
+                                            }
+                                        }
                                     }()
                                     AgentArtifactChip(
                                         kind: kind,
@@ -2294,7 +2413,7 @@ struct AgentRemoteControlView: View {
         guard let target = makeHostTarget() else { return }
         do {
             let result = try await AgentAuthHelper.exec(
-                AgentSkillDiscovery.listSkillsCommand(workingDirectory: item.currentPath),
+                AgentSkillDiscovery.listSkillsCommand(workingDirectory: liveWorkingDirectory),
                 on: target,
                 timeout: .seconds(6)
             )
@@ -2309,7 +2428,7 @@ struct AgentRemoteControlView: View {
         guard let target = makeHostTarget() else { return }
         do {
             let result = try await AgentAuthHelper.exec(
-                AgentFileMentionHelper.listRepoFilesCommand(workingDirectory: item.currentPath),
+                AgentFileMentionHelper.listRepoFilesCommand(workingDirectory: liveWorkingDirectory),
                 on: target,
                 timeout: .seconds(6)
             )
@@ -2389,6 +2508,7 @@ struct AgentRemoteControlView: View {
                 currentSelection: selectedPaneID,
                 availablePanes: parsed
             )
+            onWorkingDirectoryResolved?(liveWorkingDirectory)
         } catch {
             // Keep existing pane list on transient poll failure.
         }

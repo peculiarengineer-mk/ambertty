@@ -335,23 +335,25 @@ final class AgentArtifactsTests: XCTestCase {
         XCTAssertEqual(
             plans.map(\.relativePath),
             [
-                "CLAUDE.md",
-                "AGENTS.md",
-                "GEMINI.md",
-                ".cursorrules",
                 "task.md",
                 "implementation_plan.md",
+                "AGENTS.md",
+                "GEMINI.md",
+                "CLAUDE.md",
+                ".cursorrules",
                 "README.md",
                 "notes.md",
             ]
         )
 
-        XCTAssertTrue(plans[0].isAgentRulesFile)
-        XCTAssertTrue(plans[1].isAgentRulesFile)
+        XCTAssertFalse(plans[0].isAgentRulesFile)
+        XCTAssertTrue(plans[0].isKeyPlan)
+        XCTAssertFalse(plans[1].isAgentRulesFile)
+        XCTAssertTrue(plans[1].isKeyPlan)
         XCTAssertTrue(plans[2].isAgentRulesFile)
         XCTAssertTrue(plans[3].isAgentRulesFile)
-        XCTAssertFalse(plans[4].isAgentRulesFile)
-        XCTAssertTrue(plans[4].isKeyPlan)
+        XCTAssertTrue(plans[4].isAgentRulesFile)
+        XCTAssertTrue(plans[5].isAgentRulesFile)
         XCTAssertFalse(plans[7].isAgentRulesFile)
         XCTAssertFalse(plans[7].isKeyPlan)
     }

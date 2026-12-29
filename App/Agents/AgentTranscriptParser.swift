@@ -371,9 +371,10 @@ enum AgentTranscriptParser {
             let trimmed = trimBlankBoundaryLines(pendingAssistantLines)
             pendingAssistantLines.removeAll(keepingCapacity: true)
             guard !trimmed.isEmpty else { return }
-            let text = trimmed.joined(separator: "\n")
+            let joinedLines = joinWrappedAssistantPathLines(trimmed)
+            let text = joinedLines.joined(separator: "\n")
             blocks.append(.assistantMessage(id: nextID("assistant"), text: text))
-            appendArtifacts(from: trimmed)
+            appendArtifacts(from: joinedLines)
         }
 
         func flushTools() {
@@ -2629,6 +2630,146 @@ enum AgentTranscriptParser {
             return true
         }
         return false
+    }
+
+    /// Joins consecutive non-code-fence assistant lines when the previous line ends mid-path
+    /// (e.g., ends with `/` or breaks inside a long `~/...` or `/Users/...` path token at >=65 cols)
+    /// and the next line begins with path characters, keeping long wrapped file paths intact and clickable.
+    static func joinWrappedAssistantPathLines(_ lines: [String]) -> [String] {
+        guard lines.count > 1 else { return lines }
+
+        var result: [String] = []
+        result.reserveCapacity(lines.count)
+        var inCodeFence = false
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCodeFence.toggle()
+                result.append(rawLine)
+                continue
+            }
+            if inCodeFence || result.isEmpty || trimmed.isEmpty {
+                result.append(rawLine)
+                continue
+            }
+
+            let previous = result[result.count - 1]
+            let prevTrimmedRight = previous.replacingOccurrences(
+                of: #"[ \t]+$"#,
+                with: "",
+                options: .regularExpression
+            )
+            if shouldJoinWrappedPath(previous: prevTrimmedRight, next: trimmed) {
+                result[result.count - 1] = prevTrimmedRight + trimmed
+            } else {
+                result.append(rawLine)
+            }
+        }
+
+        return result
+    }
+
+    /// Returns `true` when `previous` ends mid-path and `next` continues that path without a space.
+    static func shouldJoinWrappedPath(previous: String, next: String) -> Bool {
+        guard !previous.isEmpty, let firstNext = next.first else { return false }
+
+        // Never merge into a new markdown structural element (heading, bullet, blockquote, fence, table).
+        if next.hasPrefix("# ") || next.hasPrefix("## ") || next.hasPrefix("### ") || next.hasPrefix("#### ")
+            || next.hasPrefix("- ") || next.hasPrefix("* ") || next.hasPrefix("• ")
+            || next.hasPrefix("> ") || next.hasPrefix("```") || next.hasPrefix("|")
+        {
+            return false
+        }
+
+        // Case 1: previous line ends directly with `/` inside a non-whitespace path token.
+        if previous.hasSuffix("/"), previous.count >= 2 {
+            let beforeSlash = previous[previous.index(previous.endIndex, offsetBy: -2)]
+            if !beforeSlash.isWhitespace && isWrappedPathContinuationStart(firstNext) {
+                return true
+            }
+        }
+
+        // Case 2: line wrapped at >= 65 columns inside an unbroken ~/... or /Users/... (etc.) path token.
+        guard previous.count >= 65 else { return false }
+        guard isWrappedPathContinuationStart(firstNext) || firstNext == "/" else { return false }
+
+        let rawLastToken: String
+        if let lastSpace = previous.lastIndex(where: { $0.isWhitespace }) {
+            rawLastToken = String(previous[previous.index(after: lastSpace)...])
+        } else {
+            rawLastToken = previous
+        }
+        guard !rawLastToken.isEmpty else { return false }
+
+        let isUnclosedBacktick = rawLastToken.hasPrefix("`") && !rawLastToken.dropFirst().contains("`")
+        let token = String(rawLastToken.drop(while: { "`([\"'".contains($0) }))
+        guard !token.isEmpty else { return false }
+
+        // Reject tokens that already ended cleanly with closing/sentence punctuation.
+        if let lastChar = token.last, ")]\"'`,;!?".contains(lastChar) {
+            return false
+        }
+
+        let slashCount = token.filter { $0 == "/" }.count
+        let looksLikePathPrefix = token.hasPrefix("~/")
+            || token.hasPrefix("/Users/")
+            || token.hasPrefix("/home/")
+            || token.hasPrefix("/root/")
+            || token.hasPrefix("./")
+            || token.hasPrefix("../")
+            || (token.hasPrefix("/") && slashCount >= 2)
+            || token.contains(".gemini/")
+            || token.contains(".claude/")
+            || (isUnclosedBacktick && slashCount >= 1)
+        guard looksLikePathPrefix else { return false }
+
+        let rawFirstNextToken: String
+        if let firstSpace = next.firstIndex(where: { $0.isWhitespace }) {
+            rawFirstNextToken = String(next[..<firstSpace])
+        } else {
+            rawFirstNextToken = next
+        }
+        guard !rawFirstNextToken.isEmpty else { return false }
+
+        // Direct mid-path join cues: trailing separator on previous or leading separator on next.
+        if let lastChar = token.last, "/-_.".contains(lastChar) {
+            return true
+        }
+        if "/-_.".contains(firstNext) {
+            return true
+        }
+        if isUnclosedBacktick && rawFirstNextToken.contains("`") {
+            return true
+        }
+
+        // Avoid fusing a complete filename like `Foo.swift` with a following plain English word `and`.
+        let lastComponent = token.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+        let alreadyHasCompleteExtension = hasCompleteFileExtension(lastComponent)
+        if alreadyHasCompleteExtension {
+            return false
+        }
+
+        let trimmedNextToken = rawFirstNextToken.trimmingCharacters(in: CharacterSet(charactersIn: "`)]\"',;:!?"))
+        let nextLooksLikePathFragment = trimmedNextToken.contains(".")
+            || trimmedNextToken.contains("/")
+            || trimmedNextToken.contains("_")
+            || trimmedNextToken.contains("-")
+            || trimmedNextToken.contains(where: { $0.isNumber })
+        return nextLooksLikePathFragment
+    }
+
+    private static func isWrappedPathContinuationStart(_ ch: Character) -> Bool {
+        ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-"
+    }
+
+    private static func hasCompleteFileExtension(_ component: String) -> Bool {
+        guard let dot = component.lastIndex(of: "."), dot > component.startIndex else {
+            return false
+        }
+        let ext = String(component[component.index(after: dot)...])
+        guard ext.count >= 1 && ext.count <= 10 else { return false }
+        return ext.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
     }
 
     private static func isToolContinuationLine(

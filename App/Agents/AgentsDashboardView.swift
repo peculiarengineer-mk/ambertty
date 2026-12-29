@@ -167,6 +167,7 @@ struct AgentsDashboardView: View {
         let host: Host
         let workingDirectory: String
         var item: AgentInboxItem? = nil
+        var preferredBrainConversationIDs: Set<String> = []
     }
 
     enum HostScanStatus: Sendable, Equatable {
@@ -251,7 +252,10 @@ struct AgentsDashboardView: View {
     @State private var selectedSplitItemID: String?
     @State private var newlyLaunchedFallbackItem: AgentInboxItem?
     @State private var artifactsSheetTarget: ArtifactsSheetTarget?
+    @State private var pushedArtifactsSheetTarget: ArtifactsSheetTarget?
     @State private var focusedArtifactFilePath: String? = nil
+    @State private var liveWorkingDirectoriesByItemID: [String: String] = [:]
+    @State private var liveBrainConversationIDsByItemID: [String: Set<String>] = [:]
     @State private var broadcastWorkspaceGroup: AgentWorkspaceGroup?
     @State private var batchActionWorkspaceIDs: Set<String> = []
     @State private var killingTarget: KillTarget?
@@ -527,8 +531,39 @@ struct AgentsDashboardView: View {
     }
 
     private func resolvedWorkingDirectory(for item: AgentInboxItem) -> String {
-        let trimmed = (item.currentPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "~" : trimmed
+        AgentRemotePaneResolver.preferSpecificPath(
+            liveWorkingDirectoriesByItemID[item.id],
+            fallback: item.currentPath
+        )
+    }
+
+    private func updateLiveWorkingDirectory(_ directory: String, for itemID: String) {
+        let resolved = AgentRemotePaneResolver.preferSpecificPath(
+            directory,
+            fallback: liveWorkingDirectoriesByItemID[itemID]
+        )
+        guard resolved != "~", liveWorkingDirectoriesByItemID[itemID] != resolved else { return }
+        liveWorkingDirectoriesByItemID[itemID] = resolved
+    }
+
+    private func resolvedBrainConversationIDs(for item: AgentInboxItem?) -> Set<String> {
+        guard let item else { return [] }
+        var combined = liveBrainConversationIDsByItemID[item.id] ?? []
+        if !item.previewLines.isEmpty {
+            combined.formUnion(
+                AgentArtifactsHelper.extractBrainConversationIDs(
+                    from: item.previewLines.joined(separator: "\n")
+                )
+            )
+        }
+        return combined
+    }
+
+    private func updateLiveBrainConversationIDs(_ ids: Set<String>, for itemID: String) {
+        guard !ids.isEmpty else { return }
+        let merged = (liveBrainConversationIDsByItemID[itemID] ?? []).union(ids)
+        guard liveBrainConversationIDsByItemID[itemID] != merged else { return }
+        liveBrainConversationIDsByItemID[itemID] = merged
     }
 
     private func syncSplitSelectionIfNeeded() {
@@ -648,6 +683,10 @@ struct AgentsDashboardView: View {
                 AgentArtifactsView(
                     host: target.host,
                     workingDirectory: target.workingDirectory,
+                    agentSlug: target.item?.agentSlug,
+                    preferredBrainConversationIDs: target.preferredBrainConversationIDs.union(
+                        resolvedBrainConversationIDs(for: target.item)
+                    ),
                     isEmbeddedInspector: false,
                     focusFilePath: focusedArtifactFilePath,
                     targetAgentItemID: target.item?.id ?? remoteControlItem?.id,
@@ -712,6 +751,7 @@ struct AgentsDashboardView: View {
             .onChange(of: remoteControlItem) { _, newValue in
                 if newValue == nil {
                     pendingDraftPromptForPush = ""
+                    pushedArtifactsSheetTarget = nil
                 }
             }
             .onChange(of: allInboxItems.map(\.id)) { _, _ in
@@ -899,23 +939,30 @@ struct AgentsDashboardView: View {
         let currentItem = allInboxItems.first(where: { $0.id == item.id }) ?? item
         let host = resolvedHost(for: currentItem)
         let workingDir = resolvedWorkingDirectory(for: currentItem)
-        let openArtifactsAction: (() -> Void)? = host.map { resolved in
-            {
+        let openArtifactsAction: ((String) -> Void)? = host.map { resolved in
+            { liveDir in
+                let effectiveDir = AgentRemotePaneResolver.preferSpecificPath(liveDir, fallback: workingDir)
+                updateLiveWorkingDirectory(effectiveDir, for: currentItem.id)
                 focusedArtifactFilePath = nil
-                artifactsSheetTarget = ArtifactsSheetTarget(
+                pushedArtifactsSheetTarget = ArtifactsSheetTarget(
                     host: resolved,
-                    workingDirectory: workingDir,
-                    item: currentItem
+                    workingDirectory: effectiveDir,
+                    item: currentItem,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: currentItem)
                 )
             }
         }
-        let openArtifactFileAction: ((String) -> Void)? = host.map { resolved in
-            { path in
+        let openArtifactFileAction: ((String, String) -> Void)? = host.map { resolved in
+            { path, liveDir in
+                let effectiveDir = AgentRemotePaneResolver.preferSpecificPath(liveDir, fallback: workingDir)
+                updateLiveWorkingDirectory(effectiveDir, for: currentItem.id)
                 focusedArtifactFilePath = path
-                artifactsSheetTarget = ArtifactsSheetTarget(
+                pushedArtifactsSheetTarget = ArtifactsSheetTarget(
                     host: resolved,
-                    workingDirectory: workingDir,
-                    item: currentItem
+                    workingDirectory: effectiveDir,
+                    item: currentItem,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: currentItem)
+                        .union(AgentArtifactsHelper.extractBrainConversationIDs(from: path))
                 )
             }
         }
@@ -928,6 +975,12 @@ struct AgentsDashboardView: View {
             initialDraftPrompt: pendingDraftPromptForPush,
             onOpenArtifacts: openArtifactsAction,
             onOpenArtifactFile: openArtifactFileAction,
+            onWorkingDirectoryResolved: { liveDir in
+                updateLiveWorkingDirectory(liveDir, for: currentItem.id)
+            },
+            onBrainConversationIDsResolved: { ids in
+                updateLiveBrainConversationIDs(ids, for: currentItem.id)
+            },
             onOpenTerminal: {
                 openInboxItem(currentItem, forceNewTab: false)
             },
@@ -938,6 +991,23 @@ struct AgentsDashboardView: View {
                 Task { await rescanHost(id: currentItem.hostID) }
             }
         )
+        .sheet(item: $pushedArtifactsSheetTarget) { target in
+            AgentArtifactsView(
+                host: target.host,
+                workingDirectory: target.workingDirectory,
+                agentSlug: target.item?.agentSlug,
+                preferredBrainConversationIDs: target.preferredBrainConversationIDs.union(
+                    resolvedBrainConversationIDs(for: target.item ?? currentItem)
+                ),
+                isEmbeddedInspector: false,
+                focusFilePath: focusedArtifactFilePath,
+                targetAgentItemID: target.item?.id ?? currentItem.id
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            .tint(palette.accent)
+        }
     }
 
     private func handleLaunchSheetDismiss() {
@@ -1024,13 +1094,14 @@ struct AgentsDashboardView: View {
                     } else if let current = remoteControlItem,
                               let host = resolvedHost(for: current) {
                         AppHaptics.impact(.light)
-                        if artifactsSheetTarget != nil {
-                            artifactsSheetTarget = nil
+                        if pushedArtifactsSheetTarget != nil {
+                            pushedArtifactsSheetTarget = nil
                         } else {
-                            artifactsSheetTarget = ArtifactsSheetTarget(
+                            pushedArtifactsSheetTarget = ArtifactsSheetTarget(
                                 host: host,
                                 workingDirectory: resolvedWorkingDirectory(for: current),
-                                item: current
+                                item: current,
+                                preferredBrainConversationIDs: resolvedBrainConversationIDs(for: current)
                             )
                         }
                     }
@@ -1083,17 +1154,25 @@ struct AgentsDashboardView: View {
                         theme: theme,
                         embeddedInSplitView: true,
                         presentationStyle: .splitPane,
-                        onOpenArtifacts: host != nil ? {
+                        onOpenArtifacts: host != nil ? { liveDir in
+                            updateLiveWorkingDirectory(liveDir, for: selected.id)
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 showArtifactsInspector.toggle()
                             }
                         } : nil,
-                        onOpenArtifactFile: host != nil ? { path in
+                        onOpenArtifactFile: host != nil ? { path, liveDir in
+                            updateLiveWorkingDirectory(liveDir, for: selected.id)
                             focusedArtifactFilePath = path
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 showArtifactsInspector = true
                             }
                         } : nil,
+                        onWorkingDirectoryResolved: { liveDir in
+                            updateLiveWorkingDirectory(liveDir, for: selected.id)
+                        },
+                        onBrainConversationIDsResolved: { ids in
+                            updateLiveBrainConversationIDs(ids, for: selected.id)
+                        },
                         onOpenTerminal: {
                             openInboxItem(selected, forceNewTab: false)
                         },
@@ -1123,11 +1202,13 @@ struct AgentsDashboardView: View {
                 AgentArtifactsView(
                     host: host,
                     workingDirectory: workingDir,
+                    agentSlug: selected.agentSlug,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: selected),
                     isEmbeddedInspector: true,
                     focusFilePath: focusedArtifactFilePath,
                     targetAgentItemID: selected.id
                 )
-                .id("\(host.id.uuidString)::\(workingDir)")
+                .id("\(host.id.uuidString)::\(workingDir)::\(selected.agentSlug)")
                 .frame(minWidth: 340, idealWidth: 356, maxWidth: 370)
                 .frame(maxHeight: .infinity)
                 .background(inspectorSurface)
@@ -1808,7 +1889,8 @@ struct AgentsDashboardView: View {
             artifactsSheetTarget = ArtifactsSheetTarget(
                 host: host,
                 workingDirectory: resolvedWorkingDirectory(for: item),
-                item: item
+                item: item,
+                preferredBrainConversationIDs: resolvedBrainConversationIDs(for: item)
             )
         }
     }
@@ -2013,12 +2095,21 @@ struct AgentsDashboardView: View {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showArtifactsInspector.toggle()
                 }
-            } else if let current = remoteControlItem ?? allInboxItems.first,
+            } else if let current = remoteControlItem,
+                      let host = resolvedHost(for: current) {
+                pushedArtifactsSheetTarget = ArtifactsSheetTarget(
+                    host: host,
+                    workingDirectory: resolvedWorkingDirectory(for: current),
+                    item: current,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: current)
+                )
+            } else if let current = allInboxItems.first,
                       let host = resolvedHost(for: current) {
                 artifactsSheetTarget = ArtifactsSheetTarget(
                     host: host,
                     workingDirectory: resolvedWorkingDirectory(for: current),
-                    item: current
+                    item: current,
+                    preferredBrainConversationIDs: resolvedBrainConversationIDs(for: current)
                 )
             }
         case .refreshAllHosts:

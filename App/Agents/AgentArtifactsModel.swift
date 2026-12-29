@@ -32,21 +32,73 @@ enum AgentArtifactTab: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// A discovered Markdown plan or documentation file inside an agent's working directory.
+/// Origin of a discovered artifact document or file.
+enum ArtifactDocumentSource: String, Sendable, Equatable, Hashable {
+    case workspace
+    case antigravityBrain
+    case claudePlans
+}
+
+/// Option displayed in the `+ New Plan / Doc` menu in Artifacts → Plans.
+struct ArtifactNewDocOption: Identifiable, Sendable, Equatable, Hashable {
+    var id: String { filename }
+    let filename: String
+    let title: String
+    let symbolName: String
+}
+
+/// A discovered Markdown plan, external agent artifact, or documentation file.
 struct ArtifactPlanDocument: Identifiable, Sendable, Equatable, Hashable {
-    var id: String { relativePath }
+    var id: String { externalAbsolutePath ?? relativePath }
     let relativePath: String
     let fileName: String
     let priorityRank: Int
     let modifiedEpoch: Int
     let sizeBytes: Int
+    var source: ArtifactDocumentSource
+    var externalAbsolutePath: String?
+    var isCurrentSession: Bool
+
+    init(
+        relativePath: String,
+        fileName: String,
+        priorityRank: Int,
+        modifiedEpoch: Int,
+        sizeBytes: Int,
+        source: ArtifactDocumentSource = .workspace,
+        externalAbsolutePath: String? = nil,
+        isCurrentSession: Bool = false
+    ) {
+        self.relativePath = relativePath
+        self.fileName = fileName
+        self.priorityRank = priorityRank
+        self.modifiedEpoch = modifiedEpoch
+        self.sizeBytes = sizeBytes
+        self.source = source
+        self.externalAbsolutePath = externalAbsolutePath
+        self.isCurrentSession = isCurrentSession
+    }
+
+    /// Path passed to `readFileCommand` / `writeFileBase64Command`.
+    var accessPath: String {
+        externalAbsolutePath ?? relativePath
+    }
+
+    var isExternalArtifact: Bool {
+        source != .workspace
+    }
 
     var isAgentRulesFile: Bool {
-        AgentArtifactsHelper.isAgentRulesFileName(fileName)
+        source == .workspace && AgentArtifactsHelper.isAgentRulesFileName(fileName)
     }
 
     var isKeyPlan: Bool {
-        priorityRank >= 0 && priorityRank <= 4
+        guard source == .workspace else { return false }
+        return (priorityRank >= 0 && priorityRank <= 3) || fileName.lowercased() == "readme.md"
+    }
+
+    var displaySubtitle: String {
+        AgentArtifactsHelper.displaySubtitle(forPath: accessPath, source: source)
     }
 
     var formattedSize: String {
@@ -54,25 +106,61 @@ struct ArtifactPlanDocument: Identifiable, Sendable, Equatable, Hashable {
     }
 
     var isImage: Bool {
-        AgentArtifactsHelper.isImagePath(relativePath)
+        AgentArtifactsHelper.isImagePath(accessPath)
     }
 }
 
-/// A recently modified or git-changed file inside an agent's working directory.
+/// A recently modified workspace file or external agent image artifact.
 struct ArtifactModifiedFile: Identifiable, Sendable, Equatable, Hashable {
-    var id: String { relativePath }
+    var id: String { externalAbsolutePath ?? relativePath }
     let relativePath: String
     let fileName: String
     let sizeBytes: Int
     let gitStatusBadge: String?
     let modifiedEpoch: Int
+    var source: ArtifactDocumentSource
+    var externalAbsolutePath: String?
+    var isCurrentSession: Bool
+
+    init(
+        relativePath: String,
+        fileName: String,
+        sizeBytes: Int,
+        gitStatusBadge: String?,
+        modifiedEpoch: Int,
+        source: ArtifactDocumentSource = .workspace,
+        externalAbsolutePath: String? = nil,
+        isCurrentSession: Bool = false
+    ) {
+        self.relativePath = relativePath
+        self.fileName = fileName
+        self.sizeBytes = sizeBytes
+        self.gitStatusBadge = gitStatusBadge
+        self.modifiedEpoch = modifiedEpoch
+        self.source = source
+        self.externalAbsolutePath = externalAbsolutePath
+        self.isCurrentSession = isCurrentSession
+    }
+
+    /// Path passed to `readFileCommand` / `readImageBase64Command`.
+    var accessPath: String {
+        externalAbsolutePath ?? relativePath
+    }
+
+    var isExternalArtifact: Bool {
+        source != .workspace
+    }
+
+    var displaySubtitle: String {
+        AgentArtifactsHelper.displaySubtitle(forPath: accessPath, source: source)
+    }
 
     var formattedSize: String {
         AgentArtifactsHelper.formatByteCount(sizeBytes)
     }
 
     var isImage: Bool {
-        AgentArtifactsHelper.isImagePath(relativePath)
+        AgentArtifactsHelper.isImagePath(accessPath)
     }
 }
 
@@ -131,8 +219,28 @@ enum AgentArtifactsHelper {
     private static let filesStatusEnd = "AMBER_FILES_GIT_END"
     private static let filesFindBegin = "AMBER_FILES_FIND_BEGIN"
     private static let filesFindEnd = "AMBER_FILES_FIND_END"
+    private static let filesBrainBegin = "AMBER_FILES_BRAIN_BEGIN"
+    private static let filesBrainEnd = "AMBER_FILES_BRAIN_END"
+    private static let brainArtifactPrefix = "BRAIN|"
+    private static let claudePlanPrefix = "CLAUDE_PLAN|"
     private static let gitDirPrefix = "TERMAPP_GIT_DIR:"
     private static let gitCommonDirPrefix = "TERMAPP_GIT_COMMON_DIR:"
+
+    /// Allowed home-relative external artifact prefixes (Antigravity brain & Claude Code plans).
+    static let allowedExternalArtifactPrefixes: [String] = [
+        "~/.gemini/antigravity-cli/brain/",
+        "~/.gemini/antigravity/brain/",
+        "~/.claude/plans/",
+    ]
+
+    /// Internal Antigravity / plan subdirectories that must never be surfaced or read.
+    static let blockedExternalPathSegments: Set<String> = [
+        ".system_generated",
+        ".user_uploaded",
+        "scratch",
+        ".resolved",
+        "tempmediastorage",
+    ]
 
     /// Excluded directory segments never traversed or surfaced in Plans or Files.
     static let excludedDirectorySegments: Set<String> = [
@@ -140,6 +248,7 @@ enum AgentArtifactsHelper {
         ".git",
         ".build",
         ".deriveddata",
+        "deriveddata",
         "pods",
         ".next",
         ".nuxt",
@@ -148,6 +257,22 @@ enum AgentArtifactsHelper {
         "__pycache__",
         ".venv",
         "venv",
+        ".trash",
+        "caches",
+    ]
+
+    /// macOS / home-directory heavy folders pruned during `find` scans to avoid timeouts when cwd is `~`.
+    private static let macOSHomePruneNames: [String] = [
+        "Library",
+        "Applications",
+        "Movies",
+        "Music",
+        "Pictures",
+        "Public",
+        "Downloads",
+        ".Trash",
+        "DerivedData",
+        "Caches",
     ]
 
     /// Dev server ports prioritized in Preview (extends `ListeningPortsHelper.commonDevPorts` with Vite preview 4173).
@@ -168,6 +293,369 @@ enum AgentArtifactsHelper {
     static func isAgentRulesFileName(_ fileName: String) -> Bool {
         let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return agentRulesFileNames.contains(trimmed)
+    }
+
+    /// Returns `true` when `workingDirectory` points at a user's home directory (`~`, `$HOME`, `/Users/<name>`, `/home/<name>`).
+    static func isHomeDirectoryPath(_ workingDirectory: String) -> Bool {
+        let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "~" || trimmed == "~/" || trimmed == "$HOME" || trimmed == "$HOME/" {
+            return true
+        }
+        var normalized = trimmed
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        let components = normalized.split(separator: "/")
+        if components.count == 2 && (components[0] == "Users" || components[0] == "home") {
+            return true
+        }
+        return false
+    }
+
+    /// Validates that `path` is a safe external artifact path rooted strictly under
+    /// `~/.gemini/antigravity-cli/brain/`, `~/.gemini/antigravity/brain/`, or `~/.claude/plans/`,
+    /// rejecting traversal (`..`), NUL/newlines, shell metacharacters, and internal folders
+    /// (`.system_generated`, `.user_uploaded`, `scratch`, `.resolved`).
+    static func isAllowedExternalArtifactPath(_ path: String) -> Bool {
+        guard !path.isEmpty,
+              !path.contains("\0"),
+              !path.contains("\r"),
+              !path.contains("\n")
+        else {
+            return false
+        }
+        guard path == path.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+
+        guard let matchedPrefix = allowedExternalArtifactPrefixes.first(where: { path.hasPrefix($0) }) else {
+            return false
+        }
+
+        let remainder = String(path.dropFirst(matchedPrefix.count))
+        guard !remainder.isEmpty,
+              !remainder.hasPrefix("/"),
+              !remainder.hasSuffix("/")
+        else {
+            return false
+        }
+
+        for scalar in remainder.unicodeScalars {
+            let value = scalar.value
+            let isAllowed =
+                (value >= 0x30 && value <= 0x39) // 0-9
+                || (value >= 0x41 && value <= 0x5A) // A-Z
+                || (value >= 0x61 && value <= 0x7A) // a-z
+                || value == 0x2E // .
+                || value == 0x5F // _
+                || value == 0x2D // -
+                || value == 0x2F // /
+                || value == 0x20 // space
+            if !isAllowed {
+                return false
+            }
+        }
+
+        let components = remainder.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty else { return false }
+
+        for rawComponent in components {
+            let component = String(rawComponent)
+            guard !component.isEmpty, component != ".", component != ".." else {
+                return false
+            }
+            let lower = component.lowercased()
+            if blockedExternalPathSegments.contains(lower) {
+                return false
+            }
+            if lower.hasPrefix(".") || lower.contains(".resolved") {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Infers the `ArtifactDocumentSource` for an allowed external artifact path.
+    static func externalSource(for path: String) -> ArtifactDocumentSource? {
+        guard isAllowedExternalArtifactPath(path) else { return nil }
+        if path.hasPrefix("~/.claude/plans/") {
+            return .claudePlans
+        }
+        return .antigravityBrain
+    }
+
+    /// Extracts the conversation directory ID from a canonical `~/.gemini/antigravity(?:-cli)?/brain/<id>/<file>` path.
+    static func brainConversationID(for externalPath: String) -> String? {
+        for prefix in ["~/.gemini/antigravity-cli/brain/", "~/.gemini/antigravity/brain/"] {
+            if externalPath.hasPrefix(prefix) {
+                let remainder = String(externalPath.dropFirst(prefix.count))
+                let parts = remainder.split(separator: "/")
+                if parts.count >= 2 {
+                    return String(parts[0])
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Canonicalizes an external Antigravity brain or Claude plan path from `~/...`, `$HOME/...`,
+    /// `/Users/<user>/...`, `/home/<user>/...`, or `/root/...` into its `~/...` form when valid.
+    static func canonicalizeExternalArtifactPath(_ rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let externalSuffixes = [
+            ".gemini/antigravity-cli/brain/",
+            ".gemini/antigravity/brain/",
+            ".claude/plans/",
+        ]
+
+        let candidateSuffix: String?
+        if trimmed.hasPrefix("~/") {
+            let afterTilde = String(trimmed.dropFirst(2))
+            candidateSuffix = externalSuffixes.contains(where: { afterTilde.hasPrefix($0) }) ? afterTilde : nil
+        } else if trimmed.hasPrefix("$HOME/") {
+            let afterHome = String(trimmed.dropFirst("$HOME/".count))
+            candidateSuffix = externalSuffixes.contains(where: { afterHome.hasPrefix($0) }) ? afterHome : nil
+        } else if trimmed.hasPrefix("/Users/") || trimmed.hasPrefix("/home/") {
+            let parts = trimmed.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: true)
+            if parts.count == 3 {
+                let rest = String(parts[2])
+                candidateSuffix = externalSuffixes.contains(where: { rest.hasPrefix($0) }) ? rest : nil
+            } else {
+                candidateSuffix = nil
+            }
+        } else if trimmed.hasPrefix("/root/") {
+            let afterRoot = String(trimmed.dropFirst("/root/".count))
+            candidateSuffix = externalSuffixes.contains(where: { afterRoot.hasPrefix($0) }) ? afterRoot : nil
+        } else {
+            candidateSuffix = nil
+        }
+
+        guard let suffix = candidateSuffix else { return nil }
+        let canonical = "~/\(suffix)"
+        return isAllowedExternalArtifactPath(canonical) ? canonical : nil
+    }
+
+    /// Extracts Antigravity brain conversation UUIDs referenced anywhere in `transcript`,
+    /// resilient to terminal linewraps and stray whitespace around slashes or inside UUIDs.
+    static func extractBrainConversationIDs(from transcript: String) -> Set<String> {
+        guard !transcript.isEmpty else { return [] }
+        let normalized = transcript
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        // Build a linewrap-collapsed variant so paths wrapped across terminal columns (e.g.
+        // `~/.gemini/antigravity-\ncli/brain/31735e9d-...\n.../report.md`) match cleanly.
+        let collapsed: String
+        if let wrapRegex = try? NSRegularExpression(pattern: #"\n[ \t]*"#) {
+            let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+            collapsed = wrapRegex.stringByReplacingMatches(in: normalized, range: range, withTemplate: "")
+        } else {
+            collapsed = normalized
+        }
+
+        let pattern = #"\.gemini\s*/\s*antigravity(?:\s*-\s*cli)?\s*/\s*brain\s*/\s*([0-9a-fA-F][0-9a-fA-F\s-]{7,80}?)\s*/"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+
+        var ids: Set<String> = []
+        for candidateText in [normalized, collapsed] {
+            let range = NSRange(candidateText.startIndex..<candidateText.endIndex, in: candidateText)
+            for match in regex.matches(in: candidateText, range: range) {
+                guard match.numberOfRanges >= 2,
+                      let swiftRange = Range(match.range(at: 1), in: candidateText)
+                else {
+                    continue
+                }
+                let rawID = String(candidateText[swiftRange])
+                let compact = rawID.filter { !$0.isWhitespace }
+                guard isSafeBrainConversationID(compact) else { continue }
+                ids.insert(compact)
+            }
+        }
+        return ids
+    }
+
+    /// Validates a brain conversation directory ID before interpolating it into shell commands.
+    static func isSafeBrainConversationID(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == id,
+              trimmed.count >= 8,
+              trimmed.count <= 64,
+              !trimmed.hasPrefix("-"),
+              !trimmed.hasSuffix("-")
+        else {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        guard !blockedExternalPathSegments.contains(lower) else { return false }
+        var hasHexDigit = false
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let isDigit = (v >= 0x30 && v <= 0x39)
+            let isHexLetter = (v >= 0x41 && v <= 0x46) || (v >= 0x61 && v <= 0x66)
+            let isHyphen = (v == 0x2D)
+            if isDigit || isHexLetter {
+                hasHexDigit = true
+            } else if !isHyphen {
+                return false
+            }
+        }
+        return hasHexDigit
+    }
+
+    /// Returns `true` when `AgentArtifactsView` should automatically switch from an empty `Diffs` tab
+    /// to `Plans` right after initial discovery finishes.
+    static func shouldAutoSelectPlansTab(
+        initialTab: AgentArtifactTab,
+        currentTab: AgentArtifactTab,
+        userDidSelectTab: Bool,
+        focusFilePath: String?,
+        gitSnapshot: GitRepoSnapshot?,
+        plans: [ArtifactPlanDocument]
+    ) -> Bool {
+        guard initialTab == .diffs,
+              currentTab == .diffs,
+              !userDidSelectTab,
+              (focusFilePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return false
+        }
+        let diffsEmpty = gitSnapshot?.files.isEmpty ?? true
+        return diffsEmpty && !plans.isEmpty
+    }
+
+    /// Formats a compact, readable subtitle for workspace and external artifact paths.
+    static func displaySubtitle(forPath path: String, source: ArtifactDocumentSource) -> String {
+        switch source {
+        case .workspace:
+            return path
+        case .antigravityBrain:
+            for prefix in ["~/.gemini/antigravity-cli/brain/", "~/.gemini/antigravity/brain/"] {
+                if path.hasPrefix(prefix) {
+                    let remainder = String(path.dropFirst(prefix.count))
+                    let parts = remainder.split(separator: "/")
+                    if parts.count >= 2 {
+                        let conv = String(parts[0])
+                        let shortConv = conv.count > 8 ? String(conv.prefix(8)) : conv
+                        return "Antigravity · \(shortConv)"
+                    }
+                    return "Antigravity"
+                }
+            }
+            return "Antigravity"
+        case .claudePlans:
+            return "~/.claude/plans"
+        }
+    }
+
+    /// Returns the default workspace rules filename appropriate for `agentSlug` (never defaulting blindly to `CLAUDE.md`).
+    static func defaultRulesFileName(for agentSlug: String?) -> String {
+        let normalized = (agentSlug ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if normalized.contains("agy") || normalized.contains("antigravity") || normalized.contains("gemini") {
+            return "GEMINI.md"
+        }
+        if normalized.contains("claude") {
+            return "CLAUDE.md"
+        }
+        return "AGENTS.md"
+    }
+
+    /// Ordered options for the `+ New Plan / Doc` menu, surfacing the active agent's native rules file first after `PLAN.md`.
+    static func newDocumentOptions(for agentSlug: String?) -> [ArtifactNewDocOption] {
+        let planOption = ArtifactNewDocOption(
+            filename: "PLAN.md",
+            title: "New Plan (PLAN.md)",
+            symbolName: "doc.richtext"
+        )
+        let agentsOption = ArtifactNewDocOption(
+            filename: "AGENTS.md",
+            title: "Agent Rules (AGENTS.md)",
+            symbolName: "doc.badge.gearshape"
+        )
+        let geminiOption = ArtifactNewDocOption(
+            filename: "GEMINI.md",
+            title: "Antigravity Rules (GEMINI.md)",
+            symbolName: "sparkles"
+        )
+        let claudeOption = ArtifactNewDocOption(
+            filename: "CLAUDE.md",
+            title: "Claude Rules (CLAUDE.md)",
+            symbolName: "terminal"
+        )
+
+        let normalized = (agentSlug ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if normalized.contains("agy") || normalized.contains("antigravity") || normalized.contains("gemini") {
+            return [planOption, geminiOption, agentsOption, claudeOption]
+        }
+        if normalized.contains("claude") {
+            return [planOption, claudeOption, agentsOption, geminiOption]
+        }
+        return [planOption, agentsOption, geminiOption, claudeOption]
+    }
+
+    /// Returns a clean starter Markdown template tailored to `filename`.
+    static func starterContent(for filename: String) -> String {
+        switch (filename as NSString).lastPathComponent.lowercased() {
+        case "plan.md":
+            return """
+            # Implementation Plan
+
+            ## Goal
+            - Describe the objective and expected outcome.
+
+            ## Steps
+            - [ ] Step 1
+            - [ ] Step 2
+
+            ## Verification
+            - List build and test commands to verify the changes.
+            """
+        case "gemini.md":
+            return """
+            # Antigravity / Gemini Instructions
+
+            ## Build & Test
+            - Add build, lint, and test commands here.
+
+            ## Architecture & Conventions
+            - Document key directories, patterns, and coding guidelines here.
+            """
+        case "agents.md":
+            return """
+            # Agent Instructions
+
+            ## Build & Test
+            - Add build, lint, and test commands here.
+
+            ## Architecture & Conventions
+            - Document key directories, patterns, and shared coding rules here.
+            """
+        case "claude.md":
+            return """
+            # Claude Project Instructions
+
+            ## Build & Test
+            - Add build, lint, and test commands here.
+
+            ## Architecture & Conventions
+            - Document key directories, patterns, and coding rules here.
+            """
+        default:
+            let title = ((filename as NSString).lastPathComponent as NSString).deletingPathExtension
+            let heading = title.isEmpty ? "Document" : title
+            return """
+            # \(heading)
+
+            - Add notes and implementation details here.
+            """
+        }
     }
 
     // MARK: - Formatting
@@ -463,25 +951,138 @@ enum AgentArtifactsHelper {
 
     // MARK: - Plans / Markdown Docs
 
-    /// Builds a POSIX-safe command to find Markdown plans, docs, and workspace rules files in `workingDirectory`.
-    static func discoverPlansCommand(in workingDirectory: String, limit: Int = 50) -> String {
+    /// Builds a POSIX-safe command to discover workspace Markdown plans/rules, Antigravity brain artifacts,
+    /// and Claude Code plans (`~/.claude/plans`) while pruning heavy macOS folders and capping depth on `~`.
+    static func discoverPlansCommand(
+        in workingDirectory: String,
+        limit: Int = 50,
+        preferredBrainConversationIDs: [String] = []
+    ) -> String {
         let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
         let cappedLimit = max(1, min(limit, 200))
-        let pruneExpr = "\\( -name node_modules -o -name .git -o -name .build -o -name Pods -o -name .next -o -name dist -o -name target -o -name __pycache__ -o -name .venv \\) -prune"
+        let maxDepth = isHomeDirectoryPath(workingDirectory) ? 2 : 4
+
+        let basePrunes = [
+            "node_modules", ".git", ".build", "Pods", ".next", "dist", "target", "__pycache__", ".venv",
+        ] + macOSHomePruneNames
+        let pruneClauses = basePrunes.map { "-name \($0)" }.joined(separator: " -o ")
+        let pruneExpr = "\\( \(pruneClauses) \\) -prune"
+
         let rootRulesExpr = "for _rf in CLAUDE.md AGENTS.md GEMINI.md .cursorrules; do [ -f \"$_rf\" ] && printf './%s\\n' \"$_rf\"; done"
-        let findExpr = "find . -maxdepth 4 \(pruneExpr) -o -type f \\( -iname '*.md' -o -iname '*.markdown' -o -name '.cursorrules' \\) -print 2>/dev/null | head -n \(cappedLimit)"
+        let findExpr = "find . -maxdepth \(maxDepth) \(pruneExpr) -o -type f \\( -iname '*.md' -o -iname '*.markdown' -o -name '.cursorrules' \\) -print 2>/dev/null | head -n \(cappedLimit)"
         let statLoop = "while IFS= read -r f; do [ -n \"$f\" ] || continue; _meta=$(stat -f '%m|%z' \"$f\" 2>/dev/null || stat -c '%Y|%s' \"$f\" 2>/dev/null || printf '0|0'); printf '%s|%s\\n' \"$_meta\" \"$f\"; done"
-        return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) 2>/dev/null || exit 0; { \(rootRulesExpr); \(findExpr); } | \(statLoop)"
+        let workspaceSection = "( cd -- \(dirExpr) 2>/dev/null || exit 0; { \(rootRulesExpr); \(findExpr); } | \(statLoop); )"
+
+        let sanitizedPreferred = sanitizePreferredBrainConversationIDs(preferredBrainConversationIDs)
+        let preferredBrainProbe: String
+        if sanitizedPreferred.isEmpty {
+            preferredBrainProbe = ""
+        } else {
+            let quotedIDs = sanitizedPreferred.map { TMuxSessionHelper.shellQuote($0) }.joined(separator: " ")
+            preferredBrainProbe = "for _pconv in \(quotedIDs); do [ -d \"$_bdir/$_pconv\" ] || continue; find \"$_bdir/$_pconv\" -maxdepth 1 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n \"$_f\" ] || continue; _bn=$(basename \"$_f\"); _meta=$(stat -f '%m|%z' \"$_f\" 2>/dev/null || stat -c '%Y|%s' \"$_f\" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s/%s\\n' \"$_meta\" \"$_brel\" \"$_pconv\" \"$_bn\"; done; done; "
+        }
+
+        let brainSection = """
+        for _brel in .gemini/antigravity-cli/brain .gemini/antigravity/brain; do _bdir="$HOME/$_brel"; [ -d "$_bdir" ] || continue; \(preferredBrainProbe)find "$_bdir" -mindepth 2 -maxdepth 2 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _rel="${_f#"$_bdir/"}"; case "$_rel" in .*|*/.*|tempmediaStorage/*|scratch/*|*.resolved*) continue;; esac; _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s\\n' "$_meta" "$_brel" "$_rel"; done | sort -t'|' -k2,2nr | head -n 30; done
+        """
+
+        let claudePlansSection = """
+        if [ -d "$HOME/.claude/plans" ]; then find "$HOME/.claude/plans" -maxdepth 1 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _bn=$(basename "$_f"); _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(claudePlanPrefix)%s|~/.claude/plans/%s\\n' "$_meta" "$_bn"; done | sort -t'|' -k2,2nr | head -n 20; fi
+        """
+
+        return "export PATH=\"\(standardPATH):$PATH\"; \(workspaceSection); \(brainSection); \(claudePlansSection)"
     }
 
-    /// Parses discovered Markdown & workspace rules paths (either `epoch|size|path` or plain `path` lines) and sorts by priority.
-    static func parseDiscoveredPlans(from output: String) -> [ArtifactPlanDocument] {
+    /// Parses discovered workspace plans/rules, Antigravity brain artifacts (`BRAIN|...`),
+    /// and Claude Code plans (`CLAUDE_PLAN|...`) and sorts by priority & recency.
+    static func parseDiscoveredPlans(
+        from output: String,
+        agentSlug: String? = nil,
+        preferredBrainConversationIDs: Set<String> = []
+    ) -> [ArtifactPlanDocument] {
         var seen: Set<String> = []
         var documents: [ArtifactPlanDocument] = []
+        let normalizedPreferred = Set(
+            preferredBrainConversationIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
 
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let trimmed = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+
+            if trimmed.hasPrefix(brainArtifactPrefix) {
+                let payload = String(trimmed.dropFirst(brainArtifactPrefix.count))
+                let (epoch, size, rawPath) = parseMetadataLine(payload)
+                let externalPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isAllowedExternalArtifactPath(externalPath),
+                      externalSource(for: externalPath) == .antigravityBrain
+                else {
+                    continue
+                }
+                let lower = externalPath.lowercased()
+                guard lower.hasSuffix(".md") || lower.hasSuffix(".markdown") else { continue }
+                guard seen.insert(externalPath).inserted else { continue }
+
+                let fileName = (externalPath as NSString).lastPathComponent
+                let convID = brainConversationID(for: externalPath)?.lowercased()
+                let isCurrentSession = convID.map { normalizedPreferred.contains($0) } ?? false
+                let rank = planPriorityRank(
+                    relativePath: externalPath,
+                    fileName: fileName,
+                    source: .antigravityBrain,
+                    agentSlug: agentSlug,
+                    isCurrentSession: isCurrentSession
+                )
+                documents.append(
+                    ArtifactPlanDocument(
+                        relativePath: externalPath,
+                        fileName: fileName,
+                        priorityRank: rank,
+                        modifiedEpoch: epoch,
+                        sizeBytes: size,
+                        source: .antigravityBrain,
+                        externalAbsolutePath: externalPath,
+                        isCurrentSession: isCurrentSession
+                    )
+                )
+                continue
+            }
+
+            if trimmed.hasPrefix(claudePlanPrefix) {
+                let payload = String(trimmed.dropFirst(claudePlanPrefix.count))
+                let (epoch, size, rawPath) = parseMetadataLine(payload)
+                let externalPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isAllowedExternalArtifactPath(externalPath),
+                      externalSource(for: externalPath) == .claudePlans
+                else {
+                    continue
+                }
+                let lower = externalPath.lowercased()
+                guard lower.hasSuffix(".md") || lower.hasSuffix(".markdown") else { continue }
+                guard seen.insert(externalPath).inserted else { continue }
+
+                let fileName = (externalPath as NSString).lastPathComponent
+                let rank = planPriorityRank(
+                    relativePath: externalPath,
+                    fileName: fileName,
+                    source: .claudePlans,
+                    agentSlug: agentSlug
+                )
+                documents.append(
+                    ArtifactPlanDocument(
+                        relativePath: externalPath,
+                        fileName: fileName,
+                        priorityRank: rank,
+                        modifiedEpoch: epoch,
+                        sizeBytes: size,
+                        source: .claudePlans,
+                        externalAbsolutePath: externalPath
+                    )
+                )
+                continue
+            }
 
             let (epoch, size, rawPath) = parseMetadataLine(trimmed)
             guard let normalized = normalizeRelativePath(rawPath) else { continue }
@@ -493,14 +1094,21 @@ enum AgentArtifactsHelper {
             guard !containsExcludedSegment(normalized) else { continue }
             guard seen.insert(normalized).inserted else { continue }
 
-            let rank = planPriorityRank(relativePath: normalized, fileName: fileName)
+            let rank = planPriorityRank(
+                relativePath: normalized,
+                fileName: fileName,
+                source: .workspace,
+                agentSlug: agentSlug
+            )
             documents.append(
                 ArtifactPlanDocument(
                     relativePath: normalized,
                     fileName: fileName,
                     priorityRank: rank,
                     modifiedEpoch: epoch,
-                    sizeBytes: size
+                    sizeBytes: size,
+                    source: .workspace,
+                    externalAbsolutePath: nil
                 )
             )
         }
@@ -521,17 +1129,32 @@ enum AgentArtifactsHelper {
         }
     }
 
-    /// Priority rank for Markdown plan/doc and workspace rules files (lower = higher priority).
-    static func planPriorityRank(relativePath: String, fileName: String) -> Int {
-        switch fileName.lowercased() {
-        case "claude.md":
-            return -4
-        case "agents.md":
-            return -3
-        case "gemini.md":
-            return -2
-        case ".cursorrules":
-            return -1
+    /// Priority rank for artifacts, Markdown plans, and workspace rules files (lower = higher priority).
+    ///
+    /// Order:
+    /// 0. Current session's Antigravity brain artifacts (`isCurrentSession == true`, sorted by `modifiedEpoch` descending)
+    /// 1. Other recent Antigravity brain artifacts & Claude Code plans (sorted by `modifiedEpoch` descending)
+    /// 2. Workspace key plan files (`task.md`, `implementation_plan.md`, `walkthrough.md`, `PLAN.md`)
+    /// 3. Workspace rules files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.cursorrules`, prioritizing `agentSlug`'s native rules)
+    /// 4. `README.md`, `docs/*.md`, and other Markdown files
+    static func planPriorityRank(
+        relativePath: String,
+        fileName: String,
+        source: ArtifactDocumentSource = .workspace,
+        agentSlug: String? = nil,
+        isCurrentSession: Bool = false
+    ) -> Int {
+        switch source {
+        case .antigravityBrain:
+            return isCurrentSession ? -20 : -10
+        case .claudePlans:
+            return -10
+        case .workspace:
+            break
+        }
+
+        let lowerName = fileName.lowercased()
+        switch lowerName {
         case "task.md":
             return 0
         case "implementation_plan.md":
@@ -540,42 +1163,82 @@ enum AgentArtifactsHelper {
             return 2
         case "plan.md":
             return 3
+        case "agents.md", "gemini.md", "claude.md", ".cursorrules":
+            return rulesFilePriorityRank(lowerFileName: lowerName, agentSlug: agentSlug)
         case "readme.md":
-            return 4
+            return 20
         default:
             let lowerPath = relativePath.lowercased()
             if lowerPath.hasPrefix("docs/") || lowerPath.contains("/docs/") {
-                return 5
+                return 21
             }
-            return 6
+            return 22
         }
     }
 
-    /// Builds a POSIX-safe SSH command to write UTF-8 `content` to `relativePath` via base64 decoding.
+    private static func rulesFilePriorityRank(lowerFileName: String, agentSlug: String?) -> Int {
+        let normalizedSlug = (agentSlug ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        let ordered: [String]
+        if normalizedSlug.contains("agy") || normalizedSlug.contains("antigravity") || normalizedSlug.contains("gemini") {
+            ordered = ["gemini.md", "agents.md", "claude.md", ".cursorrules"]
+        } else if normalizedSlug.contains("claude") {
+            ordered = ["claude.md", "agents.md", "gemini.md", ".cursorrules"]
+        } else {
+            ordered = ["agents.md", "gemini.md", "claude.md", ".cursorrules"]
+        }
+
+        if let index = ordered.firstIndex(of: lowerFileName) {
+            return 10 + index
+        }
+        return 14
+    }
+
+    /// Builds a POSIX-safe SSH command to write UTF-8 `content` to a workspace-relative path
+    /// or validated external artifact path (`~/.gemini/.../brain/...` or `~/.claude/plans/...`) via base64 decoding.
     ///
-    /// Rejects path traversal (`..`), absolute paths, NUL/newline bytes, and shell metacharacters outside safe filename characters.
+    /// Rejects path traversal (`..`), disallowed absolute paths, NUL/newline bytes, and shell metacharacters.
     static func writeFileBase64Command(
         workingDirectory: String,
         relativePath: String,
         content: String
     ) -> String? {
+        let encoded = Data(content.utf8).base64EncodedString()
+        if relativePath.hasPrefix("~") || relativePath.hasPrefix("$HOME") {
+            guard isAllowedExternalArtifactPath(relativePath) else { return nil }
+            let pathExpr = TMuxSessionHelper.shellPathExpression(for: relativePath)
+            return "export PATH=\"\(standardPATH):$PATH\"; printf %s '\(encoded)' | (base64 -d 2>/dev/null || base64 -D) > \(pathExpr)"
+        }
         guard isSafeWriteRelativePath(relativePath) else { return nil }
         let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
         let quotedPath = TMuxSessionHelper.shellQuote(relativePath)
-        let encoded = Data(content.utf8).base64EncodedString()
         return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && printf %s '\(encoded)' | (base64 -d 2>/dev/null || base64 -D) > \(quotedPath)"
     }
 
     /// Normalizes a deep-link file path by stripping trailing `:line` / `:line-line` / `:line:col` suffixes,
-    /// removing a leading `workingDirectory/` prefix when absolute, and trimming leading `./` segments.
+    /// canonicalizing home-based external artifact paths (`~/.gemini/...`, `/Users/<user>/.gemini/...`,
+    /// `/home/<user>/.claude/plans/...`), removing a leading `workingDirectory/` prefix when absolute,
+    /// and trimming leading `./` segments.
     static func normalizeFocusPath(_ rawPath: String, workingDirectory: String) -> String {
         var path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return "" }
+
+        if path.hasPrefix("file:///") {
+            path = String(path.dropFirst("file://".count))
+        }
 
         // Strip trailing line/column range suffix (e.g. ":8", ":30-38", ":42:10", ":42:10-45:2").
         if let regex = try? NSRegularExpression(pattern: #":\d+(?::\d+)?(?:-\d+(?::\d+)?)?$"#) {
             let range = NSRange(path.startIndex..<path.endIndex, in: path)
             path = regex.stringByReplacingMatches(in: path, range: range, withTemplate: "")
+        }
+
+        // Canonicalize external Antigravity brain / Claude plan paths BEFORE stripping workingDirectory
+        // so cwd == "~" or "/Users/<user>" never strips "~/" off external artifact paths.
+        if let canonicalExternal = canonicalizeExternalArtifactPath(path) {
+            return canonicalExternal
         }
 
         // Strip leading workingDirectory/ prefix if present.
@@ -600,16 +1263,21 @@ enum AgentArtifactsHelper {
         return path
     }
 
-    /// Builds a POSIX-safe command to read a relative file inside `workingDirectory` (bounded by `maxBytes`).
+    /// Builds a POSIX-safe command to read a relative file inside `workingDirectory` or a validated external artifact path.
     static func readFileCommand(
         in workingDirectory: String,
         relativePath: String,
         maxBytes: Int = 131_072
     ) -> String? {
+        let clampedBytes = max(1024, min(maxBytes, 524_288))
+        if relativePath.hasPrefix("~") || relativePath.hasPrefix("$HOME") {
+            guard isAllowedExternalArtifactPath(relativePath) else { return nil }
+            let pathExpr = TMuxSessionHelper.shellPathExpression(for: relativePath)
+            return "export PATH=\"\(standardPATH):$PATH\"; head -c \(clampedBytes) -- \(pathExpr)"
+        }
         guard GitDiffHelper.isSafeRelativePath(relativePath) else { return nil }
         let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
         let quotedPath = TMuxSessionHelper.shellQuote(relativePath)
-        let clampedBytes = max(1024, min(maxBytes, 524_288))
         return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && head -c \(clampedBytes) -- \(quotedPath)"
     }
 
@@ -622,44 +1290,88 @@ enum AgentArtifactsHelper {
     }
 
     /// Builds a POSIX-safe command that checks an image file's byte size (`<= maxBytes`) and emits unwrapped base64.
+    /// Supports both safe workspace-relative paths and validated external Antigravity brain image paths.
     static func readImageBase64Command(
         workingDirectory: String,
         relativePath: String,
         maxBytes: Int = 5_242_880
     ) -> String? {
+        let limit = max(1, maxBytes)
+        if relativePath.hasPrefix("~") || relativePath.hasPrefix("$HOME") {
+            guard isAllowedExternalArtifactPath(relativePath) else { return nil }
+            let pathExpr = TMuxSessionHelper.shellPathExpression(for: relativePath)
+            let sizeCheck = "_size=$(stat -f '%z' -- \(pathExpr) 2>/dev/null || stat -c '%s' -- \(pathExpr) 2>/dev/null || wc -c < \(pathExpr) 2>/dev/null | tr -d ' '); [ -n \"$_size\" ] && [ \"$_size\" -le \(limit) ] || { printf 'Image exceeds %s byte preview limit\\n' \(limit) >&2; exit 2; }"
+            return "export PATH=\"\(standardPATH):$PATH\"; \(sizeCheck) && base64 < \(pathExpr) | tr -d '\\r\\n'"
+        }
         guard GitDiffHelper.isSafeRelativePath(relativePath) else { return nil }
         let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
         let quotedPath = TMuxSessionHelper.shellQuote(relativePath)
-        let limit = max(1, maxBytes)
         let sizeCheck = "_size=$(stat -f '%z' -- \(quotedPath) 2>/dev/null || stat -c '%s' -- \(quotedPath) 2>/dev/null || wc -c < \(quotedPath) 2>/dev/null | tr -d ' '); [ -n \"$_size\" ] && [ \"$_size\" -le \(limit) ] || { printf 'Image exceeds %s byte preview limit\\n' \(limit) >&2; exit 2; }"
         return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && \(sizeCheck) && base64 < \(quotedPath) | tr -d '\\r\\n'"
     }
 
     // MARK: - Recently Modified Files
 
-    /// Builds a POSIX-safe command combining `git status --porcelain` and recent non-hidden files in `workingDirectory`.
-    static func listRecentFilesCommand(in workingDirectory: String, limit: Int = 30) -> String {
+    /// Builds a POSIX-safe command combining `git status --porcelain`, recent non-hidden workspace files
+    /// (pruning macOS home folders and capping depth on `~`), and recent Antigravity brain image artifacts.
+    static func listRecentFilesCommand(
+        in workingDirectory: String,
+        limit: Int = 30,
+        preferredBrainConversationIDs: [String] = []
+    ) -> String {
         let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
         let cappedLimit = max(1, min(limit, 100))
+        let maxDepth = isHomeDirectoryPath(workingDirectory) ? 2 : 4
+
         let gitSection = "printf '\(filesStatusBegin)\\n'; git -c core.quotepath=false status --porcelain=v1 2>/dev/null || true; printf '\(filesStatusEnd)\\n'"
-        let pruneExpr = "\\( -name '.*' ! -name '.' -o -name node_modules -o -name .git -o -name .build -o -name Pods -o -name dist -o -name target -o -name __pycache__ -o -name venv \\) -prune"
-        let findExpr = "find . -maxdepth 4 \(pruneExpr) -o -type f ! -name '.*' -print 2>/dev/null | head -n \(cappedLimit * 2)"
+        let basePrunes = [
+            "node_modules", ".git", ".build", "Pods", "dist", "target", "__pycache__", "venv",
+        ] + macOSHomePruneNames
+        let pruneClauses = ["-name '.*' ! -name '.'"] + basePrunes.map { "-name \($0)" }
+        let pruneExpr = "\\( \(pruneClauses.joined(separator: " -o ")) \\) -prune"
+        let findExpr = "find . -maxdepth \(maxDepth) \(pruneExpr) -o -type f ! -name '.*' -print 2>/dev/null | head -n \(cappedLimit * 2)"
         let statLoop = "while IFS= read -r f; do [ -n \"$f\" ] || continue; _meta=$(stat -f '%m|%z' \"$f\" 2>/dev/null || stat -c '%Y|%s' \"$f\" 2>/dev/null || printf '0|0'); printf '%s|%s\\n' \"$_meta\" \"$f\"; done"
         let findSection = "printf '\(filesFindBegin)\\n'; \(findExpr) | \(statLoop); printf '\(filesFindEnd)\\n'"
-        return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) 2>/dev/null || exit 0; \(gitSection); \(findSection)"
+        let workspaceSection = "( cd -- \(dirExpr) 2>/dev/null || exit 0; \(gitSection); \(findSection); )"
+
+        let sanitizedPreferred = sanitizePreferredBrainConversationIDs(preferredBrainConversationIDs)
+        let preferredBrainImagesProbe: String
+        if sanitizedPreferred.isEmpty {
+            preferredBrainImagesProbe = ""
+        } else {
+            let quotedIDs = sanitizedPreferred.map { TMuxSessionHelper.shellQuote($0) }.joined(separator: " ")
+            preferredBrainImagesProbe = "for _pconv in \(quotedIDs); do [ -d \"$_bdir/$_pconv\" ] || continue; find \"$_bdir/$_pconv\" -maxdepth 1 -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \\) ! -name '.*' -print 2>/dev/null | while IFS= read -r _f; do [ -n \"$_f\" ] || continue; _bn=$(basename \"$_f\"); _meta=$(stat -f '%m|%z' \"$_f\" 2>/dev/null || stat -c '%Y|%s' \"$_f\" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s/%s\\n' \"$_meta\" \"$_brel\" \"$_pconv\" \"$_bn\"; done; done; "
+        }
+
+        let brainImagesSection = """
+        printf '\(filesBrainBegin)\\n'; for _brel in .gemini/antigravity-cli/brain .gemini/antigravity/brain; do _bdir="$HOME/$_brel"; [ -d "$_bdir" ] || continue; \(preferredBrainImagesProbe)find "$_bdir" -mindepth 2 -maxdepth 2 -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \\) ! -name '.*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _rel="${_f#"$_bdir/"}"; case "$_rel" in .*|*/.*|tempmediaStorage/*|scratch/*|*.resolved*) continue;; esac; _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s\\n' "$_meta" "$_brel" "$_rel"; done | sort -t'|' -k2,2nr | head -n 30; done; printf '\(filesBrainEnd)\\n'
+        """
+
+        return "export PATH=\"\(standardPATH):$PATH\"; \(workspaceSection); \(brainImagesSection)"
     }
 
-    /// Parses combined git-status + recent-find output into deduplicated `ArtifactModifiedFile` entries.
-    static func parseRecentFiles(from output: String, limit: Int = 30) -> [ArtifactModifiedFile] {
+    /// Parses combined git-status + recent-find + Antigravity brain image output into deduplicated `ArtifactModifiedFile` entries.
+    static func parseRecentFiles(
+        from output: String,
+        limit: Int = 30,
+        preferredBrainConversationIDs: Set<String> = []
+    ) -> [ArtifactModifiedFile] {
+        let normalizedPreferred = Set(
+            preferredBrainConversationIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
         enum Section {
             case none
             case gitStatus
             case findFiles
+            case brainFiles
         }
 
         var section: Section = .none
         var gitLines: [String] = []
         var findLines: [String] = []
+        var brainLines: [String] = []
 
         for rawLine in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let line = String(rawLine)
@@ -676,15 +1388,31 @@ enum AgentArtifactsHelper {
             } else if trimmed == filesFindEnd {
                 section = .none
                 continue
+            } else if trimmed == filesBrainBegin {
+                section = .brainFiles
+                continue
+            } else if trimmed == filesBrainEnd {
+                section = .none
+                continue
             }
 
             switch section {
             case .gitStatus:
                 gitLines.append(line)
             case .findFiles:
-                findLines.append(line)
-            case .none:
+                if trimmed.hasPrefix(brainArtifactPrefix) {
+                    brainLines.append(line)
+                } else {
+                    findLines.append(line)
+                }
+            case .brainFiles:
                 if !trimmed.isEmpty {
+                    brainLines.append(line)
+                }
+            case .none:
+                if trimmed.hasPrefix(brainArtifactPrefix) {
+                    brainLines.append(line)
+                } else if !trimmed.isEmpty {
                     findLines.append(line)
                 }
             }
@@ -725,11 +1453,42 @@ enum AgentArtifactsHelper {
             )
         }
 
+        // Include validated recent Antigravity brain image artifacts.
+        for rawLine in brainLines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix(brainArtifactPrefix) else { continue }
+            let payload = String(trimmed.dropFirst(brainArtifactPrefix.count))
+            let (epoch, size, rawPath) = parseMetadataLine(payload)
+            let externalPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isAllowedExternalArtifactPath(externalPath),
+                  externalSource(for: externalPath) == .antigravityBrain,
+                  isImagePath(externalPath)
+            else {
+                continue
+            }
+            let fileName = (externalPath as NSString).lastPathComponent
+            let convID = brainConversationID(for: externalPath)?.lowercased()
+            let isCurrentSession = convID.map { normalizedPreferred.contains($0) } ?? false
+            byPath[externalPath] = ArtifactModifiedFile(
+                relativePath: externalPath,
+                fileName: fileName,
+                sizeBytes: size,
+                gitStatusBadge: nil,
+                modifiedEpoch: epoch,
+                source: .antigravityBrain,
+                externalAbsolutePath: externalPath,
+                isCurrentSession: isCurrentSession
+            )
+        }
+
         let sorted = byPath.values.sorted { lhs, rhs in
             let lhsHasGit = lhs.gitStatusBadge != nil
             let rhsHasGit = rhs.gitStatusBadge != nil
             if lhsHasGit != rhsHasGit {
                 return lhsHasGit && !rhsHasGit
+            }
+            if lhs.isCurrentSession != rhs.isCurrentSession {
+                return lhs.isCurrentSession && !rhs.isCurrentSession
             }
             if lhs.modifiedEpoch != rhs.modifiedEpoch {
                 return lhs.modifiedEpoch > rhs.modifiedEpoch
@@ -780,6 +1539,22 @@ enum AgentArtifactsHelper {
     }
 
     // MARK: - Private Helpers
+
+    private static func sanitizePreferredBrainConversationIDs(_ rawIDs: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in rawIDs {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isSafeBrainConversationID(trimmed) else { continue }
+            let key = trimmed.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            result.append(trimmed)
+            if result.count >= 10 {
+                break
+            }
+        }
+        return result
+    }
 
     private static func parseMetadataLine(_ line: String) -> (epoch: Int, size: Int, path: String) {
         let parts = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
@@ -865,6 +1640,8 @@ enum AgentArtifactsHelper {
 final class AgentArtifactsModel {
     var selectedTab: AgentArtifactTab = .diffs
     var workingDirectory: String
+    var agentSlug: String?
+    var preferredBrainConversationIDs: Set<String>
 
     // Diffs state
     var gitSnapshot: GitRepoSnapshot?
@@ -918,9 +1695,15 @@ final class AgentArtifactsModel {
     private var loadGeneration = 0
     private var knownDiffPaths: Set<String> = []
 
-    init(workingDirectory: String) {
+    init(
+        workingDirectory: String,
+        agentSlug: String? = nil,
+        preferredBrainConversationIDs: Set<String> = []
+    ) {
         let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         self.workingDirectory = trimmed.isEmpty ? "~" : trimmed
+        self.agentSlug = agentSlug
+        self.preferredBrainConversationIDs = preferredBrainConversationIDs
     }
 
     var isAnyLoading: Bool {
@@ -1046,11 +1829,18 @@ final class AgentArtifactsModel {
             }
         }
 
-        let command = AgentArtifactsHelper.discoverPlansCommand(in: workingDirectory)
+        let command = AgentArtifactsHelper.discoverPlansCommand(
+            in: workingDirectory,
+            preferredBrainConversationIDs: Array(preferredBrainConversationIDs).sorted()
+        )
         do {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(12))
             guard expectedGen == loadGeneration else { return }
-            plans = AgentArtifactsHelper.parseDiscoveredPlans(from: result.stdout)
+            plans = AgentArtifactsHelper.parseDiscoveredPlans(
+                from: result.stdout,
+                agentSlug: agentSlug,
+                preferredBrainConversationIDs: preferredBrainConversationIDs
+            )
         } catch {
             guard expectedGen == loadGeneration else { return }
             plansError = error.localizedDescription
@@ -1067,11 +1857,17 @@ final class AgentArtifactsModel {
             }
         }
 
-        let command = AgentArtifactsHelper.listRecentFilesCommand(in: workingDirectory)
+        let command = AgentArtifactsHelper.listRecentFilesCommand(
+            in: workingDirectory,
+            preferredBrainConversationIDs: Array(preferredBrainConversationIDs).sorted()
+        )
         do {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(12))
             guard expectedGen == loadGeneration else { return }
-            files = AgentArtifactsHelper.parseRecentFiles(from: result.stdout)
+            files = AgentArtifactsHelper.parseRecentFiles(
+                from: result.stdout,
+                preferredBrainConversationIDs: preferredBrainConversationIDs
+            )
         } catch {
             guard expectedGen == loadGeneration else { return }
             filesError = error.localizedDescription
@@ -1109,7 +1905,7 @@ final class AgentArtifactsModel {
 
         guard let command = AgentArtifactsHelper.readFileCommand(
             in: workingDirectory,
-            relativePath: plan.relativePath
+            relativePath: plan.accessPath
         ) else {
             planContentError = "Invalid file path."
             return
@@ -1118,6 +1914,11 @@ final class AgentArtifactsModel {
         do {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(12))
             guard selectedPlan?.id == plan.id else { return }
+            if result.exitCode != 0 && result.stdout.isEmpty {
+                let errOutput = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                planContentError = errOutput.isEmpty ? "Could not read file (exit \(result.exitCode))." : errOutput
+                return
+            }
             selectedPlanContent = result.stdout
         } catch {
             guard selectedPlan?.id == plan.id else { return }
@@ -1125,7 +1926,7 @@ final class AgentArtifactsModel {
         }
     }
 
-    /// Saves updated UTF-8 `content` for a plan or workspace rules file over SSH.
+    /// Saves updated UTF-8 `content` for a plan, external artifact, or workspace rules file over SSH.
     func savePlan(
         _ document: ArtifactPlanDocument,
         content: String,
@@ -1133,7 +1934,7 @@ final class AgentArtifactsModel {
     ) async -> Bool {
         guard let command = AgentArtifactsHelper.writeFileBase64Command(
             workingDirectory: workingDirectory,
-            relativePath: document.relativePath,
+            relativePath: document.accessPath,
             content: content
         ) else {
             savePlanError = "Invalid file path."
@@ -1166,27 +1967,22 @@ final class AgentArtifactsModel {
         }
     }
 
-    /// Creates a starter workspace rules file (default `CLAUDE.md`) in `workingDirectory` over SSH and selects it.
+    /// Creates a starter plan or agent rules document in `workingDirectory` over SSH and selects it.
+    /// When `filename` is omitted, chooses the active agent's native rules file (`GEMINI.md` for Antigravity,
+    /// `CLAUDE.md` for Claude, `AGENTS.md` for Codex/OpenCode/default).
     func createDefaultRulesFile(
-        filename: String = "CLAUDE.md",
+        filename: String? = nil,
         using target: AgentHostTarget
     ) async -> ArtifactPlanDocument? {
-        let starterContent = """
-        # Project Instructions
-
-        ## Build & Test
-        - Add build, lint, and test commands here.
-
-        ## Architecture & Conventions
-        - Document key directories, patterns, and coding rules here.
-        """
+        let resolvedFilename = filename ?? AgentArtifactsHelper.defaultRulesFileName(for: agentSlug)
+        let starterContent = AgentArtifactsHelper.starterContent(for: resolvedFilename)
 
         guard let command = AgentArtifactsHelper.writeFileBase64Command(
             workingDirectory: workingDirectory,
-            relativePath: filename,
+            relativePath: resolvedFilename,
             content: starterContent
         ) else {
-            savePlanError = "Invalid rules filename."
+            savePlanError = "Invalid document filename."
             return nil
         }
 
@@ -1201,16 +1997,21 @@ final class AgentArtifactsModel {
                 let stdOutput = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                 savePlanError = !errOutput.isEmpty
                     ? errOutput
-                    : (!stdOutput.isEmpty ? stdOutput : "Could not create \(filename) (exit \(result.exitCode)).")
+                    : (!stdOutput.isEmpty ? stdOutput : "Could not create \(resolvedFilename) (exit \(result.exitCode)).")
                 return nil
             }
 
             await loadPlans(using: target)
-            let createdDoc = plans.first(where: { $0.relativePath == filename })
+            let createdDoc = plans.first(where: { $0.relativePath == resolvedFilename })
                 ?? ArtifactPlanDocument(
-                    relativePath: filename,
-                    fileName: (filename as NSString).lastPathComponent,
-                    priorityRank: AgentArtifactsHelper.planPriorityRank(relativePath: filename, fileName: filename),
+                    relativePath: resolvedFilename,
+                    fileName: (resolvedFilename as NSString).lastPathComponent,
+                    priorityRank: AgentArtifactsHelper.planPriorityRank(
+                        relativePath: resolvedFilename,
+                        fileName: resolvedFilename,
+                        source: .workspace,
+                        agentSlug: agentSlug
+                    ),
                     modifiedEpoch: Int(Date().timeIntervalSince1970),
                     sizeBytes: starterContent.utf8.count
                 )
@@ -1240,7 +2041,7 @@ final class AgentArtifactsModel {
 
         guard let command = AgentArtifactsHelper.readFileCommand(
             in: workingDirectory,
-            relativePath: file.relativePath
+            relativePath: file.accessPath
         ) else {
             fileContentError = "Invalid file path."
             return
@@ -1249,6 +2050,11 @@ final class AgentArtifactsModel {
         do {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(12))
             guard selectedFile?.id == file.id else { return }
+            if result.exitCode != 0 && result.stdout.isEmpty {
+                let errOutput = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                fileContentError = errOutput.isEmpty ? "Could not read file (exit \(result.exitCode))." : errOutput
+                return
+            }
             selectedFileContent = result.stdout
         } catch {
             guard selectedFile?.id == file.id else { return }
@@ -1268,7 +2074,7 @@ final class AgentArtifactsModel {
 
         guard let command = AgentArtifactsHelper.readImageBase64Command(
             workingDirectory: workingDirectory,
-            relativePath: file.relativePath
+            relativePath: file.accessPath
         ) else {
             fileContentError = "Invalid image path."
             return nil

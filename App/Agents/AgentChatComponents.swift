@@ -469,7 +469,7 @@ enum AgentRichMarkdownStyler {
     )
 
     private static let filePathWithSlashRegex = try? NSRegularExpression(
-        pattern: #"(?<![A-Za-z0-9_:/.-])(?:~/|\.\.?/)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?(?![A-Za-z0-9_])"#
+        pattern: #"(?<![A-Za-z0-9_:/.~-])(?:~/|\.\.?/|/)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?(?![A-Za-z0-9_])"#
     )
 
     private static let standaloneFileRegex = try? NSRegularExpression(
@@ -529,7 +529,9 @@ enum AgentRichMarkdownStyler {
                     continue
                 }
 
-                if shouldJoinHyphenated(previous: prevTrimmedRight, next: continuation) {
+                if shouldJoinHyphenated(previous: prevTrimmedRight, next: continuation)
+                    || AgentTranscriptParser.shouldJoinWrappedPath(previous: prevTrimmedRight, next: continuation)
+                {
                     result[result.count - 1] = prevTrimmedRight + continuation
                 } else {
                     result[result.count - 1] = prevTrimmedRight + " " + continuation

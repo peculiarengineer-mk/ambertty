@@ -31,6 +31,8 @@ struct AgentArtifactsView: View {
 
     let host: Host
     let workingDirectory: String
+    var agentSlug: String? = nil
+    var preferredBrainConversationIDs: Set<String> = []
     var isEmbeddedInspector: Bool = false
     var initialTab: AgentArtifactTab = .diffs
     var focusFilePath: String? = nil
@@ -48,6 +50,8 @@ struct AgentArtifactsView: View {
     @State private var expandedDiffPaths: Set<String> = []
     @State private var focusedDiffScrollTarget: String?
     @State private var didInitialLoad = false
+    @State private var userDidSelectTab = false
+    @State private var pendingFocusFilePath: String?
     @State private var copiedBanner: String?
     @State private var copyResetTask: Task<Void, Never>?
 
@@ -88,6 +92,8 @@ struct AgentArtifactsView: View {
     init(
         host: Host,
         workingDirectory: String,
+        agentSlug: String? = nil,
+        preferredBrainConversationIDs: Set<String> = [],
         isEmbeddedInspector: Bool = false,
         initialTab: AgentArtifactTab = .diffs,
         focusFilePath: String? = nil,
@@ -97,13 +103,19 @@ struct AgentArtifactsView: View {
     ) {
         self.host = host
         self.workingDirectory = workingDirectory
+        self.agentSlug = agentSlug
+        self.preferredBrainConversationIDs = preferredBrainConversationIDs
         self.isEmbeddedInspector = isEmbeddedInspector
         self.initialTab = initialTab
         self.focusFilePath = focusFilePath
         self.targetAgentItemID = targetAgentItemID
         self.onSendDraftPrompt = onSendDraftPrompt
         self.onOpenPreviewURL = onOpenPreviewURL
-        let initialModel = AgentArtifactsModel(workingDirectory: workingDirectory)
+        let initialModel = AgentArtifactsModel(
+            workingDirectory: workingDirectory,
+            agentSlug: agentSlug,
+            preferredBrainConversationIDs: preferredBrainConversationIDs
+        )
         initialModel.selectedTab = initialTab
         _model = State(initialValue: initialModel)
     }
@@ -143,11 +155,15 @@ struct AgentArtifactsView: View {
                 sheetContainer
             }
         }
-        .task(id: "\(host.id.uuidString)::\(workingDirectory)") {
+        .task(id: "\(host.id.uuidString)::\(workingDirectory)::\(agentSlug ?? "")") {
             let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolved = trimmed.isEmpty ? "~" : trimmed
-            if model.workingDirectory != resolved || !didInitialLoad {
+            let needsReload = model.workingDirectory != resolved || model.agentSlug != agentSlug || !didInitialLoad
+            if needsReload {
                 model.workingDirectory = resolved
+                model.agentSlug = agentSlug
+                model.preferredBrainConversationIDs = preferredBrainConversationIDs
+                model.selectedTab = initialTab
                 model.selectedPlan = nil
                 model.selectedFile = nil
                 model.selectedFileImageData = nil
@@ -155,15 +171,41 @@ struct AgentArtifactsView: View {
                 isEditingPlan = false
                 planDraftContent = ""
                 showPlanSavedBadge = false
+                userDidSelectTab = false
                 didInitialLoad = true
                 await refreshAll()
-                if let focusFilePath {
-                    await applyFocusFilePath(focusFilePath)
+                if let targetPath = pendingFocusFilePath ?? focusFilePath {
+                    pendingFocusFilePath = nil
+                    await applyFocusFilePath(targetPath)
+                } else if AgentArtifactsHelper.shouldAutoSelectPlansTab(
+                    initialTab: initialTab,
+                    currentTab: model.selectedTab,
+                    userDidSelectTab: userDidSelectTab,
+                    focusFilePath: focusFilePath,
+                    gitSnapshot: model.gitSnapshot,
+                    plans: model.plans
+                ) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        model.selectedTab = .plans
+                    }
                 }
             }
         }
+        .onChange(of: preferredBrainConversationIDs) { _, newIDs in
+            guard model.preferredBrainConversationIDs != newIDs else { return }
+            model.preferredBrainConversationIDs = newIDs
+            guard didInitialLoad else { return }
+            Task {
+                await model.loadPlans(using: hostTarget)
+                await model.loadFiles(using: hostTarget)
+            }
+        }
         .onChange(of: focusFilePath) { _, newValue in
-            guard didInitialLoad, !model.isAnyLoading, let newValue else { return }
+            guard let newValue else { return }
+            guard didInitialLoad, !model.isAnyLoading else {
+                pendingFocusFilePath = newValue
+                return
+            }
             Task { await applyFocusFilePath(newValue) }
         }
         .onDisappear {
@@ -430,6 +472,7 @@ struct AgentArtifactsView: View {
 
                 Button {
                     AppHaptics.impact(.light)
+                    userDidSelectTab = true
                     withAnimation(.easeInOut(duration: 0.16)) {
                         model.selectedTab = tab
                     }
@@ -1607,39 +1650,27 @@ struct AgentArtifactsView: View {
                 }
             } else if model.plans.isEmpty {
                 ContentUnavailableView {
-                    Label("No Markdown Plans Found", systemImage: "doc.richtext")
+                    Label("No Plans or Artifacts Found", systemImage: "doc.richtext")
                 } description: {
-                    Text("Markdown files like CLAUDE.md, AGENTS.md, task.md, PLAN.md, or docs/*.md in \(model.workingDirectory) appear here.")
+                    Text("Agent artifacts, Claude plans, and Markdown files like PLAN.md, task.md, AGENTS.md, or docs/*.md in \(model.workingDirectory) appear here.")
                 } actions: {
-                    createClaudeRulesButton(prominent: true)
+                    newPlanDocMenu(prominent: true)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        if !model.hasAgentRulesFile {
-                            HStack(spacing: 8) {
-                                Image(systemName: "doc.badge.gearshape")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(p3.p3Phosphor)
+                        HStack(spacing: 8) {
+                            Text("\(model.plans.count) \(model.plans.count == 1 ? "document" : "documents")")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
 
-                                Text("No workspace rules file yet")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                            Spacer(minLength: 4)
 
-                                Spacer(minLength: 4)
-
-                                createClaudeRulesButton(prominent: false)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
-                                    .strokeBorder(p3.p3Phosphor.opacity(0.28), lineWidth: 0.75)
-                            )
+                            newPlanDocMenu(prominent: false)
                         }
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 2)
 
                         if let error = model.savePlanError {
                             Text(error)
@@ -1650,81 +1681,7 @@ struct AgentArtifactsView: View {
                         }
 
                         ForEach(model.plans) { plan in
-                            Button {
-                                AppHaptics.impact(.light)
-                                isEditingPlan = false
-                                showPlanSavedBadge = false
-                                Task { await model.openPlan(plan, using: hostTarget) }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    AgentBadgeImageView(
-                                        assetName: (!plan.isAgentRulesFile && plan.isKeyPlan) ? "ArtifactIconPlan" : nil,
-                                        fallbackSymbol: plan.isAgentRulesFile
-                                            ? "doc.badge.gearshape.fill"
-                                            : (plan.isKeyPlan ? "doc.richtext.fill" : "doc.text"),
-                                        tint: (plan.isAgentRulesFile || plan.isKeyPlan) ? p3.p3Phosphor : p3.mutedSlate,
-                                        size: ProSquircleIcon.Size.compact.rawValue,
-                                        isDark: palette.isDark
-                                    )
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(plan.fileName)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-
-                                            if plan.isAgentRulesFile {
-                                                Text("Rules")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundStyle(p3.p3Phosphor)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(palette.pillFill(for: p3.p3Phosphor), in: Capsule())
-                                            } else if plan.isKeyPlan {
-                                                Text("Plan")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundStyle(palette.accent)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(palette.pillFill(for: palette.accent), in: Capsule())
-                                            }
-                                        }
-
-                                        HStack(spacing: 6) {
-                                            Text(plan.relativePath)
-                                                .font(.system(.caption2, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-
-                                            if !plan.formattedSize.isEmpty {
-                                                Text("· \(plan.formattedSize)")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.tertiary)
-                                            }
-                                        }
-                                    }
-
-                                    Spacer(minLength: 4)
-
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
-                                        .strokeBorder(
-                                            plan.isAgentRulesFile ? p3.p3Phosphor.opacity(0.32) : palette.borderSubtle,
-                                            lineWidth: 0.75
-                                        )
-                                )
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                            planRowButton(plan)
                         }
                     }
                     .padding(12)
@@ -1736,16 +1693,169 @@ struct AgentArtifactsView: View {
         }
     }
 
-    private func createClaudeRulesButton(prominent: Bool) -> some View {
-        Button {
+    private func planRowButton(_ plan: ArtifactPlanDocument) -> some View {
+        let iconAssetName: String? = (plan.source == .workspace && !plan.isAgentRulesFile && plan.isKeyPlan)
+            ? "ArtifactIconPlan"
+            : nil
+        let iconSymbol: String = {
+            switch plan.source {
+            case .antigravityBrain:
+                return "sparkles"
+            case .claudePlans:
+                return "doc.richtext.fill"
+            case .workspace:
+                if plan.isAgentRulesFile {
+                    return "doc.badge.gearshape.fill"
+                }
+                return plan.isKeyPlan ? "doc.richtext.fill" : "doc.text"
+            }
+        }()
+        let iconTint: Color = {
+            switch plan.source {
+            case .antigravityBrain:
+                return plan.isCurrentSession ? p3.p31Mint : p3.lavenderKeyword
+            case .claudePlans:
+                return p3.p3Phosphor
+            case .workspace:
+                if plan.isKeyPlan {
+                    return palette.accent
+                }
+                return p3.mutedSlate
+            }
+        }()
+        let borderColor: Color = {
+            switch plan.source {
+            case .antigravityBrain:
+                return plan.isCurrentSession ? p3.p31Mint.opacity(0.42) : p3.lavenderKeyword.opacity(0.32)
+            case .claudePlans:
+                return p3.p3Phosphor.opacity(0.32)
+            case .workspace:
+                return palette.borderSubtle
+            }
+        }()
+
+        return Button {
             AppHaptics.impact(.light)
-            Task {
-                if let created = await model.createDefaultRulesFile(using: hostTarget) {
-                    AppHaptics.notify(.success)
-                    planDraftContent = model.selectedPlanContent ?? ""
-                    isEditingPlan = true
-                    showPlanSavedBadge = false
-                    _ = created
+            isEditingPlan = false
+            showPlanSavedBadge = false
+            Task { await model.openPlan(plan, using: hostTarget) }
+        } label: {
+            HStack(spacing: 10) {
+                AgentBadgeImageView(
+                    assetName: iconAssetName,
+                    fallbackSymbol: iconSymbol,
+                    tint: iconTint,
+                    size: ProSquircleIcon.Size.compact.rawValue,
+                    isDark: palette.isDark
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(plan.fileName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        planSourceBadge(for: plan)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(plan.displaySubtitle)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        if !plan.formattedSize.isEmpty {
+                            Text("· \(plan.formattedSize)")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: 0.75)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func planSourceBadge(for plan: ArtifactPlanDocument) -> some View {
+        switch plan.source {
+        case .antigravityBrain:
+            if plan.isCurrentSession {
+                Text("This Session")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(p3.p31Mint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(palette.pillFill(for: p3.p31Mint), in: Capsule())
+            } else {
+                Text("Artifact")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(p3.lavenderKeyword)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(palette.pillFill(for: p3.lavenderKeyword), in: Capsule())
+            }
+        case .claudePlans:
+            Text("Claude Plan")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(p3.p3Phosphor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(palette.pillFill(for: p3.p3Phosphor), in: Capsule())
+        case .workspace:
+            if plan.isAgentRulesFile {
+                Text("Rules")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(p3.calmMutedText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(palette.pillFill(for: p3.mutedSlate), in: Capsule())
+            } else if plan.isKeyPlan {
+                Text("Plan")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(palette.pillFill(for: palette.accent), in: Capsule())
+            }
+        }
+    }
+
+    private func newPlanDocMenu(prominent: Bool) -> some View {
+        let options = AgentArtifactsHelper.newDocumentOptions(for: model.agentSlug)
+        return Menu {
+            ForEach(options) { option in
+                Button {
+                    AppHaptics.impact(.light)
+                    Task {
+                        if let _ = await model.createDefaultRulesFile(
+                            filename: option.filename,
+                            using: hostTarget
+                        ) {
+                            AppHaptics.notify(.success)
+                            planDraftContent = model.selectedPlanContent ?? ""
+                            isEditingPlan = true
+                            showPlanSavedBadge = false
+                        }
+                    }
+                } label: {
+                    Label(option.title, systemImage: option.symbolName)
                 }
             }
         } label: {
@@ -1753,16 +1863,29 @@ struct AgentArtifactsView: View {
                 ProgressView()
                     .controlSize(.small)
             } else {
-                Label("+ Create CLAUDE.md", systemImage: "plus")
-                    .labelStyle(.titleOnly)
-                    .font(.caption.weight(.semibold))
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                        .font(.caption2.weight(.bold))
+                    Text("New Plan / Doc")
+                        .font(.caption.weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                }
+                .foregroundStyle(prominent ? palette.proBrandAmberButtonInk : p3.warmIvory)
+                .padding(.horizontal, prominent ? 12 : 9)
+                .padding(.vertical, prominent ? 7 : 4.5)
+                .background(
+                    prominent ? p3.p3Phosphor : cardSurface,
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(prominent ? .clear : palette.borderSubtle, lineWidth: 0.75)
+                )
             }
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(prominent ? .regular : .small)
-        .tint(p3.p3Phosphor)
         .disabled(model.isCreatingRulesFile)
-        .accessibilityLabel("Create CLAUDE.md")
+        .accessibilityLabel("Create new plan or document")
     }
 
     private func planDetailView(_ plan: ArtifactPlanDocument) -> some View {
@@ -1975,7 +2098,15 @@ struct AgentArtifactsView: View {
                                                 .foregroundStyle(.primary)
                                                 .lineLimit(1)
 
-                                            if file.isImage && file.gitStatusBadge != nil {
+                                            if file.source == .antigravityBrain {
+                                                let badgeTint = file.isCurrentSession ? p3.p31Mint : p3.lavenderKeyword
+                                                Text(file.isCurrentSession ? "This Session" : "Artifact")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundStyle(badgeTint)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(palette.pillFill(for: badgeTint), in: Capsule())
+                                            } else if file.isImage && file.gitStatusBadge != nil {
                                                 Image(systemName: "photo")
                                                     .font(.caption2.weight(.semibold))
                                                     .foregroundStyle(palette.accent)
@@ -1985,7 +2116,7 @@ struct AgentArtifactsView: View {
                                             }
                                         }
 
-                                        Text(file.relativePath)
+                                        Text(file.displaySubtitle)
                                             .font(.system(.caption2, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
@@ -2270,12 +2401,17 @@ struct AgentArtifactsView: View {
         if expandedDiffPaths.isEmpty, let firstPath = model.gitSnapshot?.diffs.first?.path {
             expandedDiffPaths.insert(firstPath)
         }
+        if let queuedPath = pendingFocusFilePath {
+            pendingFocusFilePath = nil
+            await applyFocusFilePath(queuedPath)
+        }
     }
 
     /// Deep-links to `rawPath` across Diffs (changed git files), Plans, or Files (synthesizing an entry if needed).
     private func applyFocusFilePath(_ rawPath: String) async {
         let normalized = AgentArtifactsHelper.normalizeFocusPath(rawPath, workingDirectory: model.workingDirectory)
         guard !normalized.isEmpty else { return }
+        userDidSelectTab = true
 
         if let matchingDiff = model.gitSnapshot?.diffs.first(where: { $0.path == normalized }) {
             withAnimation(.easeInOut(duration: 0.16)) {
@@ -2295,13 +2431,63 @@ struct AgentArtifactsView: View {
             return
         }
 
-        if let matchingPlan = model.plans.first(where: { $0.relativePath == normalized }) {
+        if let matchingPlan = model.plans.first(where: { $0.relativePath == normalized || $0.externalAbsolutePath == normalized }) {
             isEditingPlan = false
             showPlanSavedBadge = false
             withAnimation(.easeInOut(duration: 0.16)) {
                 model.selectedTab = .plans
             }
             await model.openPlan(matchingPlan, using: hostTarget)
+            return
+        }
+
+        if let externalSource = AgentArtifactsHelper.externalSource(for: normalized) {
+            let normalizedPreferred = Set(model.preferredBrainConversationIDs.map { $0.lowercased() })
+            let isCurrentSession = AgentArtifactsHelper.brainConversationID(for: normalized)
+                .map { normalizedPreferred.contains($0.lowercased()) } ?? false
+            let lower = normalized.lowercased()
+            if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") {
+                let fileName = (normalized as NSString).lastPathComponent
+                let doc = ArtifactPlanDocument(
+                    relativePath: normalized,
+                    fileName: fileName,
+                    priorityRank: AgentArtifactsHelper.planPriorityRank(
+                        relativePath: normalized,
+                        fileName: fileName,
+                        source: externalSource,
+                        agentSlug: model.agentSlug,
+                        isCurrentSession: isCurrentSession
+                    ),
+                    modifiedEpoch: 0,
+                    sizeBytes: 0,
+                    source: externalSource,
+                    externalAbsolutePath: normalized,
+                    isCurrentSession: isCurrentSession
+                )
+                isEditingPlan = false
+                showPlanSavedBadge = false
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    model.selectedTab = .plans
+                }
+                await model.openPlan(doc, using: hostTarget)
+                return
+            }
+
+            let targetFile = model.files.first(where: { $0.externalAbsolutePath == normalized || $0.relativePath == normalized })
+                ?? ArtifactModifiedFile(
+                    relativePath: normalized,
+                    fileName: (normalized as NSString).lastPathComponent,
+                    sizeBytes: 0,
+                    gitStatusBadge: nil,
+                    modifiedEpoch: 0,
+                    source: externalSource,
+                    externalAbsolutePath: normalized,
+                    isCurrentSession: isCurrentSession
+                )
+            withAnimation(.easeInOut(duration: 0.16)) {
+                model.selectedTab = .files
+            }
+            await model.openFile(targetFile, using: hostTarget)
             return
         }
 
