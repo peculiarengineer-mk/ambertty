@@ -671,6 +671,18 @@ enum AgentRichMarkdownStyler {
         var claimedRanges: [NSRange] = []
 
         for run in attributed.runs {
+            if enableFileLinks,
+               let existingLink = run.link,
+               existingLink.scheme?.lowercased() == "file" {
+                let rawFilePath = existingLink.path
+                if !rawFilePath.isEmpty,
+                   let fileURL = makeFileLinkURL(for: rawFilePath) {
+                    attributed[run.range].link = fileURL
+                    if let swiftRange = Range(run.range, in: plainString) {
+                        claimedRanges.append(NSRange(swiftRange, in: plainString))
+                    }
+                }
+            }
             if run.inlinePresentationIntent?.contains(.code) == true {
                 attributed[run.range].font = .system(.footnote, design: .monospaced).weight(.medium)
                 attributed[run.range].foregroundColor = codeForeground

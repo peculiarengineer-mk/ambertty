@@ -639,4 +639,219 @@ final class AgentArtifactsDiscoveryTests: XCTestCase {
             "Saved report to ~/.gemini/antigravity-cli/brain/31735e9d-914d-4bfa-9b57-1e57a9338c84/tractory_and_direction_comparison.md"
         )
     }
+
+    // MARK: - Project-Scoped Brain Discovery & Claude Plans Scoping
+
+    func testProjectScopedDiscoveryUsesSQLiteAndHistoryFallbackInsteadOfGlobalScan() {
+        let preferredID = "3e87d2b8-9bc3-42d3-9381-4a64bc41bb66"
+
+        let scopedPlans = AgentArtifactsHelper.discoverPlansCommand(
+            in: "~/projects/alpha-app",
+            preferredBrainConversationIDs: [preferredID],
+            agentSlug: "agy",
+            includeAllProjects: false
+        )
+        let allProjectsPlans = AgentArtifactsHelper.discoverPlansCommand(
+            in: "~/projects/alpha-app",
+            preferredBrainConversationIDs: [preferredID],
+            agentSlug: "agy",
+            includeAllProjects: true
+        )
+        let claudePlans = AgentArtifactsHelper.discoverPlansCommand(
+            in: "~/projects/alpha-app",
+            preferredBrainConversationIDs: [],
+            agentSlug: "claude",
+            includeAllProjects: false
+        )
+        let scopedFiles = AgentArtifactsHelper.listRecentFilesCommand(
+            in: "~/projects/alpha-app",
+            preferredBrainConversationIDs: [preferredID],
+            includeAllProjects: false
+        )
+        let allProjectsFiles = AgentArtifactsHelper.listRecentFilesCommand(
+            in: "~/projects/alpha-app",
+            preferredBrainConversationIDs: [preferredID],
+            includeAllProjects: true
+        )
+
+        // Default project-scoped mode queries conversation_summaries.db and history.jsonl
+        // and NEVER runs an unfiltered global -mindepth 2 -maxdepth 2 brain scan.
+        XCTAssertTrue(scopedPlans.contains("conversation_summaries.db"))
+        XCTAssertTrue(scopedPlans.contains("history.jsonl"))
+        XCTAssertTrue(scopedPlans.contains("'\(preferredID)'"))
+        XCTAssertFalse(scopedPlans.contains("-mindepth 2 -maxdepth 2"))
+        XCTAssertFalse(scopedPlans.contains("-readonly"))
+        // Antigravity project-scoped discovery omits ~/.claude/plans unless All Projects is toggled.
+        XCTAssertFalse(scopedPlans.contains(".claude/plans"))
+
+        // Claude sessions and All Projects mode include ~/.claude/plans.
+        XCTAssertTrue(claudePlans.contains(".claude/plans"))
+        XCTAssertTrue(allProjectsPlans.contains(".claude/plans"))
+        XCTAssertTrue(allProjectsPlans.contains("-mindepth 2 -maxdepth 2"))
+
+        // Files tab image discovery mirrors the same project-scoped vs All Projects behavior.
+        XCTAssertTrue(scopedFiles.contains("conversation_summaries.db"))
+        XCTAssertTrue(scopedFiles.contains("history.jsonl"))
+        XCTAssertFalse(scopedFiles.contains("-mindepth 2 -maxdepth 2"))
+        XCTAssertTrue(allProjectsFiles.contains("-mindepth 2 -maxdepth 2"))
+
+        // Model defaults to strictly project-scoped discovery.
+        let model = AgentArtifactsModel(workingDirectory: "~/projects/alpha-app", agentSlug: "agy")
+        XCTAssertFalse(model.includeAllProjectsBrainArtifacts)
+    }
+
+    // MARK: - Immediate Focus Tab Selection, Direct External Open & Suffix/Filename Matching
+
+    func testInitialTabAndDirectExternalOpenForBrainMarkdownDeepLink() {
+        let brainPath = "~/.gemini/antigravity-cli/brain/3e87d2b8-9bc3-42d3-9381-4a64bc41bb66/market_scope_and_mechanics_deep_dive.md"
+        let brainImagePath = "~/.gemini/antigravity-cli/brain/3e87d2b8-9bc3-42d3-9381-4a64bc41bb66/diagram.png"
+
+        XCTAssertEqual(
+            AgentArtifactsHelper.initialTab(
+                forFocusFilePath: brainPath,
+                workingDirectory: "~/projects/alpha-app"
+            ),
+            .plans
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.initialTab(
+                forFocusFilePath: "/Users/dev/.gemini/antigravity-cli/brain/3e87d2b8-9bc3-42d3-9381-4a64bc41bb66/market_scope_and_mechanics_deep_dive.md",
+                workingDirectory: "/Users/dev/projects/alpha-app"
+            ),
+            .plans
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.initialTab(
+                forFocusFilePath: "docs/architecture.md",
+                workingDirectory: "~/projects/alpha-app"
+            ),
+            .plans
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.initialTab(
+                forFocusFilePath: "GEMINI.md",
+                workingDirectory: "~/projects/alpha-app"
+            ),
+            .plans
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.initialTab(
+                forFocusFilePath: brainImagePath,
+                workingDirectory: "~/projects/alpha-app"
+            ),
+            .files
+        )
+        XCTAssertEqual(
+            AgentArtifactsHelper.initialTab(
+                forFocusFilePath: nil,
+                workingDirectory: "~/projects/alpha-app",
+                defaultTab: .diffs
+            ),
+            .diffs
+        )
+
+        // Direct external plan doc synthesizes cleanly before model.plans finishes loading.
+        let normalized = AgentArtifactsHelper.normalizeFocusPath(brainPath, workingDirectory: "~/projects/alpha-app")
+        let doc = AgentArtifactsHelper.directExternalPlanDocument(
+            forNormalizedPath: normalized,
+            agentSlug: "agy",
+            preferredBrainConversationIDs: ["3e87d2b8-9bc3-42d3-9381-4a64bc41bb66"]
+        )
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.source, .antigravityBrain)
+        XCTAssertEqual(doc?.fileName, "market_scope_and_mechanics_deep_dive.md")
+        XCTAssertEqual(doc?.externalAbsolutePath, brainPath)
+        XCTAssertEqual(doc?.accessPath, brainPath)
+        XCTAssertEqual(doc?.isCurrentSession, true)
+
+        let readCmd = AgentArtifactsHelper.readFileCommand(
+            in: "~/projects/alpha-app",
+            relativePath: doc?.accessPath ?? ""
+        )
+        XCTAssertNotNil(readCmd)
+        XCTAssertTrue(readCmd?.contains("market_scope_and_mechanics_deep_dive.md") == true)
+    }
+
+    func testMatchingPlanSupportsExactSuffixAndFilenameWithoutCrossConversationCollisions() {
+        let convA = "3e87d2b8-9bc3-42d3-9381-4a64bc41bb66"
+        let convB = "aaaaaaaa-1111-2222-3333-444444444444"
+        let planA = ArtifactPlanDocument(
+            relativePath: "~/.gemini/antigravity-cli/brain/\(convA)/market_scope_and_mechanics_deep_dive.md",
+            fileName: "market_scope_and_mechanics_deep_dive.md",
+            priorityRank: -20,
+            modifiedEpoch: 1700000200,
+            sizeBytes: 4200,
+            source: .antigravityBrain,
+            externalAbsolutePath: "~/.gemini/antigravity-cli/brain/\(convA)/market_scope_and_mechanics_deep_dive.md",
+            isCurrentSession: true
+        )
+        let planB = ArtifactPlanDocument(
+            relativePath: "~/.gemini/antigravity-cli/brain/\(convB)/task_board.md",
+            fileName: "task_board.md",
+            priorityRank: -10,
+            modifiedEpoch: 1700000300,
+            sizeBytes: 1800,
+            source: .antigravityBrain,
+            externalAbsolutePath: "~/.gemini/antigravity-cli/brain/\(convB)/task_board.md",
+            isCurrentSession: false
+        )
+        let workspaceDoc = ArtifactPlanDocument(
+            relativePath: "docs/spec/overview.md",
+            fileName: "overview.md",
+            priorityRank: 21,
+            modifiedEpoch: 1700000100,
+            sizeBytes: 900,
+            source: .workspace
+        )
+        let allPlans = [planA, planB, workspaceDoc]
+
+        // 1. Exact external match
+        XCTAssertEqual(
+            AgentArtifactsHelper.matchingPlan(forNormalizedPath: planA.accessPath, in: allPlans),
+            planA
+        )
+        // 2. Suffix match
+        XCTAssertEqual(
+            AgentArtifactsHelper.matchingPlan(forNormalizedPath: "spec/overview.md", in: allPlans),
+            workspaceDoc
+        )
+        // 3. Bare filename match (case-insensitive)
+        XCTAssertEqual(
+            AgentArtifactsHelper.matchingPlan(forNormalizedPath: "MARKET_SCOPE_AND_MECHANICS_DEEP_DIVE.MD", in: allPlans),
+            planA
+        )
+        // 4. Explicit external path to a DIFFERENT conversation must NOT falsely match convB's task_board.md
+        XCTAssertNil(
+            AgentArtifactsHelper.matchingPlan(
+                forNormalizedPath: "~/.gemini/antigravity-cli/brain/\(convA)/task_board.md",
+                in: allPlans
+            )
+        )
+    }
+
+    func testRichMarkdownStylerLinksMarkdownFileURLAndDeepDiveBrainPath() {
+        let brainPath = "~/.gemini/antigravity-cli/brain/3e87d2b8-9bc3-42d3-9381-4a64bc41bb66/market_scope_and_mechanics_deep_dive.md"
+        let styledBare = AgentRichMarkdownStyler.styledInlineMarkdown(
+            "Full write-up saved to \(brainPath)",
+            isDark: true,
+            enableFileLinks: true
+        )
+        let bareLinks = styledBare.runs.compactMap { run -> String? in
+            guard let url = run.link else { return nil }
+            return AgentRichMarkdownStyler.extractFilePath(from: url)
+        }
+        XCTAssertEqual(bareLinks, [brainPath])
+
+        let absPath = "/Users/dev/.gemini/antigravity-cli/brain/3e87d2b8-9bc3-42d3-9381-4a64bc41bb66/market_scope_and_mechanics_deep_dive.md"
+        let styledMarkdownLink = AgentRichMarkdownStyler.styledInlineMarkdown(
+            "See [market_scope_and_mechanics_deep_dive.md](file://\(absPath)) for details.",
+            isDark: true,
+            enableFileLinks: true
+        )
+        let mdLinks = styledMarkdownLink.runs.compactMap { run -> String? in
+            guard let url = run.link else { return nil }
+            return AgentRichMarkdownStyler.extractFilePath(from: url)
+        }
+        XCTAssertEqual(mdLinks, [absPath])
+    }
 }

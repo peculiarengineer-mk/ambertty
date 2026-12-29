@@ -36,6 +36,7 @@ struct AgentArtifactsView: View {
     var isEmbeddedInspector: Bool = false
     var initialTab: AgentArtifactTab = .diffs
     var focusFilePath: String? = nil
+    var focusRequestID: UUID? = nil
     var targetAgentItemID: String? = nil
     var onSendDraftPrompt: ((String) -> Void)? = nil
     var onOpenPreviewURL: ((URL) -> Void)? = nil
@@ -97,6 +98,7 @@ struct AgentArtifactsView: View {
         isEmbeddedInspector: Bool = false,
         initialTab: AgentArtifactTab = .diffs,
         focusFilePath: String? = nil,
+        focusRequestID: UUID? = nil,
         targetAgentItemID: String? = nil,
         onSendDraftPrompt: ((String) -> Void)? = nil,
         onOpenPreviewURL: ((URL) -> Void)? = nil
@@ -108,16 +110,24 @@ struct AgentArtifactsView: View {
         self.isEmbeddedInspector = isEmbeddedInspector
         self.initialTab = initialTab
         self.focusFilePath = focusFilePath
+        self.focusRequestID = focusRequestID
         self.targetAgentItemID = targetAgentItemID
         self.onSendDraftPrompt = onSendDraftPrompt
         self.onOpenPreviewURL = onOpenPreviewURL
+        let resolvedInitialTab = AgentArtifactsHelper.initialTab(
+            forFocusFilePath: focusFilePath,
+            workingDirectory: workingDirectory,
+            defaultTab: initialTab
+        )
+        let hasFocusPath = !(focusFilePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let initialModel = AgentArtifactsModel(
             workingDirectory: workingDirectory,
             agentSlug: agentSlug,
             preferredBrainConversationIDs: preferredBrainConversationIDs
         )
-        initialModel.selectedTab = initialTab
+        initialModel.selectedTab = resolvedInitialTab
         _model = State(initialValue: initialModel)
+        _userDidSelectTab = State(initialValue: hasFocusPath)
     }
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
@@ -160,10 +170,18 @@ struct AgentArtifactsView: View {
             let resolved = trimmed.isEmpty ? "~" : trimmed
             let needsReload = model.workingDirectory != resolved || model.agentSlug != agentSlug || !didInitialLoad
             if needsReload {
+                let targetPath = pendingFocusFilePath ?? focusFilePath
+                pendingFocusFilePath = nil
+                let hasFocus = !(targetPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
                 model.workingDirectory = resolved
                 model.agentSlug = agentSlug
                 model.preferredBrainConversationIDs = preferredBrainConversationIDs
-                model.selectedTab = initialTab
+                model.selectedTab = AgentArtifactsHelper.initialTab(
+                    forFocusFilePath: targetPath,
+                    workingDirectory: resolved,
+                    defaultTab: initialTab
+                )
                 model.selectedPlan = nil
                 model.selectedFile = nil
                 model.selectedFileImageData = nil
@@ -171,22 +189,35 @@ struct AgentArtifactsView: View {
                 isEditingPlan = false
                 planDraftContent = ""
                 showPlanSavedBadge = false
-                userDidSelectTab = false
+                userDidSelectTab = hasFocus
                 didInitialLoad = true
-                await refreshAll()
-                if let targetPath = pendingFocusFilePath ?? focusFilePath {
-                    pendingFocusFilePath = nil
-                    await applyFocusFilePath(targetPath)
-                } else if AgentArtifactsHelper.shouldAutoSelectPlansTab(
-                    initialTab: initialTab,
-                    currentTab: model.selectedTab,
-                    userDidSelectTab: userDidSelectTab,
-                    focusFilePath: focusFilePath,
-                    gitSnapshot: model.gitSnapshot,
-                    plans: model.plans
-                ) {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        model.selectedTab = .plans
+
+                if let targetPath, hasFocus {
+                    async let focusTask: Void = applyFocusFilePath(targetPath)
+                    async let refreshTask: Void = refreshAll()
+                    _ = await (focusTask, refreshTask)
+
+                    if (model.selectedPlan != nil && model.planContentError != nil)
+                        || (model.selectedFile != nil && model.fileContentError != nil)
+                    {
+                        await applyFocusFilePath(targetPath, allowDirectFallback: false)
+                    }
+                } else {
+                    await refreshAll()
+                    if let queuedPath = pendingFocusFilePath {
+                        pendingFocusFilePath = nil
+                        await applyFocusFilePath(queuedPath)
+                    } else if AgentArtifactsHelper.shouldAutoSelectPlansTab(
+                        initialTab: initialTab,
+                        currentTab: model.selectedTab,
+                        userDidSelectTab: userDidSelectTab,
+                        focusFilePath: focusFilePath,
+                        gitSnapshot: model.gitSnapshot,
+                        plans: model.plans
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            model.selectedTab = .plans
+                        }
                     }
                 }
             }
@@ -200,13 +231,24 @@ struct AgentArtifactsView: View {
                 await model.loadFiles(using: hostTarget)
             }
         }
-        .onChange(of: focusFilePath) { _, newValue in
-            guard let newValue else { return }
-            guard didInitialLoad, !model.isAnyLoading else {
-                pendingFocusFilePath = newValue
-                return
+        .onChange(of: focusRequestID) { _, _ in
+            guard let targetPath = focusFilePath,
+                  !targetPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if didInitialLoad {
+                Task { await applyFocusFilePath(targetPath) }
+            } else {
+                pendingFocusFilePath = targetPath
             }
-            Task { await applyFocusFilePath(newValue) }
+        }
+        .onChange(of: focusFilePath) { _, newValue in
+            guard focusRequestID == nil,
+                  let newValue,
+                  !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if didInitialLoad {
+                Task { await applyFocusFilePath(newValue) }
+            } else {
+                pendingFocusFilePath = newValue
+            }
         }
         .onDisappear {
             copyResetTask?.cancel()
@@ -1652,9 +1694,18 @@ struct AgentArtifactsView: View {
                 ContentUnavailableView {
                     Label("No Plans or Artifacts Found", systemImage: "doc.richtext")
                 } description: {
-                    Text("Agent artifacts, Claude plans, and Markdown files like PLAN.md, task.md, AGENTS.md, or docs/*.md in \(model.workingDirectory) appear here.")
+                    Text(
+                        model.includeAllProjectsBrainArtifacts || AgentArtifactsHelper.isHomeDirectoryPath(model.workingDirectory)
+                            ? "Agent artifacts, Claude plans, and Markdown files like PLAN.md, task.md, AGENTS.md, or docs/*.md in \(model.workingDirectory) appear here."
+                            : "No project-scoped artifacts or Markdown docs found in \(model.workingDirectory) yet."
+                    )
                 } actions: {
-                    newPlanDocMenu(prominent: true)
+                    HStack(spacing: 8) {
+                        if !AgentArtifactsHelper.isHomeDirectoryPath(model.workingDirectory) {
+                            projectArtifactsScopeChip
+                        }
+                        newPlanDocMenu(prominent: true)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1666,6 +1717,10 @@ struct AgentArtifactsView: View {
                                 .foregroundStyle(.secondary)
 
                             Spacer(minLength: 4)
+
+                            if !AgentArtifactsHelper.isHomeDirectoryPath(model.workingDirectory) {
+                                projectArtifactsScopeChip
+                            }
 
                             newPlanDocMenu(prominent: false)
                         }
@@ -1835,6 +1890,42 @@ struct AgentArtifactsView: View {
                     .background(palette.pillFill(for: palette.accent), in: Capsule())
             }
         }
+    }
+
+    private var projectArtifactsScopeChip: some View {
+        let showingAll = model.includeAllProjectsBrainArtifacts
+        return Button {
+            AppHaptics.impact(.light)
+            model.includeAllProjectsBrainArtifacts.toggle()
+            Task {
+                await model.loadPlans(using: hostTarget)
+                await model.loadFiles(using: hostTarget)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: showingAll ? "globe" : "folder")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(showingAll ? "All Projects" : "This Project")
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(showingAll ? p3.p3Phosphor : p3.calmMutedText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(
+                showingAll ? palette.pillFill(for: p3.p3Phosphor) : cardSurface,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        showingAll ? p3.p3Phosphor.opacity(0.45) : palette.borderSubtle,
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isLoadingPlans)
+        .accessibilityLabel(showingAll ? "Showing artifacts from all projects. Tap to scope to this project." : "Showing artifacts for this project only. Tap to show all projects.")
     }
 
     private func newPlanDocMenu(prominent: Bool) -> some View {
@@ -2407,13 +2498,61 @@ struct AgentArtifactsView: View {
         }
     }
 
-    /// Deep-links to `rawPath` across Diffs (changed git files), Plans, or Files (synthesizing an entry if needed).
-    private func applyFocusFilePath(_ rawPath: String) async {
+    /// Deep-links to `rawPath` across external artifacts, Diffs, Plans, or Files without waiting for full discovery.
+    private func applyFocusFilePath(_ rawPath: String, allowDirectFallback: Bool = true) async {
         let normalized = AgentArtifactsHelper.normalizeFocusPath(rawPath, workingDirectory: model.workingDirectory)
         guard !normalized.isEmpty else { return }
         userDidSelectTab = true
 
-        if let matchingDiff = model.gitSnapshot?.diffs.first(where: { $0.path == normalized }) {
+        // 1. Direct external artifact paths (~/.gemini/.../brain/..., ~/.claude/plans/...) open immediately.
+        if let externalSource = AgentArtifactsHelper.externalSource(for: normalized) {
+            let lower = normalized.lowercased()
+            if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") {
+                let matchedPlan = AgentArtifactsHelper.matchingPlan(forNormalizedPath: normalized, in: model.plans)
+                let doc = matchedPlan ?? (allowDirectFallback ? AgentArtifactsHelper.directExternalPlanDocument(
+                    forNormalizedPath: normalized,
+                    agentSlug: model.agentSlug,
+                    preferredBrainConversationIDs: model.preferredBrainConversationIDs
+                ) : nil)
+                if let doc {
+                    isEditingPlan = false
+                    showPlanSavedBadge = false
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        model.selectedTab = .plans
+                    }
+                    await model.openPlan(doc, using: hostTarget)
+                }
+                return
+            }
+
+            let normalizedPreferred = Set(model.preferredBrainConversationIDs.map { $0.lowercased() })
+            let isCurrentSession = AgentArtifactsHelper.brainConversationID(for: normalized)
+                .map { normalizedPreferred.contains($0.lowercased()) } ?? false
+            let targetFile = AgentArtifactsHelper.matchingFile(forNormalizedPath: normalized, in: model.files)
+                ?? (allowDirectFallback ? ArtifactModifiedFile(
+                    relativePath: normalized,
+                    fileName: (normalized as NSString).lastPathComponent,
+                    sizeBytes: 0,
+                    gitStatusBadge: nil,
+                    modifiedEpoch: 0,
+                    source: externalSource,
+                    externalAbsolutePath: normalized,
+                    isCurrentSession: isCurrentSession
+                ) : nil)
+            if let targetFile {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    model.selectedTab = .files
+                }
+                await model.openFile(targetFile, using: hostTarget)
+            }
+            return
+        }
+
+        // 2. Changed files in Git diffs (when diff snapshot is already populated).
+        let slashSuffix = "/\(normalized)"
+        if let matchingDiff = model.gitSnapshot?.diffs.first(where: {
+            $0.path == normalized || $0.path.hasSuffix(slashSuffix)
+        }) {
             withAnimation(.easeInOut(duration: 0.16)) {
                 model.selectedTab = .diffs
                 expandedDiffPaths.insert(matchingDiff.path)
@@ -2422,7 +2561,9 @@ struct AgentArtifactsView: View {
             return
         }
 
-        if let matchingChangedFile = model.gitSnapshot?.files.first(where: { $0.path == normalized }) {
+        if let matchingChangedFile = model.gitSnapshot?.files.first(where: {
+            $0.path == normalized || $0.path.hasSuffix(slashSuffix)
+        }) {
             withAnimation(.easeInOut(duration: 0.16)) {
                 model.selectedTab = .diffs
                 expandedDiffPaths.insert(matchingChangedFile.path)
@@ -2431,7 +2572,8 @@ struct AgentArtifactsView: View {
             return
         }
 
-        if let matchingPlan = model.plans.first(where: { $0.relativePath == normalized || $0.externalAbsolutePath == normalized }) {
+        // 3. Discovered plans (exact -> suffix -> filename match).
+        if let matchingPlan = AgentArtifactsHelper.matchingPlan(forNormalizedPath: normalized, in: model.plans) {
             isEditingPlan = false
             showPlanSavedBadge = false
             withAnimation(.easeInOut(duration: 0.16)) {
@@ -2441,68 +2583,58 @@ struct AgentArtifactsView: View {
             return
         }
 
-        if let externalSource = AgentArtifactsHelper.externalSource(for: normalized) {
-            let normalizedPreferred = Set(model.preferredBrainConversationIDs.map { $0.lowercased() })
-            let isCurrentSession = AgentArtifactsHelper.brainConversationID(for: normalized)
-                .map { normalizedPreferred.contains($0.lowercased()) } ?? false
-            let lower = normalized.lowercased()
-            if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") {
-                let fileName = (normalized as NSString).lastPathComponent
-                let doc = ArtifactPlanDocument(
+        // 4. Direct workspace markdown/rules document before discovery finishes.
+        let lower = normalized.lowercased()
+        let fileName = (normalized as NSString).lastPathComponent
+        if allowDirectFallback,
+           (lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || AgentArtifactsHelper.isAgentRulesFileName(fileName)),
+           GitDiffHelper.isSafeRelativePath(normalized)
+        {
+            let doc = ArtifactPlanDocument(
+                relativePath: normalized,
+                fileName: fileName,
+                priorityRank: AgentArtifactsHelper.planPriorityRank(
                     relativePath: normalized,
                     fileName: fileName,
-                    priorityRank: AgentArtifactsHelper.planPriorityRank(
-                        relativePath: normalized,
-                        fileName: fileName,
-                        source: externalSource,
-                        agentSlug: model.agentSlug,
-                        isCurrentSession: isCurrentSession
-                    ),
-                    modifiedEpoch: 0,
-                    sizeBytes: 0,
-                    source: externalSource,
-                    externalAbsolutePath: normalized,
-                    isCurrentSession: isCurrentSession
-                )
-                isEditingPlan = false
-                showPlanSavedBadge = false
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    model.selectedTab = .plans
-                }
-                await model.openPlan(doc, using: hostTarget)
-                return
-            }
-
-            let targetFile = model.files.first(where: { $0.externalAbsolutePath == normalized || $0.relativePath == normalized })
-                ?? ArtifactModifiedFile(
-                    relativePath: normalized,
-                    fileName: (normalized as NSString).lastPathComponent,
-                    sizeBytes: 0,
-                    gitStatusBadge: nil,
-                    modifiedEpoch: 0,
-                    source: externalSource,
-                    externalAbsolutePath: normalized,
-                    isCurrentSession: isCurrentSession
-                )
+                    source: .workspace,
+                    agentSlug: model.agentSlug
+                ),
+                modifiedEpoch: 0,
+                sizeBytes: 0,
+                source: .workspace,
+                externalAbsolutePath: nil
+            )
+            isEditingPlan = false
+            showPlanSavedBadge = false
             withAnimation(.easeInOut(duration: 0.16)) {
-                model.selectedTab = .files
+                model.selectedTab = .plans
             }
-            await model.openFile(targetFile, using: hostTarget)
+            await model.openPlan(doc, using: hostTarget)
             return
         }
 
-        let targetFile = model.files.first(where: { $0.relativePath == normalized })
-            ?? ArtifactModifiedFile(
+        // 5. Discovered or direct workspace file.
+        if let matchedFile = AgentArtifactsHelper.matchingFile(forNormalizedPath: normalized, in: model.files) {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                model.selectedTab = .files
+            }
+            await model.openFile(matchedFile, using: hostTarget)
+            return
+        }
+
+        if allowDirectFallback {
+            let targetFile = ArtifactModifiedFile(
                 relativePath: normalized,
-                fileName: (normalized as NSString).lastPathComponent,
+                fileName: fileName,
                 sizeBytes: 0,
                 gitStatusBadge: nil,
                 modifiedEpoch: 0
             )
-        withAnimation(.easeInOut(duration: 0.16)) {
-            model.selectedTab = .files
+            withAnimation(.easeInOut(duration: 0.16)) {
+                model.selectedTab = .files
+            }
+            await model.openFile(targetFile, using: hostTarget)
         }
-        await model.openFile(targetFile, using: hostTarget)
     }
 
     private func showSavedBadgeBriefly() {

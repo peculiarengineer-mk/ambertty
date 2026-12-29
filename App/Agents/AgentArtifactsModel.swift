@@ -505,6 +505,135 @@ enum AgentArtifactsHelper {
         return hasHexDigit
     }
 
+    /// Returns the preferred initial tab when presenting `AgentArtifactsView` with an optional `focusFilePath`.
+    static func initialTab(
+        forFocusFilePath rawPath: String?,
+        workingDirectory: String,
+        defaultTab: AgentArtifactTab = .diffs
+    ) -> AgentArtifactTab {
+        guard let rawPath else { return defaultTab }
+        let normalized = normalizeFocusPath(rawPath, workingDirectory: workingDirectory)
+        guard !normalized.isEmpty else { return defaultTab }
+
+        let lower = normalized.lowercased()
+        let fileName = (normalized as NSString).lastPathComponent
+        if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || isAgentRulesFileName(fileName) {
+            return .plans
+        }
+        if externalSource(for: normalized) != nil || isImagePath(normalized) {
+            return .files
+        }
+        return defaultTab
+    }
+
+    /// Finds the best matching discovered plan for `normalized` (exact path -> path suffix -> filename).
+    /// External artifact paths (e.g. `~/.gemini/.../brain/<cid>/file.md`) require exact path equality so
+    /// a link to one conversation's file never opens a same-named file from another conversation.
+    static func matchingPlan(
+        forNormalizedPath normalized: String,
+        in plans: [ArtifactPlanDocument]
+    ) -> ArtifactPlanDocument? {
+        guard !normalized.isEmpty else { return nil }
+
+        if let exact = plans.first(where: {
+            $0.relativePath == normalized || $0.externalAbsolutePath == normalized
+        }) {
+            return exact
+        }
+        if let exactCaseInsensitive = plans.first(where: {
+            $0.relativePath.caseInsensitiveCompare(normalized) == .orderedSame
+                || ($0.externalAbsolutePath?.caseInsensitiveCompare(normalized) == .orderedSame)
+        }) {
+            return exactCaseInsensitive
+        }
+
+        // For an explicit external path, never fall back to a different conversation's same-named file.
+        if externalSource(for: normalized) != nil {
+            return nil
+        }
+
+        let slashSuffix = "/\(normalized)"
+        if let suffixMatch = plans.first(where: {
+            $0.relativePath.hasSuffix(slashSuffix)
+                || $0.relativePath.hasSuffix(normalized)
+                || ($0.externalAbsolutePath?.hasSuffix(slashSuffix) == true)
+        }) {
+            return suffixMatch
+        }
+
+        let targetFileName = (normalized as NSString).lastPathComponent
+        guard !targetFileName.isEmpty else { return nil }
+        return plans.first(where: {
+            $0.fileName.caseInsensitiveCompare(targetFileName) == .orderedSame
+        })
+    }
+
+    /// Synthesizes a direct `ArtifactPlanDocument` for a validated external Markdown artifact path
+    /// so tapping an Antigravity brain or Claude plan link opens immediately without waiting for `plans` discovery.
+    static func directExternalPlanDocument(
+        forNormalizedPath normalized: String,
+        agentSlug: String?,
+        preferredBrainConversationIDs: Set<String>
+    ) -> ArtifactPlanDocument? {
+        guard let source = externalSource(for: normalized) else { return nil }
+        let lower = normalized.lowercased()
+        guard lower.hasSuffix(".md") || lower.hasSuffix(".markdown") else { return nil }
+
+        let fileName = (normalized as NSString).lastPathComponent
+        let normalizedPreferred = Set(preferredBrainConversationIDs.map { $0.lowercased() })
+        let isCurrentSession = brainConversationID(for: normalized)
+            .map { normalizedPreferred.contains($0.lowercased()) } ?? false
+
+        return ArtifactPlanDocument(
+            relativePath: normalized,
+            fileName: fileName,
+            priorityRank: planPriorityRank(
+                relativePath: normalized,
+                fileName: fileName,
+                source: source,
+                agentSlug: agentSlug,
+                isCurrentSession: isCurrentSession
+            ),
+            modifiedEpoch: 0,
+            sizeBytes: 0,
+            source: source,
+            externalAbsolutePath: normalized,
+            isCurrentSession: isCurrentSession
+        )
+    }
+
+    /// Finds the best matching discovered file for `normalized` (exact path -> path suffix -> filename).
+    static func matchingFile(
+        forNormalizedPath normalized: String,
+        in files: [ArtifactModifiedFile]
+    ) -> ArtifactModifiedFile? {
+        guard !normalized.isEmpty else { return nil }
+
+        if let exact = files.first(where: {
+            $0.relativePath == normalized || $0.externalAbsolutePath == normalized
+        }) {
+            return exact
+        }
+        if externalSource(for: normalized) != nil {
+            return nil
+        }
+
+        let slashSuffix = "/\(normalized)"
+        if let suffixMatch = files.first(where: {
+            $0.relativePath.hasSuffix(slashSuffix)
+                || $0.relativePath.hasSuffix(normalized)
+                || ($0.externalAbsolutePath?.hasSuffix(slashSuffix) == true)
+        }) {
+            return suffixMatch
+        }
+
+        let targetFileName = (normalized as NSString).lastPathComponent
+        guard !targetFileName.isEmpty else { return nil }
+        return files.first(where: {
+            $0.fileName.caseInsensitiveCompare(targetFileName) == .orderedSame
+        })
+    }
+
     /// Returns `true` when `AgentArtifactsView` should automatically switch from an empty `Diffs` tab
     /// to `Plans` right after initial discovery finishes.
     static func shouldAutoSelectPlansTab(
@@ -953,14 +1082,22 @@ enum AgentArtifactsHelper {
 
     /// Builds a POSIX-safe command to discover workspace Markdown plans/rules, Antigravity brain artifacts,
     /// and Claude Code plans (`~/.claude/plans`) while pruning heavy macOS folders and capping depth on `~`.
+    ///
+    /// When `includeAllProjects == false` and `workingDirectory` is a concrete project directory (not `~`/`$HOME`),
+    /// Antigravity brain discovery is scoped strictly to conversations linked to `workingDirectory` (via
+    /// `preferredBrainConversationIDs`, `conversation_summaries.db`, and `history.jsonl`), and `~/.claude/plans`
+    /// is only included for Claude sessions or unspecified agents.
     static func discoverPlansCommand(
         in workingDirectory: String,
         limit: Int = 50,
-        preferredBrainConversationIDs: [String] = []
+        preferredBrainConversationIDs: [String] = [],
+        agentSlug: String? = nil,
+        includeAllProjects: Bool = false
     ) -> String {
         let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
         let cappedLimit = max(1, min(limit, 200))
-        let maxDepth = isHomeDirectoryPath(workingDirectory) ? 2 : 4
+        let isHomeDir = isHomeDirectoryPath(workingDirectory)
+        let maxDepth = isHomeDir ? 2 : 4
 
         let basePrunes = [
             "node_modules", ".git", ".build", "Pods", ".next", "dist", "target", "__pycache__", ".venv",
@@ -974,23 +1111,43 @@ enum AgentArtifactsHelper {
         let workspaceSection = "( cd -- \(dirExpr) 2>/dev/null || exit 0; { \(rootRulesExpr); \(findExpr); } | \(statLoop); )"
 
         let sanitizedPreferred = sanitizePreferredBrainConversationIDs(preferredBrainConversationIDs)
-        let preferredBrainProbe: String
-        if sanitizedPreferred.isEmpty {
-            preferredBrainProbe = ""
+        let brainSection: String
+        if includeAllProjects || isHomeDir {
+            let preferredBrainProbe: String
+            if sanitizedPreferred.isEmpty {
+                preferredBrainProbe = ""
+            } else {
+                let quotedIDs = sanitizedPreferred.map { TMuxSessionHelper.shellQuote($0) }.joined(separator: " ")
+                preferredBrainProbe = "for _pconv in \(quotedIDs); do [ -d \"$_bdir/$_pconv\" ] || continue; find \"$_bdir/$_pconv\" -maxdepth 1 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n \"$_f\" ] || continue; _bn=$(basename \"$_f\"); _meta=$(stat -f '%m|%z' \"$_f\" 2>/dev/null || stat -c '%Y|%s' \"$_f\" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s/%s\\n' \"$_meta\" \"$_brel\" \"$_pconv\" \"$_bn\"; done; done; "
+            }
+
+            brainSection = """
+            for _brel in .gemini/antigravity-cli/brain .gemini/antigravity/brain; do _bdir="$HOME/$_brel"; [ -d "$_bdir" ] || continue; \(preferredBrainProbe)find "$_bdir" -mindepth 2 -maxdepth 2 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _rel="${_f#"$_bdir/"}"; case "$_rel" in .*|*/.*|tempmediaStorage/*|scratch/*|*.resolved*) continue;; esac; _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s\\n' "$_meta" "$_brel" "$_rel"; done | sort -t'|' -k2,2nr | head -n 30; done
+            """
         } else {
-            let quotedIDs = sanitizedPreferred.map { TMuxSessionHelper.shellQuote($0) }.joined(separator: " ")
-            preferredBrainProbe = "for _pconv in \(quotedIDs); do [ -d \"$_bdir/$_pconv\" ] || continue; find \"$_bdir/$_pconv\" -maxdepth 1 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n \"$_f\" ] || continue; _bn=$(basename \"$_f\"); _meta=$(stat -f '%m|%z' \"$_f\" 2>/dev/null || stat -c '%Y|%s' \"$_f\" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s/%s\\n' \"$_meta\" \"$_brel\" \"$_pconv\" \"$_bn\"; done; done; "
+            brainSection = projectScopedBrainScanSection(
+                dirExpr: dirExpr,
+                findPredicate: "\\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*'",
+                sanitizedPreferred: sanitizedPreferred
+            )
         }
 
-        let brainSection = """
-        for _brel in .gemini/antigravity-cli/brain .gemini/antigravity/brain; do _bdir="$HOME/$_brel"; [ -d "$_bdir" ] || continue; \(preferredBrainProbe)find "$_bdir" -mindepth 2 -maxdepth 2 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _rel="${_f#"$_bdir/"}"; case "$_rel" in .*|*/.*|tempmediaStorage/*|scratch/*|*.resolved*) continue;; esac; _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s\\n' "$_meta" "$_brel" "$_rel"; done | sort -t'|' -k2,2nr | head -n 30; done
-        """
+        let shouldIncludeClaudePlans: Bool = {
+            if includeAllProjects { return true }
+            guard let rawSlug = agentSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSlug.isEmpty else {
+                return true
+            }
+            return rawSlug.lowercased().contains("claude")
+        }()
 
-        let claudePlansSection = """
-        if [ -d "$HOME/.claude/plans" ]; then find "$HOME/.claude/plans" -maxdepth 1 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _bn=$(basename "$_f"); _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(claudePlanPrefix)%s|~/.claude/plans/%s\\n' "$_meta" "$_bn"; done | sort -t'|' -k2,2nr | head -n 20; fi
-        """
+        if shouldIncludeClaudePlans {
+            let claudePlansSection = """
+            if [ -d "$HOME/.claude/plans" ]; then find "$HOME/.claude/plans" -maxdepth 1 -type f \\( -iname '*.md' -o -iname '*.markdown' \\) ! -name '.*' ! -name '*.resolved*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _bn=$(basename "$_f"); _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(claudePlanPrefix)%s|~/.claude/plans/%s\\n' "$_meta" "$_bn"; done | sort -t'|' -k2,2nr | head -n 20; fi
+            """
+            return "export PATH=\"\(standardPATH):$PATH\"; \(workspaceSection); \(brainSection); \(claudePlansSection)"
+        }
 
-        return "export PATH=\"\(standardPATH):$PATH\"; \(workspaceSection); \(brainSection); \(claudePlansSection)"
+        return "export PATH=\"\(standardPATH):$PATH\"; \(workspaceSection); \(brainSection)"
     }
 
     /// Parses discovered workspace plans/rules, Antigravity brain artifacts (`BRAIN|...`),
@@ -1314,14 +1471,19 @@ enum AgentArtifactsHelper {
 
     /// Builds a POSIX-safe command combining `git status --porcelain`, recent non-hidden workspace files
     /// (pruning macOS home folders and capping depth on `~`), and recent Antigravity brain image artifacts.
+    ///
+    /// When `includeAllProjects == false` and `workingDirectory` is a concrete project directory (not `~`/`$HOME`),
+    /// brain image discovery is scoped strictly to conversations linked to `workingDirectory`.
     static func listRecentFilesCommand(
         in workingDirectory: String,
         limit: Int = 30,
-        preferredBrainConversationIDs: [String] = []
+        preferredBrainConversationIDs: [String] = [],
+        includeAllProjects: Bool = false
     ) -> String {
         let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
         let cappedLimit = max(1, min(limit, 100))
-        let maxDepth = isHomeDirectoryPath(workingDirectory) ? 2 : 4
+        let isHomeDir = isHomeDirectoryPath(workingDirectory)
+        let maxDepth = isHomeDir ? 2 : 4
 
         let gitSection = "printf '\(filesStatusBegin)\\n'; git -c core.quotepath=false status --porcelain=v1 2>/dev/null || true; printf '\(filesStatusEnd)\\n'"
         let basePrunes = [
@@ -1335,17 +1497,27 @@ enum AgentArtifactsHelper {
         let workspaceSection = "( cd -- \(dirExpr) 2>/dev/null || exit 0; \(gitSection); \(findSection); )"
 
         let sanitizedPreferred = sanitizePreferredBrainConversationIDs(preferredBrainConversationIDs)
-        let preferredBrainImagesProbe: String
-        if sanitizedPreferred.isEmpty {
-            preferredBrainImagesProbe = ""
-        } else {
-            let quotedIDs = sanitizedPreferred.map { TMuxSessionHelper.shellQuote($0) }.joined(separator: " ")
-            preferredBrainImagesProbe = "for _pconv in \(quotedIDs); do [ -d \"$_bdir/$_pconv\" ] || continue; find \"$_bdir/$_pconv\" -maxdepth 1 -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \\) ! -name '.*' -print 2>/dev/null | while IFS= read -r _f; do [ -n \"$_f\" ] || continue; _bn=$(basename \"$_f\"); _meta=$(stat -f '%m|%z' \"$_f\" 2>/dev/null || stat -c '%Y|%s' \"$_f\" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s/%s\\n' \"$_meta\" \"$_brel\" \"$_pconv\" \"$_bn\"; done; done; "
-        }
+        let brainImagesSection: String
+        if includeAllProjects || isHomeDir {
+            let preferredBrainImagesProbe: String
+            if sanitizedPreferred.isEmpty {
+                preferredBrainImagesProbe = ""
+            } else {
+                let quotedIDs = sanitizedPreferred.map { TMuxSessionHelper.shellQuote($0) }.joined(separator: " ")
+                preferredBrainImagesProbe = "for _pconv in \(quotedIDs); do [ -d \"$_bdir/$_pconv\" ] || continue; find \"$_bdir/$_pconv\" -maxdepth 1 -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \\) ! -name '.*' -print 2>/dev/null | while IFS= read -r _f; do [ -n \"$_f\" ] || continue; _bn=$(basename \"$_f\"); _meta=$(stat -f '%m|%z' \"$_f\" 2>/dev/null || stat -c '%Y|%s' \"$_f\" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s/%s\\n' \"$_meta\" \"$_brel\" \"$_pconv\" \"$_bn\"; done; done; "
+            }
 
-        let brainImagesSection = """
-        printf '\(filesBrainBegin)\\n'; for _brel in .gemini/antigravity-cli/brain .gemini/antigravity/brain; do _bdir="$HOME/$_brel"; [ -d "$_bdir" ] || continue; \(preferredBrainImagesProbe)find "$_bdir" -mindepth 2 -maxdepth 2 -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \\) ! -name '.*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _rel="${_f#"$_bdir/"}"; case "$_rel" in .*|*/.*|tempmediaStorage/*|scratch/*|*.resolved*) continue;; esac; _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s\\n' "$_meta" "$_brel" "$_rel"; done | sort -t'|' -k2,2nr | head -n 30; done; printf '\(filesBrainEnd)\\n'
-        """
+            brainImagesSection = """
+            printf '\(filesBrainBegin)\\n'; for _brel in .gemini/antigravity-cli/brain .gemini/antigravity/brain; do _bdir="$HOME/$_brel"; [ -d "$_bdir" ] || continue; \(preferredBrainImagesProbe)find "$_bdir" -mindepth 2 -maxdepth 2 -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \\) ! -name '.*' -print 2>/dev/null | while IFS= read -r _f; do [ -n "$_f" ] || continue; _rel="${_f#"$_bdir/"}"; case "$_rel" in .*|*/.*|tempmediaStorage/*|scratch/*|*.resolved*) continue;; esac; _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); printf '\(brainArtifactPrefix)%s|~/%s/%s\\n' "$_meta" "$_brel" "$_rel"; done | sort -t'|' -k2,2nr | head -n 30; done; printf '\(filesBrainEnd)\\n'
+            """
+        } else {
+            let scopedScan = projectScopedBrainScanSection(
+                dirExpr: dirExpr,
+                findPredicate: "\\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \\) ! -name '.*'",
+                sanitizedPreferred: sanitizedPreferred
+            )
+            brainImagesSection = "printf '\(filesBrainBegin)\\n'; \(scopedScan); printf '\(filesBrainEnd)\\n'"
+        }
 
         return "export PATH=\"\(standardPATH):$PATH\"; \(workspaceSection); \(brainImagesSection)"
     }
@@ -1540,6 +1712,57 @@ enum AgentArtifactsHelper {
 
     // MARK: - Private Helpers
 
+    /// Builds a POSIX sh + zsh compatible shell snippet that resolves Antigravity conversation IDs
+    /// belonging strictly to `workingDirectory` (from `preferredBrainConversationIDs`,
+    /// `conversation_summaries.db`, and `history.jsonl`) and scans ONLY those brain directories.
+    private static func projectScopedBrainScanSection(
+        dirExpr: String,
+        findPredicate: String,
+        sanitizedPreferred: [String]
+    ) -> String {
+        let preferredPrint: String
+        if sanitizedPreferred.isEmpty {
+            preferredPrint = ""
+        } else {
+            let quotedIDs = sanitizedPreferred.map { TMuxSessionHelper.shellQuote($0) }.joined(separator: " ")
+            preferredPrint = "printf '%s\\n' \(quotedIDs); "
+        }
+
+        return """
+        _wd_phys=$(cd -- \(dirExpr) 2>/dev/null && pwd -P || printf '%s' \(dirExpr)); _wd_phys=${_wd_phys%/}; \
+        _wd_log=$(cd -- \(dirExpr) 2>/dev/null && pwd -L || printf '%s' \(dirExpr)); _wd_log=${_wd_log%/}; \
+        { \
+        \(preferredPrint)\
+        printf '%s\\n' "$_wd_phys" "$_wd_log" | awk 'NF && !seen[$0]++' | while IFS= read -r _wd; do \
+        [ -n "$_wd" ] || continue; \
+        _wd_sql=$(printf '%s' "$_wd" | sed "s/'/''/g; s/~/~~/g; s/%/~%/g; s/_/~_/g"); \
+        _wd_uri=$(printf '%s' "$_wd_sql" | sed 's/ /~%20/g'); \
+        if command -v sqlite3 >/dev/null 2>&1; then \
+        for _db in "$HOME/.gemini/antigravity-cli/conversation_summaries.db" "$HOME/.gemini/antigravity/conversation_summaries.db"; do \
+        [ -f "$_db" ] || continue; \
+        sqlite3 "$_db" "SELECT conversation_id FROM conversation_summaries WHERE workspace_uris LIKE '%\\"file://$_wd_sql\\"%' ESCAPE '~' OR workspace_uris LIKE '%\\"file://$_wd_sql/\\"%' ESCAPE '~' OR workspace_uris LIKE '%\\"file://$_wd_uri\\"%' ESCAPE '~' OR workspace_uris LIKE '%\\"file://$_wd_uri/\\"%' ESCAPE '~' OR workspace_uris LIKE '%\\"$_wd_sql\\"%' ESCAPE '~' OR workspace_uris LIKE '%\\"$_wd_sql/\\"%' ESCAPE '~' ORDER BY last_modified_time DESC LIMIT 25;" 2>/dev/null || true; \
+        done; \
+        fi; \
+        for _hfile in "$HOME/.gemini/antigravity-cli/history.jsonl" "$HOME/.gemini/antigravity/history.jsonl"; do \
+        [ -f "$_hfile" ] || continue; \
+        { grep -F "\\"workspace\\":\\"$_wd\\"" "$_hfile" 2>/dev/null; grep -F "\\"workspace\\": \\"$_wd\\"" "$_hfile" 2>/dev/null; grep -F "\\"workspace\\":\\"$_wd/\\"" "$_hfile" 2>/dev/null; grep -F "\\"workspace\\": \\"$_wd/\\"" "$_hfile" 2>/dev/null; } | sed -n 's/.*"conversationId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | tail -n 25; \
+        done; \
+        done; \
+        } | awk 'NF && !seen[$0]++' | head -n 50 | while IFS= read -r _cid; do \
+        case "$_cid" in ''|.*|*/*|*..*|tempmediaStorage|scratch|*.resolved*) continue;; esac; \
+        for _brel in .gemini/antigravity-cli/brain .gemini/antigravity/brain; do \
+        _cdir="$HOME/$_brel/$_cid"; [ -d "$_cdir" ] || continue; \
+        find "$_cdir" -maxdepth 1 -type f \(findPredicate) -print 2>/dev/null | while IFS= read -r _f; do \
+        [ -n "$_f" ] || continue; \
+        _bn=$(basename "$_f"); \
+        _meta=$(stat -f '%m|%z' "$_f" 2>/dev/null || stat -c '%Y|%s' "$_f" 2>/dev/null || printf '0|0'); \
+        printf '\(brainArtifactPrefix)%s|~/%s/%s/%s\\n' "$_meta" "$_brel" "$_cid" "$_bn"; \
+        done; \
+        done; \
+        done | sort -t'|' -k2,2nr | head -n 40
+        """
+    }
+
     private static func sanitizePreferredBrainConversationIDs(_ rawIDs: [String]) -> [String] {
         var seen: Set<String> = []
         var result: [String] = []
@@ -1642,6 +1865,7 @@ final class AgentArtifactsModel {
     var workingDirectory: String
     var agentSlug: String?
     var preferredBrainConversationIDs: Set<String>
+    var includeAllProjectsBrainArtifacts: Bool = false
 
     // Diffs state
     var gitSnapshot: GitRepoSnapshot?
@@ -1831,7 +2055,9 @@ final class AgentArtifactsModel {
 
         let command = AgentArtifactsHelper.discoverPlansCommand(
             in: workingDirectory,
-            preferredBrainConversationIDs: Array(preferredBrainConversationIDs).sorted()
+            preferredBrainConversationIDs: Array(preferredBrainConversationIDs).sorted(),
+            agentSlug: agentSlug,
+            includeAllProjects: includeAllProjectsBrainArtifacts
         )
         do {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(12))
@@ -1859,7 +2085,8 @@ final class AgentArtifactsModel {
 
         let command = AgentArtifactsHelper.listRecentFilesCommand(
             in: workingDirectory,
-            preferredBrainConversationIDs: Array(preferredBrainConversationIDs).sorted()
+            preferredBrainConversationIDs: Array(preferredBrainConversationIDs).sorted(),
+            includeAllProjects: includeAllProjectsBrainArtifacts
         )
         do {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(12))
