@@ -84,6 +84,13 @@ struct SettingsView: View {
         return "From $9.99/yr"
     }
 
+    nonisolated static func requiresRestartForSyncChange(
+        syncEnabled: Bool,
+        syncEnabledAtLaunch: Bool
+    ) -> Bool {
+        syncEnabled != syncEnabledAtLaunch
+    }
+
     private static var appLockTitle: String {
         #if targetEnvironment(macCatalyst)
         return "Touch ID / Password Lock"
@@ -281,11 +288,30 @@ struct SettingsView: View {
             .listRowBackground(listRowFill)
 
             Section {
-                Toggle("iCloud sync", isOn: $syncEnabled)
-                    .onChange(of: syncEnabled) { _, on in
-                        guard !on else { return }
-                        SyncCoordinator.syncTurnedOff()
+                Toggle(isOn: $syncEnabled) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("iCloud sync")
+                        if Self.requiresRestartForSyncChange(
+                            syncEnabled: syncEnabled,
+                            syncEnabledAtLaunch: AppContainer.syncEnabledAtLaunch
+                        ) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.clockwise.circle.fill")
+                                    .font(.caption2.weight(.semibold))
+                                Text("Restart Required to Apply")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(palette.warning)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(palette.badgeFill(for: palette.warning), in: Capsule())
+                        }
                     }
+                }
+                .onChange(of: syncEnabled) { _, on in
+                    guard !on else { return }
+                    SyncCoordinator.syncTurnedOff()
+                }
             } footer: {
                 Text("Syncs saved hosts, saved passwords and trusted host keys through iCloud. Takes effect the next time the app opens. Turning sync off keeps everything on this device and leaves what is already in iCloud in place.")
             }

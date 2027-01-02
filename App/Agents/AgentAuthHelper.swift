@@ -233,20 +233,50 @@ enum AgentAuthHelper {
         }
     }
 
-    /// Runs `command` via an active connected `LiveSession` when available, otherwise via ephemeral `SSHExec`.
-    static func exec(
-        _ command: String,
-        on target: AgentHostTarget,
-        timeout: Duration = defaultTimeout
-    ) async throws -> SSHExecResult {
-        if let activeSession = target.activeSession {
-            do {
-                return try await activeSession.exec(command, timeout: timeout)
-            } catch SSHError.notConnected, SSHError.closed {
-                // Fall back to a fresh exec connection if the live session dropped right before the call.
+    /// Returns `true` when an `activeSession` failure indicates a dropped or half-open SSH connection
+    /// that should transparently fall back to a fresh ephemeral SSH connection.
+    static func shouldFallbackFromActiveSession(on error: Error) -> Bool {
+        if let sshError = error as? SSHError {
+            switch sshError {
+            case .notConnected, .closed, .timeout, .connectionFailed:
+                return true
+            case .authenticationFailed, .hostKeyRejected, .channelFailed, .protocolError:
+                return false
             }
         }
+        if let sftpError = error as? SFTPError, case .notConnected = sftpError {
+            return true
+        }
+        return false
+    }
 
+    /// Returns `true` when `activeSession` should be probed in the background so a half-open dead
+    /// `LiveSession` tears down and transitions its `connectionStatus` to `.disconnected`.
+    static func shouldProbeActiveSessionOnFallback(for error: Error) -> Bool {
+        if let sshError = error as? SSHError {
+            switch sshError {
+            case .timeout, .connectionFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        if let sftpError = error as? SFTPError, case .notConnected = sftpError {
+            return true
+        }
+        return false
+    }
+
+    private struct PreparedConnectionContext {
+        let auth: SSHAuth
+        let jumpHops: [SSHJumpHop]
+        let storedFingerprint: String?
+        let rejectedHostKey: OSAllocatedUnfairLock<RejectedHostKeyInfo?>
+        let verifierError: OSAllocatedUnfairLock<VerifierErrorInfo?>
+        let verifyHostKey: @Sendable (HostKey) async -> HostKeyDecision
+    }
+
+    private static func prepareConnectionContext(for target: AgentHostTarget) throws -> PreparedConnectionContext {
         let jumpSpecs = try target.jumpResolution.get()
         let auth = try buildAuth(for: target)
         let knownHosts = KnownHostsStore()
@@ -283,40 +313,145 @@ enum AgentAuthHelper {
                 )
             )
         }
+        let targetVerifier = trustedOnlyHostKeyVerifier(
+            host: target.hostname,
+            port: target.port,
+            displayName: target.displayName,
+            knownHosts: knownHosts,
+            onReject: recordReject,
+            onError: recordError
+        )
+        return PreparedConnectionContext(
+            auth: auth,
+            jumpHops: jumpHops,
+            storedFingerprint: storedFingerprint,
+            rejectedHostKey: rejectedHostKey,
+            verifierError: verifierError,
+            verifyHostKey: targetVerifier
+        )
+    }
+
+    private static func mapPreparedConnectionError(
+        _ error: SSHError,
+        target: AgentHostTarget,
+        context: PreparedConnectionContext
+    ) -> Error {
+        if case .hostKeyRejected = error,
+           let keychainError = context.verifierError.withLock({ $0 }) {
+            return AgentRemoteError.commandFailed(
+                keychainHostKeyErrorMessage(keychainError.error, displayName: keychainError.displayName)
+            )
+        }
+        let rejected = context.rejectedHostKey.withLock { $0 }
+        return mapSSHError(
+            error,
+            target: target,
+            hasJumpHops: !context.jumpHops.isEmpty,
+            rejectedDisplayName: rejected?.displayName ?? target.displayName,
+            hadStoredFingerprint: rejected?.hadStoredFingerprint ?? (context.storedFingerprint != nil)
+        )
+    }
+
+    /// Runs `command` via an active connected `LiveSession` when available, otherwise via ephemeral `SSHExec`.
+    static func exec(
+        _ command: String,
+        on target: AgentHostTarget,
+        timeout: Duration = defaultTimeout,
+        ephemeralExecutor: (@Sendable (String, AgentHostTarget, Duration) async throws -> SSHExecResult)? = nil
+    ) async throws -> SSHExecResult {
+        if let activeSession = target.activeSession {
+            do {
+                return try await activeSession.exec(command, timeout: timeout)
+            } catch where shouldFallbackFromActiveSession(on: error) {
+                if shouldProbeActiveSessionOnFallback(for: error) {
+                    Task.detached(priority: .utility) {
+                        _ = await activeSession.probe(timeout: .seconds(3))
+                    }
+                }
+                // Fall back to a fresh exec connection if the live session dropped or hung half-open.
+            }
+        }
+
+        if let ephemeralExecutor {
+            return try await ephemeralExecutor(command, target, timeout)
+        }
+
+        let context = try prepareConnectionContext(for: target)
 
         do {
             return try await SSHExec.runCommand(
                 host: target.hostname,
                 port: UInt16(clamping: max(1, target.port)),
                 username: target.username,
-                auth: auth,
+                auth: context.auth,
                 command: command,
                 timeout: timeout,
-                jumpHops: jumpHops,
-                verifyHostKey: trustedOnlyHostKeyVerifier(
-                    host: target.hostname,
-                    port: target.port,
-                    displayName: target.displayName,
-                    knownHosts: knownHosts,
-                    onReject: recordReject,
-                    onError: recordError
-                )
+                jumpHops: context.jumpHops,
+                verifyHostKey: context.verifyHostKey
             )
         } catch let error as SSHError {
-            if case .hostKeyRejected = error,
-               let keychainError = verifierError.withLock({ $0 }) {
-                throw AgentRemoteError.commandFailed(
-                    keychainHostKeyErrorMessage(keychainError.error, displayName: keychainError.displayName)
-                )
+            throw mapPreparedConnectionError(error, target: target, context: context)
+        }
+    }
+
+    /// Executes `operation` against a single connected `SSHConnection` (reusing `target.activeSession` when alive,
+    /// otherwise opening and tearing down exactly one ephemeral `SSHConnection`).
+    static func withSingleConnection<T: Sendable>(
+        on target: AgentHostTarget,
+        timeout: Duration = .seconds(30),
+        operation: @Sendable @escaping (SSHConnection) async throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+
+        if let activeConn = target.activeSession as? SSHConnection {
+            do {
+                return try await operation(activeConn)
+            } catch where shouldFallbackFromActiveSession(on: error) {
+                if shouldProbeActiveSessionOnFallback(for: error) {
+                    Task.detached(priority: .utility) {
+                        _ = await activeConn.probe(timeout: .seconds(3))
+                    }
+                }
             }
-            let rejected = rejectedHostKey.withLock { $0 }
-            throw mapSSHError(
-                error,
-                target: target,
-                hasJumpHops: !jumpHops.isEmpty,
-                rejectedDisplayName: rejected?.displayName ?? target.displayName,
-                hadStoredFingerprint: rejected?.hadStoredFingerprint ?? (storedFingerprint != nil)
-            )
+        }
+
+        let context = try prepareConnectionContext(for: target)
+        let deadline = ContinuousClock.now + timeout
+        let conn = SSHConnection(
+            host: target.hostname,
+            port: UInt16(clamping: max(1, target.port)),
+            username: target.username,
+            auth: context.auth,
+            jumpHops: context.jumpHops
+        )
+
+        do {
+            let value = try await withThrowingTaskGroup(of: T.self) { group in
+                group.addTask {
+                    try await conn.connect(verifyHostKey: context.verifyHostKey)
+                    return try await operation(conn)
+                }
+                group.addTask {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                    throw SSHError.timeout
+                }
+                guard let first = try await group.next() else {
+                    throw SSHError.closed
+                }
+                group.cancelAll()
+                return first
+            }
+            await conn.close()
+            return value
+        } catch {
+            await conn.close()
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            if let sshError = error as? SSHError {
+                throw mapPreparedConnectionError(sshError, target: target, context: context)
+            }
+            throw error
         }
     }
 

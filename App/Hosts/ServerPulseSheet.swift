@@ -42,7 +42,7 @@ struct ServerPulseSheet: View {
 
     private var connectionSubtitle: String {
         let userPart = host.username.isEmpty ? "" : "\(host.username)@"
-        let portPart = host.port == 22 ? "" : ":\(host.port)"
+        let portPart = host.port == 22 ? "" : ":\(String(host.port))"
         return "\(userPart)\(host.hostname)\(portPart)"
     }
 
@@ -92,6 +92,10 @@ struct ServerPulseSheet: View {
         palette.isDark
             ? Color(red: 0x94 / 255.0, green: 0xA3 / 255.0, blue: 0xB8 / 255.0)
             : .secondary
+    }
+
+    nonisolated static func shouldStackCapacityStatsVertically(for dynamicTypeSize: DynamicTypeSize) -> Bool {
+        dynamicTypeSize >= .xLarge
     }
 
     var body: some View {
@@ -426,6 +430,7 @@ struct ServerPulseSheet: View {
     ) -> some View {
         let tint = tintColor(for: severity)
         let pctInt = Int((usedFraction * 100.0).rounded())
+        let usageText = "\(ServerPulseHelper.formatBytes(usedBytes)) / \(ServerPulseHelper.formatBytes(totalBytes)) (\(pctInt)%)"
 
         return VStack(alignment: .leading, spacing: 9) {
             AdaptiveKeyValueRow {
@@ -456,28 +461,53 @@ struct ServerPulseSheet: View {
 
             calmProgressBar(fraction: usedFraction, tint: tint)
 
-            HStack(spacing: 8) {
-                Text("\(ServerPulseHelper.formatBytes(usedBytes)) / \(ServerPulseHelper.formatBytes(totalBytes)) (\(pctInt)%)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(secondaryInk)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .layoutPriority(1)
+            if Self.shouldStackCapacityStatsVertically(for: dynamicTypeSize) {
+                stackedCapacityBottomStats(usageText: usageText, footnote: footnote)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Text(usageText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(secondaryInk)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
 
-                Spacer(minLength: 4)
+                        Spacer(minLength: 8)
 
-                if let footnote, !footnote.isEmpty {
-                    Text(footnote)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(secondaryInk.opacity(0.85))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                        if let footnote, !footnote.isEmpty {
+                            Text(footnote)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(secondaryInk.opacity(0.85))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+
+                    stackedCapacityBottomStats(usageText: usageText, footnote: footnote)
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func stackedCapacityBottomStats(usageText: String, footnote: String?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(usageText)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let footnote, !footnote.isEmpty {
+                Text(footnote)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(secondaryInk.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func calmProgressBar(fraction: Double, tint: Color) -> some View {
@@ -647,52 +677,63 @@ struct ServerPulseSheet: View {
                 Spacer(minLength: 4)
             }
 
-            HStack(spacing: 8) {
-                if container.isRunning {
-                    dockerActionButton(
-                        title: "Stop",
-                        symbol: "stop.fill",
-                        tint: palette.critical,
-                        disabled: isBusy
-                    ) {
-                        Task { await runDockerAction(.stop, on: container) }
-                    }
-                } else {
-                    dockerActionButton(
-                        title: "Start",
-                        symbol: "play.fill",
-                        tint: palette.healthy,
-                        disabled: isBusy
-                    ) {
-                        Task { await runDockerAction(.start, on: container) }
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    dockerActionButtons(for: container, isBusy: isBusy)
+                    Spacer(minLength: 0)
                 }
 
-                dockerActionButton(
-                    title: "Restart",
-                    symbol: "arrow.clockwise",
-                    tint: palette.proBrandAmber,
-                    disabled: isBusy
-                ) {
-                    Task { await runDockerAction(.restart, on: container) }
+                FlowLayout(spacing: 8) {
+                    dockerActionButtons(for: container, isBusy: isBusy)
                 }
-
-                dockerActionButton(
-                    title: "Recent Logs",
-                    symbol: "doc.text",
-                    tint: secondaryInk,
-                    disabled: isBusy
-                ) {
-                    AppHaptics.impact(.light)
-                    logsTarget = LogsTarget(container: container)
-                }
-
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.leading, 18)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private func dockerActionButtons(for container: ServerDockerContainer, isBusy: Bool) -> some View {
+        if container.isRunning {
+            dockerActionButton(
+                title: "Stop",
+                symbol: "stop.fill",
+                tint: palette.critical,
+                disabled: isBusy
+            ) {
+                Task { await runDockerAction(.stop, on: container) }
+            }
+        } else {
+            dockerActionButton(
+                title: "Start",
+                symbol: "play.fill",
+                tint: palette.healthy,
+                disabled: isBusy
+            ) {
+                Task { await runDockerAction(.start, on: container) }
+            }
+        }
+
+        dockerActionButton(
+            title: "Restart",
+            symbol: "arrow.clockwise",
+            tint: palette.proBrandAmber,
+            disabled: isBusy
+        ) {
+            Task { await runDockerAction(.restart, on: container) }
+        }
+
+        dockerActionButton(
+            title: "Recent Logs",
+            symbol: "doc.text",
+            tint: secondaryInk,
+            disabled: isBusy
+        ) {
+            AppHaptics.impact(.light)
+            logsTarget = LogsTarget(container: container)
+        }
     }
 
     private func dockerActionButton(
@@ -708,6 +749,8 @@ struct ServerPulseSheet: View {
         } label: {
             Label(title, systemImage: symbol)
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(tint)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)

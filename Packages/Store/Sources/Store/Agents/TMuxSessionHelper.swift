@@ -402,6 +402,31 @@ public enum TMuxSessionHelper {
         return (innerCommand: "sh -lc \(shellQuote(innerScript))", fallbackScript: fallbackScript)
     }
 
+    /// Builds a shell-agnostic command line (`sh -lc '...'`) suitable for sending directly to an
+    /// interactive login shell (`zsh`, `bash`, `sh`, `fish`) after an AI agent CLI has exited,
+    /// changing into `workingDirectory` and relaunching `agent` cleanly.
+    public static func relaunchInShellCommand(
+        agent: AIAgentDescriptor,
+        workingDirectory: String,
+        extraArgs: String = ""
+    ) -> String {
+        let commandParts = [agent.command, agent.defaultArgs, extraArgs]
+            .map {
+                $0.replacingOccurrences(of: "\0", with: "")
+                    .replacingOccurrences(of: "\r", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+        let agentCmd = commandParts.isEmpty ? "\"${SHELL:-sh}\"" : commandParts.joined(separator: " ")
+        let dirExpr = shellPathExpression(for: workingDirectory)
+        let pathExport = "export PATH=\"\(standardPATH):$PATH\""
+        let innerPathPrefix = agentCmd.contains("export PATH=") ? "" : "\(pathExport); "
+        let script =
+            "\(innerPathPrefix)cd -- \(dirExpr) && \(agentCmd); _st=$?; printf \"\\n[agent exited (%s) - starting shell]\\n\" \"$_st\""
+        return "sh -lc \(shellQuote(script))"
+    }
+
     public static func launchOrAttachCommand(
         agent: AIAgentDescriptor,
         workingDirectory: String,

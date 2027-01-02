@@ -6,6 +6,9 @@ import UIKit
 
 /// DigitalOcean Droplet dashboard, 1-tap SSH launchpad, host sync, and droplet lifecycle sheet.
 struct DigitalOceanView: View {
+    static let maxNewDropletPollAttempts = 10
+    static let newDropletPollIntervalSeconds = 3
+
     private struct DropletDNSTarget: Identifiable {
         let id: Int
         let name: String
@@ -45,6 +48,23 @@ struct DigitalOceanView: View {
     @State private var showingCreateSheet = false
     @State private var confirmingDestroy: DODroplet?
     @State private var dnsTarget: DropletDNSTarget?
+
+    nonisolated static func dropletsNeedIPv4Polling(_ droplets: [DODroplet]) -> Bool {
+        droplets.contains { droplet in
+            let hasIP = !(droplet.publicIPv4?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            return droplet.status.lowercased() == "new" && !hasIP
+        }
+    }
+
+    private var pendingNewDropletIDs: [Int] {
+        droplets
+            .filter { droplet in
+                let hasIP = !(droplet.publicIPv4?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                return droplet.status.lowercased() == "new" && !hasIP
+            }
+            .map(\.id)
+            .sorted()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -101,7 +121,9 @@ struct DigitalOceanView: View {
         .sheet(isPresented: $showingCreateSheet) {
             CreateDropletSheet(
                 onCreated: { newDroplet in
-                    if !droplets.contains(where: { $0.id == newDroplet.id }) {
+                    if let existingIdx = droplets.firstIndex(where: { $0.id == newDroplet.id }) {
+                        droplets[existingIdx] = newDroplet
+                    } else {
                         droplets.insert(newDroplet, at: 0)
                     }
                     Task { await loadDroplets(showSpinner: false) }
@@ -115,7 +137,7 @@ struct DigitalOceanView: View {
                 initialIP: target.ip,
                 defaultSubdomain: Self.sanitizedSubdomain(from: target.name)
             ) { record in
-                statusBanner = "Created A record \(record.name) → \(record.content)"
+                statusBanner = "Pointed A record \(record.name) → \(record.content)"
             }
             .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
             .tint(theme.accentColor)
@@ -249,6 +271,9 @@ struct DigitalOceanView: View {
         .refreshable {
             await loadDroplets(showSpinner: false)
         }
+        .task(id: pendingNewDropletIDs) {
+            await pollPendingNewDropletsIfNeeded()
+        }
         .overlay {
             if isLoading && droplets.isEmpty {
                 ProgressView("Loading Droplets…")
@@ -264,6 +289,35 @@ struct DigitalOceanView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
+            }
+        }
+    }
+
+    private func pollPendingNewDropletsIfNeeded() async {
+        guard !pendingNewDropletIDs.isEmpty, authState.hasDigitalOceanToken else { return }
+        for _ in 0..<Self.maxNewDropletPollAttempts {
+            do {
+                try await Task.sleep(for: .seconds(Self.newDropletPollIntervalSeconds))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, Self.dropletsNeedIPv4Polling(droplets) else { return }
+            guard let token = DigitalOceanTokenStore.read() else {
+                authState.refresh()
+                return
+            }
+            do {
+                let latest = try await DigitalOceanClient(token: token).listDroplets()
+                guard !Task.isCancelled else { return }
+                droplets = latest
+                if !Self.dropletsNeedIPv4Polling(latest) {
+                    return
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                // Transient polling hiccup: try remaining attempts quietly without clobbering existing list.
+                continue
             }
         }
     }
@@ -392,7 +446,7 @@ struct DigitalOceanView: View {
 
                 Spacer(minLength: 8)
 
-                if isBusy {
+                if isBusy || (!hasIP && droplet.status.lowercased() == "new") {
                     ProgressView()
                         .controlSize(.small)
                 } else if hasIP {
@@ -706,6 +760,13 @@ struct DigitalOceanView: View {
 
 /// Sheet for provisioning a new DigitalOcean Droplet with optional Cloudflare DNS record creation.
 struct CreateDropletSheet: View {
+    nonisolated static let noSSHKeysWarningMessage =
+        "No SSH keys selected — DigitalOcean will email a root password."
+
+    nonisolated static func requiresNoSSHKeyConfirmation(selectedKeyIDs: Set<Int>) -> Bool {
+        selectedKeyIDs.isEmpty
+    }
+
     let onCreated: (DODroplet) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -728,6 +789,7 @@ struct CreateDropletSheet: View {
     @State private var selectedSizeSlug = ""
     @State private var selectedImageID: Int?
     @State private var selectedKeyIDs: Set<Int> = []
+    @State private var confirmingCreateWithoutKeys = false
 
     @State private var pointDNS = false
     @State private var cfZones: [CFZone] = []
@@ -871,8 +933,11 @@ struct CreateDropletSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
                         AppHaptics.impact(.light)
-                        createTask?.cancel()
-                        createTask = Task { await createDroplet() }
+                        if Self.requiresNoSSHKeyConfirmation(selectedKeyIDs: selectedKeyIDs) {
+                            confirmingCreateWithoutKeys = true
+                        } else {
+                            startCreateDropletTask()
+                        }
                     } label: {
                         if isCreating && dnsWaitTask == nil {
                             ProgressView()
@@ -883,6 +948,14 @@ struct CreateDropletSheet: View {
                     }
                     .disabled(!canCreate)
                 }
+            }
+            .alert("Create Without SSH Keys?", isPresented: $confirmingCreateWithoutKeys) {
+                Button("Create Without SSH Key") {
+                    startCreateDropletTask()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(Self.noSSHKeysWarningMessage)
             }
             .task {
                 await loadOptions()
@@ -899,6 +972,11 @@ struct CreateDropletSheet: View {
                 }
             }
         }
+    }
+
+    private func startCreateDropletTask() {
+        createTask?.cancel()
+        createTask = Task { await createDroplet() }
     }
 
     @ViewBuilder
@@ -992,6 +1070,13 @@ struct CreateDropletSheet: View {
                 }
             }
 
+            if selectedKeyIDs.isEmpty {
+                Label(Self.noSSHKeysWarningMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if !unpushedLocalKeys.isEmpty {
                 ForEach(unpushedLocalKeys) { localKey in
                     Button {
@@ -1082,13 +1167,23 @@ struct CreateDropletSheet: View {
 
                     Toggle("Proxy through Cloudflare", isOn: $dnsProxied)
                         .disabled(isCreating)
+
+                    if dnsProxied {
+                        Label(
+                            CloudflareDNSFormatter.proxySSHWarningMessage,
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         } header: {
             Text("Cloudflare DNS (Optional)")
         } footer: {
             if pointDNS {
-                Text("Creates an A record automatically once DigitalOcean assigns the Droplet's IPv4 address.")
+                Text("Creates or updates an A record automatically once DigitalOcean assigns the Droplet's IPv4 address.")
             }
         }
         .listRowBackground(listRowFill)
@@ -1172,7 +1267,7 @@ struct CreateDropletSheet: View {
 
     private func applyDefaultSelectedKeys(from loadedKeys: [DOSSHKey]) {
         guard selectedKeyIDs.isEmpty else { return }
-        let localNormalized = Set(localKeys.map { CloudHostSync.normalizePublicKey($0.publicKey) })
+        let localNormalized = Set(localKeys.map { CloudHostSync.normalizePublicKey($0.publicKey) }.filter { !$0.isEmpty })
         let matchingAccountKeys = loadedKeys.filter {
             localNormalized.contains(CloudHostSync.normalizePublicKey($0.publicKey))
         }
@@ -1287,9 +1382,12 @@ struct CreateDropletSheet: View {
     ) async {
         if let ip = droplet.publicIPv4?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty {
             do {
-                _ = try await cfClient.createDNSRecord(
+                _ = try await CloudflareDNSFormatter.upsertARecord(
+                    client: cfClient,
                     zoneID: zone.id,
-                    record: CFDNSRecordInput(type: "A", name: fqdn, content: ip, proxied: proxied)
+                    fqdn: fqdn,
+                    ipv4: ip,
+                    proxied: proxied
                 )
                 isCreating = false
                 dismiss()
@@ -1297,7 +1395,7 @@ struct CreateDropletSheet: View {
                 isCreating = false
             } catch {
                 isCreating = false
-                errorMessage = "Droplet created, but DNS creation failed: \(error.localizedDescription)"
+                errorMessage = "Droplet created, but DNS assignment failed: \(error.localizedDescription)"
             }
             return
         }
@@ -1307,7 +1405,7 @@ struct CreateDropletSheet: View {
             return
         }
 
-        statusMessage = "Droplet created! Waiting for public IPv4 to create \(fqdn)…"
+        statusMessage = "Droplet created! Waiting for public IPv4 to assign \(fqdn)…"
         let waitTask = Task { @MainActor in
             var latestDroplet = droplet
             for _ in 0..<15 {
@@ -1320,9 +1418,12 @@ struct CreateDropletSheet: View {
                     latestDroplet = match
                     createdDropletForFollowUp = match
                     if let ip = match.publicIPv4?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty {
-                        _ = try await cfClient.createDNSRecord(
+                        _ = try await CloudflareDNSFormatter.upsertARecord(
+                            client: cfClient,
                             zoneID: zone.id,
-                            record: CFDNSRecordInput(type: "A", name: fqdn, content: ip, proxied: proxied)
+                            fqdn: fqdn,
+                            ipv4: ip,
+                            proxied: proxied
                         )
                         AppHaptics.notify(.success)
                         dnsWaitTask = nil

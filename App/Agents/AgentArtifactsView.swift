@@ -61,6 +61,12 @@ struct AgentArtifactsView: View {
     @State private var planDraftContent = ""
     @State private var showPlanSavedBadge = false
     @State private var planSavedResetTask: Task<Void, Never>?
+    @State private var showingCustomMarkdownAlert = false
+    @State private var customMarkdownFilename = ""
+
+    // Plans & Files filter state
+    @State private var plansFilterText = ""
+    @State private var filesFilterText = ""
 
     // Commit sheet state
     @State private var showingCommitSheet = false
@@ -83,12 +89,15 @@ struct AgentArtifactsView: View {
     @State private var prTitle = ""
     @State private var prBody = ""
     @State private var prIsDraft = false
+    @State private var prPushBranchFirst = true
 
     // Preview tunnel state
     @State private var previewTarget: PreviewSheetTarget?
     @State private var forwardingPort: Int?
     @State private var ownedForwardIDs: Set<UUID> = []
     @State private var previewActionError: String?
+    @State private var isOtherPortsExpanded = false
+    @State private var customPreviewPortText = ""
 
     init(
         host: Host,
@@ -335,8 +344,8 @@ struct AgentArtifactsView: View {
         } message: { target in
             Text(
                 target.isUntracked
-                    ? "This permanently removes untracked file \(target.path)."
-                    : "This reverts all unstaged changes in \(target.path) back to HEAD."
+                    ? "This permanently removes untracked \(target.path.hasSuffix("/") ? "directory" : "file") \(target.path)."
+                    : "This reverts staged and unstaged changes in \(target.path) back to HEAD."
             )
         }
         .alert(
@@ -401,6 +410,23 @@ struct AgentArtifactsView: View {
             Button("OK") {}
         } message: {
             Text(model.removeWorktreeError ?? "")
+        }
+        .alert("Custom Markdown File", isPresented: $showingCustomMarkdownAlert) {
+            TextField("docs/architecture.md", text: $customMarkdownFilename)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Create") {
+                let requested = customMarkdownFilename
+                customMarkdownFilename = ""
+                Task {
+                    await createOrOpenPlanDocument(filename: requested)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                customMarkdownFilename = ""
+            }
+        } message: {
+            Text("Enter a workspace-relative Markdown path (e.g. docs/architecture.md). Existing files are opened without overwriting.")
         }
     }
 
@@ -1691,7 +1717,11 @@ struct AgentArtifactsView: View {
 
     private var createPRSheet: some View {
         let trimmedTitle = prTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let branch = model.gitSnapshot?.branch.isEmpty == false ? (model.gitSnapshot?.branch ?? "HEAD") : "HEAD"
+        let snapshotBranch = model.gitSnapshot?.branch.isEmpty == false ? (model.gitSnapshot?.branch ?? "HEAD") : "HEAD"
+        let preflightBranch = model.prPreflight?.branchName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let branch = (!preflightBranch.isEmpty && preflightBranch != "HEAD") ? preflightBranch : snapshotBranch
+        let uncommittedCount = model.prPreflight?.uncommittedFileCount ?? (model.gitSnapshot?.files.count ?? 0)
+        let ghUnavailable = model.prPreflight?.needsAgentFallback == true
 
         return NavigationStack {
             Form {
@@ -1737,6 +1767,59 @@ struct AgentArtifactsView: View {
                         Text("GitHub PR")
                     }
                 } else {
+                    if uncommittedCount > 0 {
+                        Section {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(artifactsAccent)
+                                    .padding(.top, 1)
+
+                                Text(
+                                    "\(uncommittedCount) uncommitted \(uncommittedCount == 1 ? "file" : "files") in the working tree won't be included in this PR. Commit your changes first if they belong in this pull request."
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    if let preflight = model.prPreflight, preflight.needsAgentFallback {
+                        Section {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "terminal.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(artifactsAccent)
+
+                                    Text(
+                                        !preflight.isGhInstalled
+                                            ? "GitHub CLI (gh) was not found on this host."
+                                            : "GitHub CLI (gh) is not authenticated on this host (gh auth status failed)."
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                }
+
+                                Button {
+                                    askAgentToPushAndCreatePR(branch: branch, uncommittedCount: uncommittedCount)
+                                } label: {
+                                    Label("Ask Agent to Push & Create PR", systemImage: "sparkles")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(palette.proBrandAmberButtonInk)
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .tint(artifactsAccent)
+                            }
+                            .padding(.vertical, 2)
+                        } header: {
+                            Text("GitHub CLI Pre-Flight")
+                        }
+                    }
+
                     Section {
                         TextField("Pull request title…", text: $prTitle)
                             .textInputAutocapitalization(.sentences)
@@ -1747,12 +1830,25 @@ struct AgentArtifactsView: View {
                             .textInputAutocapitalization(.sentences)
                             .disabled(model.isCreatingPR)
                     } header: {
-                        Text("Pull Request Details")
+                        HStack(spacing: 6) {
+                            Text("Pull Request Details")
+                            if model.isCheckingPRPreflight {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
+                        }
                     } footer: {
-                        Text("Runs gh pr create on branch \(branch).")
+                        Text(
+                            prPushBranchFirst
+                                ? "Runs git push -u origin HEAD && gh pr create on branch \(branch)."
+                                : "Runs gh pr create on branch \(branch)."
+                        )
                     }
 
                     Section {
+                        Toggle("Push current branch to origin", isOn: $prPushBranchFirst)
+                            .disabled(model.isCreatingPR)
+
                         Toggle("Create as Draft PR", isOn: $prIsDraft)
                             .disabled(model.isCreatingPR)
                     }
@@ -1760,14 +1856,31 @@ struct AgentArtifactsView: View {
 
                 if let error = model.createPRError {
                     Section {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(palette.critical)
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(palette.critical)
+
+                            if !ghUnavailable {
+                                Button {
+                                    askAgentToPushAndCreatePR(branch: branch, uncommittedCount: uncommittedCount)
+                                } label: {
+                                    Label("Ask Agent to Push & Create PR", systemImage: "sparkles")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(artifactsAccent)
+                            }
+                        }
                     }
                 }
             }
             .navigationTitle("Create Pull Request")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                await model.loadPRPreflight(using: hostTarget)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.createdPRURL != nil ? "Done" : "Cancel") {
@@ -1775,6 +1888,7 @@ struct AgentArtifactsView: View {
                             prTitle = ""
                             prBody = ""
                             prIsDraft = false
+                            prPushBranchFirst = true
                         }
                         showingCreatePRSheet = false
                     }
@@ -1788,6 +1902,7 @@ struct AgentArtifactsView: View {
                                     title: trimmedTitle,
                                     body: prBody,
                                     isDraft: prIsDraft,
+                                    pushBranchFirst: prPushBranchFirst,
                                     using: hostTarget
                                 )
                                 if url != nil {
@@ -1803,12 +1918,34 @@ struct AgentArtifactsView: View {
                                     .fontWeight(.semibold)
                             }
                         }
-                        .disabled(trimmedTitle.isEmpty || model.isCreatingPR)
+                        .disabled(trimmedTitle.isEmpty || model.isCreatingPR || ghUnavailable)
                     }
                 }
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func askAgentToPushAndCreatePR(branch: String, uncommittedCount: Int) {
+        let prompt = AgentArtifactsHelper.formatCreatePRFallbackPrompt(
+            branch: branch,
+            title: prTitle,
+            body: prBody,
+            isDraft: prIsDraft,
+            uncommittedFileCount: uncommittedCount
+        )
+        AppHaptics.impact(.medium)
+        AgentArtifactsHelper.postDraftPromptNotification(
+            prompt: prompt,
+            itemID: targetAgentItemID
+        )
+        onSendDraftPrompt?(prompt)
+        showingCreatePRSheet = false
+        if !isEmbeddedInspector {
+            dismiss()
+        } else {
+            showCopyBanner("Sent PR request to composer")
+        }
     }
 
     // MARK: - 2. Plans Tab
@@ -1842,12 +1979,25 @@ struct AgentArtifactsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                let filteredPlans = AgentArtifactsHelper.filterPlans(model.plans, query: plansFilterText)
+                let isFiltering = !plansFilterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
                 ScrollView {
                     LazyVStack(spacing: 8) {
+                        artifactsFilterBar(
+                            placeholder: "Filter plans…",
+                            text: $plansFilterText,
+                            accessibilityLabel: "Filter plans"
+                        )
+
                         HStack(spacing: 8) {
-                            Text("\(model.plans.count) \(model.plans.count == 1 ? "document" : "documents")")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
+                            Text(
+                                isFiltering
+                                    ? "\(filteredPlans.count) of \(model.plans.count) documents"
+                                    : "\(model.plans.count) \(model.plans.count == 1 ? "document" : "documents")"
+                            )
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
 
                             Spacer(minLength: 4)
 
@@ -1868,8 +2018,14 @@ struct AgentArtifactsView: View {
                                 .padding(.horizontal, 4)
                         }
 
-                        ForEach(model.plans) { plan in
-                            planRowButton(plan)
+                        if filteredPlans.isEmpty {
+                            filterEmptyState(query: plansFilterText, itemLabel: "plans") {
+                                plansFilterText = ""
+                            }
+                        } else {
+                            ForEach(filteredPlans) { plan in
+                                planRowButton(plan)
+                            }
                         }
                     }
                     .padding(12)
@@ -2062,25 +2218,30 @@ struct AgentArtifactsView: View {
     }
 
     private func newPlanDocMenu(prominent: Bool) -> some View {
-        let options = AgentArtifactsHelper.newDocumentOptions(for: model.agentSlug)
+        let options = AgentArtifactsHelper.newDocumentOptions(
+            for: model.agentSlug,
+            existingPlans: model.plans
+        )
         return Menu {
             ForEach(options) { option in
                 Button {
                     AppHaptics.impact(.light)
                     Task {
-                        if let _ = await model.createDefaultRulesFile(
-                            filename: option.filename,
-                            using: hostTarget
-                        ) {
-                            AppHaptics.notify(.success)
-                            planDraftContent = model.selectedPlanContent ?? ""
-                            isEditingPlan = true
-                            showPlanSavedBadge = false
-                        }
+                        await createOrOpenPlanDocument(filename: option.filename)
                     }
                 } label: {
                     Label(option.title, systemImage: option.symbolName)
                 }
+            }
+
+            Divider()
+
+            Button {
+                AppHaptics.impact(.light)
+                customMarkdownFilename = ""
+                showingCustomMarkdownAlert = true
+            } label: {
+                Label("Custom Markdown File…", systemImage: "doc.badge.plus")
             }
         } label: {
             if model.isCreatingRulesFile {
@@ -2112,6 +2273,25 @@ struct AgentArtifactsView: View {
         .accessibilityLabel("Create new plan or document")
     }
 
+    private func createOrOpenPlanDocument(filename: String) async {
+        guard let _ = await model.createDefaultRulesFile(
+            filename: filename,
+            using: hostTarget
+        ) else {
+            return
+        }
+        showPlanSavedBadge = false
+        if let notice = model.openedExistingPlanNotice {
+            isEditingPlan = false
+            planDraftContent = model.selectedPlanContent ?? ""
+            showCopyBanner(notice)
+        } else {
+            AppHaptics.notify(.success)
+            planDraftContent = model.selectedPlanContent ?? ""
+            isEditingPlan = !model.isSelectedPlanTruncated
+        }
+    }
+
     private func planDetailView(_ plan: ArtifactPlanDocument) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -2123,6 +2303,7 @@ struct AgentArtifactsView: View {
                     model.savePlanError = nil
                     model.selectedPlan = nil
                     model.selectedPlanContent = nil
+                    model.isSelectedPlanTruncated = false
                     model.planContentError = nil
                 } label: {
                     Label("Plans", systemImage: "chevron.left")
@@ -2154,7 +2335,7 @@ struct AgentArtifactsView: View {
                     AppHaptics.impact(.light)
                     if isEditingPlan {
                         isEditingPlan = false
-                    } else {
+                    } else if !model.isSelectedPlanTruncated {
                         planDraftContent = model.selectedPlanContent ?? ""
                         model.savePlanError = nil
                         isEditingPlan = true
@@ -2166,7 +2347,12 @@ struct AgentArtifactsView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(p3.p3Phosphor)
-                .disabled(model.selectedPlanContent == nil || model.isLoadingPlanContent || model.isSavingPlan)
+                .disabled(
+                    model.selectedPlanContent == nil
+                        || model.isLoadingPlanContent
+                        || model.isSavingPlan
+                        || (model.isSelectedPlanTruncated && !isEditingPlan)
+                )
 
                 Button {
                     if let content = isEditingPlan ? planDraftContent : model.selectedPlanContent {
@@ -2188,13 +2374,17 @@ struct AgentArtifactsView: View {
             Divider()
                 .overlay(palette.hairline)
 
+            if model.isSelectedPlanTruncated && !model.isLoadingPlanContent && model.planContentError == nil {
+                truncationNoticeBanner
+            }
+
             if model.isLoadingPlanContent {
                 loadingPlaceholder("Loading \(plan.fileName)…")
             } else if let error = model.planContentError {
                 errorPlaceholder(title: "Could Not Read Document", message: error) {
                     Task { await model.openPlan(plan, using: hostTarget) }
                 }
-            } else if isEditingPlan {
+            } else if isEditingPlan && !model.isSelectedPlanTruncated {
                 VStack(spacing: 0) {
                     TextEditor(text: $planDraftContent)
                         .font(.system(size: 12, design: .monospaced))
@@ -2264,7 +2454,7 @@ struct AgentArtifactsView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(artifactsAccent)
-                        .disabled(model.isSavingPlan)
+                        .disabled(model.isSavingPlan || model.isSelectedPlanTruncated)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -2298,79 +2488,104 @@ struct AgentArtifactsView: View {
                     message: "Recently modified files in \(model.workingDirectory) appear here."
                 )
             } else {
+                let filteredFiles = AgentArtifactsHelper.filterFiles(model.files, query: filesFilterText)
+                let isFiltering = !filesFilterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        ForEach(model.files) { file in
-                            Button {
-                                AppHaptics.impact(.light)
-                                Task { await model.openFile(file, using: hostTarget) }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    if let badge = file.gitStatusBadge {
-                                        statusBadge(badge)
-                                    } else if file.isImage {
-                                        imageIconBadge
-                                    } else {
-                                        Image(systemName: "doc.text")
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 26)
-                                    }
+                        artifactsFilterBar(
+                            placeholder: "Filter files…",
+                            text: $filesFilterText,
+                            accessibilityLabel: "Filter files"
+                        )
 
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 5) {
-                                            Text(file.fileName)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
+                        if isFiltering {
+                            HStack {
+                                Text("\(filteredFiles.count) of \(model.files.count) files")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 4)
+                        }
 
-                                            if file.source == .antigravityBrain {
-                                                let badgeTint = file.isCurrentSession ? p3.p31Mint : p3.lavenderKeyword
-                                                Text(file.isCurrentSession ? "This Session" : "Artifact")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundStyle(badgeTint)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(palette.pillFill(for: badgeTint), in: Capsule())
-                                            } else if file.isImage && file.gitStatusBadge != nil {
-                                                Image(systemName: "photo")
-                                                    .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(artifactsAccent)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(palette.pillFill(for: artifactsAccent), in: Capsule())
-                                            }
+                        if filteredFiles.isEmpty {
+                            filterEmptyState(query: filesFilterText, itemLabel: "files") {
+                                filesFilterText = ""
+                            }
+                        } else {
+                            ForEach(filteredFiles) { file in
+                                Button {
+                                    AppHaptics.impact(.light)
+                                    Task { await model.openFile(file, using: hostTarget) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        if let badge = file.gitStatusBadge {
+                                            statusBadge(badge)
+                                        } else if file.isImage {
+                                            imageIconBadge
+                                        } else {
+                                            Image(systemName: "doc.text")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 26)
                                         }
 
-                                        Text(file.displaySubtitle)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 5) {
+                                                Text(file.fileName)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+
+                                                if file.source == .antigravityBrain {
+                                                    let badgeTint = file.isCurrentSession ? p3.p31Mint : p3.lavenderKeyword
+                                                    Text(file.isCurrentSession ? "This Session" : "Artifact")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                        .foregroundStyle(badgeTint)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 1.5)
+                                                        .background(palette.pillFill(for: badgeTint), in: Capsule())
+                                                } else if file.isImage && file.gitStatusBadge != nil {
+                                                    Image(systemName: "photo")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(artifactsAccent)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(palette.pillFill(for: artifactsAccent), in: Capsule())
+                                                }
+                                            }
+
+                                            Text(file.displaySubtitle)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+
+                                        Spacer(minLength: 6)
+
+                                        if !file.formattedSize.isEmpty {
+                                            Text(file.formattedSize)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
                                     }
-
-                                    Spacer(minLength: 6)
-
-                                    if !file.formattedSize.isEmpty {
-                                        Text(file.formattedSize)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                                            .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+                                    )
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
-                                        .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
-                                )
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                     .padding(12)
@@ -2389,6 +2604,7 @@ struct AgentArtifactsView: View {
                     AppHaptics.impact(.light)
                     model.selectedFile = nil
                     model.selectedFileContent = nil
+                    model.isSelectedFileTruncated = false
                     model.selectedFileImageData = nil
                     model.selectedFileImage = nil
                     model.fileContentError = nil
@@ -2440,6 +2656,10 @@ struct AgentArtifactsView: View {
 
             Divider()
                 .overlay(palette.hairline)
+
+            if model.isSelectedFileTruncated && !file.isImage && !model.isLoadingFileContent && model.fileContentError == nil {
+                truncationNoticeBanner
+            }
 
             if model.isLoadingFileContent {
                 loadingPlaceholder("Loading \(file.fileName)…")
@@ -2513,27 +2733,151 @@ struct AgentArtifactsView: View {
         }
     }
 
+    private var truncationNoticeBanner: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(artifactsAccent)
+
+                Text("Showing first 128 KB — editing disabled to prevent file truncation")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(cardSurface)
+
+            Divider()
+                .overlay(palette.hairline)
+        }
+    }
+
+    private func artifactsFilterBar(
+        placeholder: String,
+        text: Binding<String>,
+        accessibilityLabel: String
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(p3.calmMutedText)
+
+            TextField(placeholder, text: text)
+                .font(.caption)
+                .foregroundStyle(p3.warmIvory)
+                .tint(artifactsAccent)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .accessibilityLabel(accessibilityLabel)
+
+            if !text.wrappedValue.isEmpty {
+                Button {
+                    AppHaptics.impact(.light)
+                    text.wrappedValue = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(p3.calmMutedText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear filter")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            recessedWellSurface,
+            in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                .strokeBorder(p3.subtleCardBorder, lineWidth: 0.75)
+        )
+    }
+
+    private func filterEmptyState(
+        query: String,
+        itemLabel: String,
+        onClear: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: 8) {
+            Text("No \(itemLabel) matching “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            Button("Clear Filter") {
+                AppHaptics.impact(.light)
+                onClear()
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(artifactsAccent)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+    }
+
     // MARK: - 4. Preview Tab
+
+    private var parsedCustomPreviewPort: Int? {
+        let trimmed = customPreviewPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = UInt16(trimmed), port > 0 else { return nil }
+        return Int(port)
+    }
 
     private var previewTabView: some View {
         Group {
-            if model.isLoadingPreview && model.devServers.isEmpty {
+            if model.isLoadingPreview && model.devServers.isEmpty && model.otherListeningPorts.isEmpty {
                 loadingPlaceholder("Scanning listening dev servers…")
-            } else if let error = model.previewError, model.devServers.isEmpty {
+            } else if let error = model.previewError, model.devServers.isEmpty && model.otherListeningPorts.isEmpty {
                 errorPlaceholder(title: "Could Not Scan Ports", message: error) {
                     Task { await model.loadPreview(using: hostTarget) }
                 }
-            } else if model.devServers.isEmpty {
-                emptyPlaceholder(
-                    symbol: "safari",
-                    title: "No Active Dev Servers",
-                    message: "Listening local dev servers (e.g. Vite :5173, Next.js :3000, FastAPI :8000, preview :4173) auto-appear here when running on \(host.label.isEmpty ? host.hostname : host.label)."
-                )
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 10) {
-                        ForEach(model.devServers) { server in
-                            devServerCard(server)
+                    LazyVStack(spacing: 12) {
+                        if model.devServers.isEmpty {
+                            noActiveDevServersCard
+                        } else {
+                            ForEach(model.devServers) { server in
+                                devServerCard(server)
+                            }
+                        }
+
+                        customPreviewPortCard
+
+                        if !model.otherListeningPorts.isEmpty {
+                            DisclosureGroup(isExpanded: $isOtherPortsExpanded) {
+                                LazyVStack(spacing: 8) {
+                                    ForEach(model.otherListeningPorts) { otherPort in
+                                        devServerCard(otherPort)
+                                    }
+                                }
+                                .padding(.top, 8)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "network")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(p3.calmMutedText)
+                                    Text("Other Listening Ports (\(model.otherListeningPorts.count))")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .tint(p3.calmMutedText)
+                            .padding(12)
+                            .background(
+                                cardSurface,
+                                in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                                    .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+                            )
                         }
                     }
                     .padding(12)
@@ -2545,9 +2889,98 @@ struct AgentArtifactsView: View {
         }
     }
 
+    private var noActiveDevServersCard: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "safari")
+                .font(.title2.weight(.medium))
+                .foregroundStyle(p3.calmMutedText)
+
+            Text("No Active Dev Servers")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+
+            Text(
+                "Listening local dev servers (e.g. Vite :5173, Next.js :3000, FastAPI :8000, preview :4173) auto-appear here when running on \(host.label.isEmpty ? host.hostname : host.label)."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 20)
+        .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+        )
+    }
+
+    private var customPreviewPortCard: some View {
+        let customPort = parsedCustomPreviewPort
+        let isForwardingCustom = customPort != nil && forwardingPort == customPort
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("Custom Port…", systemImage: "arrow.left.arrow.right.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                TextField("Port (e.g. 3000)", text: $customPreviewPortText)
+                    .keyboardType(.numberPad)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(p3.warmIvory)
+                    .tint(artifactsAccent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        recessedWellSurface,
+                        in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                            .strokeBorder(p3.subtleCardBorder, lineWidth: 0.75)
+                    )
+
+                Button {
+                    guard let port = customPort else { return }
+                    AppHaptics.impact(.light)
+                    let target = DetectedDevServer(
+                        port: port,
+                        processName: "Custom Port",
+                        address: "127.0.0.1",
+                        isLikelyDevServer: true
+                    )
+                    Task { await openPreview(for: target) }
+                } label: {
+                    if isForwardingCustom {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(palette.proBrandAmberButtonInk)
+                    } else {
+                        Label("Open", systemImage: "safari")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(customPort == nil ? Color.secondary : palette.proBrandAmberButtonInk)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(artifactsAccent)
+                .disabled(customPort == nil || forwardingPort != nil)
+            }
+        }
+        .padding(12)
+        .background(cardSurface, in: RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ProDesign.Radius.innerCard, style: .continuous)
+                .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+        )
+    }
+
     private func devServerCard(_ server: DetectedDevServer) -> some View {
         let accent = server.isLikelyDevServer ? artifactsAccent : palette.neutral
         let isForwarding = forwardingPort == server.port
+        let portString = String(server.port)
 
         return HStack(spacing: 12) {
             ProSquircleIcon(
@@ -2556,7 +2989,7 @@ struct AgentArtifactsView: View {
                 size: .row,
                 emphasis: server.isLikelyDevServer ? .selected : .standard,
                 theme: theme,
-                statusLED: palette.healthy
+                statusLED: server.isLikelyDevServer ? palette.healthy : nil
             )
 
             VStack(alignment: .leading, spacing: 3) {
@@ -2566,7 +2999,7 @@ struct AgentArtifactsView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    Text(":\(server.port)")
+                    Text(":\(portString)")
                         .font(.system(.caption, design: .monospaced).weight(.bold))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 7)
@@ -2616,7 +3049,7 @@ struct AgentArtifactsView: View {
             }
             Button("Copy SSH Tunnel Command", systemImage: "terminal") {
                 let userPrefix = host.username.isEmpty ? "" : "\(host.username)@"
-                let cmd = "ssh -L \(server.port):127.0.0.1:\(server.port) \(userPrefix)\(host.hostname)"
+                let cmd = "ssh -L \(portString):127.0.0.1:\(portString) \(userPrefix)\(host.hostname)"
                 copyText(cmd, feedback: "Copied tunnel command")
             }
         }
@@ -2786,22 +3219,34 @@ struct AgentArtifactsView: View {
 
     private func openPreview(for server: DetectedDevServer) async {
         guard let port16 = UInt16(exactly: server.port), port16 > 0 else { return }
+        let portString = String(server.port)
 
-        // If we have an active SSHConnection, create an ephemeral -L tunnel so remote localhost works in-app.
+        // If we have an active SSHConnection, reuse an existing local forward or create an ephemeral -L tunnel.
         if let connection = activeSSHConnection {
             forwardingPort = server.port
             defer { forwardingPort = nil }
             do {
-                let remoteHost = server.address == "::1" ? "::1" : "127.0.0.1"
-                let rule = PortForwardRule(
-                    name: "\(server.processName) :\(server.port)",
-                    localPort: 0,
-                    remoteHost: remoteHost,
-                    remotePort: port16
-                )
-                let active = try await connection.startLocalForward(rule)
-                ownedForwardIDs.insert(active.id)
-                if let url = URL(string: "http://127.0.0.1:\(active.boundLocalPort)") {
+                let activeForwards = await connection.activePortForwards()
+                let boundLocalPort: UInt16
+                if let existing = AgentArtifactsHelper.matchingActiveLocalForward(
+                    forRemotePort: port16,
+                    in: activeForwards
+                ) {
+                    boundLocalPort = existing.boundLocalPort
+                } else {
+                    let remoteHost = server.address == "::1" ? "::1" : "127.0.0.1"
+                    let rule = PortForwardRule(
+                        name: "\(server.processName) :\(portString)",
+                        localPort: 0,
+                        remoteHost: remoteHost,
+                        remotePort: port16
+                    )
+                    let active = try await connection.startLocalForward(rule)
+                    ownedForwardIDs.insert(active.id)
+                    boundLocalPort = active.boundLocalPort
+                }
+
+                if let url = URL(string: "http://127.0.0.1:\(String(boundLocalPort))") {
                     presentPreviewURL(url)
                 }
                 return
@@ -2813,7 +3258,7 @@ struct AgentArtifactsView: View {
 
         // Detached mode (no LiveSession): open directly if localhost or reachable host URL.
         let isLocalHost = ["127.0.0.1", "localhost", "::1"].contains(host.hostname.lowercased())
-        let targetURLString = isLocalHost ? server.urlString : "http://\(host.hostname):\(server.port)"
+        let targetURLString = isLocalHost ? server.urlString : "http://\(host.hostname):\(portString)"
         if let url = URL(string: targetURLString) {
             presentPreviewURL(url)
         }

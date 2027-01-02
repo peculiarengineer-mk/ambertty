@@ -125,11 +125,12 @@ final class KeychainHostedTests: XCTestCase {
         addLocalAlongside("local")
         XCTAssertEqual(try keychain.readAll(service: service).count, 2)
         XCTAssertEqual(try keychain.read(service: service, account: account), Data("synced".utf8))
+        // Promoting local -> synchronizable overwrites any stale cloud value with the newer local secret via SecItemUpdate.
         try keychain.setSynchronizable(true, service: service, account: account)
         let all = try keychain.readAll(service: service)
         XCTAssertEqual(all.count, 1)
         XCTAssertEqual(all.first?.synchronizable, true)
-        XCTAssertEqual(all.first?.data, Data("synced".utf8))
+        XCTAssertEqual(all.first?.data, Data("local".utf8))
     }
 
     func testKnownHostsTrustLookupForget() throws {

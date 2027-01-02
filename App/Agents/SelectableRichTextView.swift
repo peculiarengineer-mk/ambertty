@@ -1,6 +1,10 @@
+import ObjectiveC
 import SwiftUI
 import TermUI
 import UIKit
+
+private nonisolated(unsafe) var unscaledFontBaseSizeAssociationKey: UInt8 = 0
+private nonisolated(unsafe) var unscaledFontTextStyleAssociationKey: UInt8 = 0
 
 /// Non-scrolling, read-only `UITextView` subclass that provides native iOS granular word/phrase
 /// text selection handles without stealing scroll gestures from outer `ScrollView` / `LazyVStack` containers.
@@ -163,6 +167,7 @@ struct SelectableRichTextView: UIViewRepresentable {
         fileprivate let content: SourceContent
         let baseFontName: String
         let baseFontSize: CGFloat
+        let preferredContentSizeCategory: UIContentSizeCategory
         let baseColor: ResolvedRGBA
         let linkColor: ResolvedRGBA
         let lineSpacing: CGFloat
@@ -240,12 +245,27 @@ struct SelectableRichTextView: UIViewRepresentable {
 
     // MARK: - Dynamic Type Font Helpers
 
+    private static let knownStandardTextStyles: Set<UIFont.TextStyle> = [
+        .largeTitle,
+        .title1,
+        .title2,
+        .title3,
+        .headline,
+        .subheadline,
+        .body,
+        .callout,
+        .footnote,
+        .caption1,
+        .caption2,
+    ]
+
     /// Returns a Dynamic-Type-scaled `UIFont` matching SwiftUI's text styles, weights, and designs without double-scaling.
     static func scaledFont(
         textStyle: UIFont.TextStyle,
         weight: UIFont.Weight? = nil,
         design: UIFontDescriptor.SystemDesign = .default,
-        italic: Bool = false
+        italic: Bool = false,
+        compatibleWith traitCollection: UITraitCollection? = nil
     ) -> UIFont {
         let largeTraits = UITraitCollection(preferredContentSizeCategory: .large)
         let baseSize = UIFontDescriptor
@@ -268,90 +288,225 @@ struct SelectableRichTextView: UIViewRepresentable {
         }
 
         if italic {
-            font = applyingSymbolicTraits(.traitItalic, to: font)
+            let combined = font.fontDescriptor.symbolicTraits.union(.traitItalic)
+            if let italicDescriptor = font.fontDescriptor.withSymbolicTraits(combined) {
+                font = UIFont(descriptor: italicDescriptor, size: baseSize)
+            }
         }
 
-        return UIFontMetrics(forTextStyle: textStyle).scaledFont(for: font)
+        let scaled: UIFont
+        if let traitCollection {
+            scaled = UIFontMetrics(forTextStyle: textStyle).scaledFont(for: font, compatibleWith: traitCollection)
+        } else {
+            scaled = UIFontMetrics(forTextStyle: textStyle).scaledFont(for: font)
+        }
+        recordUnscaledMetadata(on: scaled, baseSize: baseSize, textStyle: textStyle)
+        return scaled
     }
 
-    private static func applyingSymbolicTraits(
+    /// Re-scales an existing `UIFont` for `traitCollection` without losing traits or double-scaling.
+    static func rescaledFont(
+        _ font: UIFont,
+        compatibleWith traitCollection: UITraitCollection?
+    ) -> UIFont {
+        guard let traitCollection,
+              traitCollection.preferredContentSizeCategory != .unspecified else {
+            return font
+        }
+        let baseSize = unscaledBasePointSize(of: font)
+        let associatedStyle = associatedTextStyle(of: font)
+        let traits = font.fontDescriptor.symbolicTraits
+        let existingTraitsDict = font.fontDescriptor.object(forKey: .traits) as? [UIFontDescriptor.TraitKey: Any]
+        let weightRaw = (existingTraitsDict?[.weight] as? CGFloat) ?? UIFont.Weight.regular.rawValue
+        var unscaled: UIFont = traits.contains(.traitMonoSpace)
+            ? UIFont.monospacedSystemFont(ofSize: baseSize, weight: UIFont.Weight(rawValue: weightRaw))
+            : UIFont.systemFont(ofSize: baseSize, weight: UIFont.Weight(rawValue: weightRaw))
+        if !traits.isEmpty, let desc = unscaled.fontDescriptor.withSymbolicTraits(traits) {
+            unscaled = UIFont(descriptor: desc, size: baseSize)
+        }
+        let scaled: UIFont
+        if let style = associatedStyle ?? (font.fontDescriptor.object(forKey: .textStyle) as? UIFont.TextStyle),
+           knownStandardTextStyles.contains(style) {
+            scaled = UIFontMetrics(forTextStyle: style).scaledFont(for: unscaled, compatibleWith: traitCollection)
+            recordUnscaledMetadata(on: scaled, baseSize: baseSize, textStyle: style)
+        } else {
+            scaled = UIFontMetrics.default.scaledFont(for: unscaled, compatibleWith: traitCollection)
+            recordUnscaledMetadata(on: scaled, baseSize: baseSize, textStyle: nil)
+        }
+        return scaled
+    }
+
+    /// Applies symbolic traits (e.g. `.traitBold`, `.traitItalic`) while wrapping the resulting `UIFont`
+    /// with `UIFontMetrics.default.scaledFont(for:)` so bold and italic Markdown spans scale dynamically with Dynamic Type.
+    static func applyingSymbolicTraits(
         _ traits: UIFontDescriptor.SymbolicTraits,
-        to font: UIFont
+        to font: UIFont,
+        compatibleWith traitCollection: UITraitCollection? = nil
     ) -> UIFont {
         guard !traits.isEmpty else { return font }
         let combined = font.fontDescriptor.symbolicTraits.union(traits)
-        if let descriptor = font.fontDescriptor.withSymbolicTraits(combined) {
-            return UIFont(descriptor: descriptor, size: font.pointSize)
+        let baseSize = unscaledBasePointSize(of: font)
+
+        let existingTraitsDict = font.fontDescriptor.object(forKey: .traits) as? [UIFontDescriptor.TraitKey: Any]
+        let existingWeightRaw = (existingTraitsDict?[.weight] as? CGFloat) ?? UIFont.Weight.regular.rawValue
+        let resolvedWeight: UIFont.Weight = combined.contains(.traitBold)
+            ? UIFont.Weight(rawValue: max(existingWeightRaw, UIFont.Weight.bold.rawValue))
+            : UIFont.Weight(rawValue: existingWeightRaw)
+
+        var unscaledFont: UIFont = combined.contains(.traitMonoSpace)
+            ? UIFont.monospacedSystemFont(ofSize: baseSize, weight: resolvedWeight)
+            : UIFont.systemFont(ofSize: baseSize, weight: resolvedWeight)
+
+        if let descriptor = unscaledFont.fontDescriptor.withSymbolicTraits(combined) {
+            unscaledFont = UIFont(descriptor: descriptor, size: baseSize)
+        } else if let fallbackDescriptor = font.fontDescriptor.withSymbolicTraits(combined) {
+            var cleanAttributes = fallbackDescriptor.fontAttributes
+            cleanAttributes.removeValue(forKey: .textStyle)
+            let stripped = UIFontDescriptor(fontAttributes: cleanAttributes)
+            unscaledFont = UIFont(descriptor: stripped, size: baseSize)
         }
-        return font
+
+        let scaled: UIFont
+        if let traitCollection {
+            scaled = UIFontMetrics.default.scaledFont(for: unscaledFont, compatibleWith: traitCollection)
+        } else {
+            scaled = UIFontMetrics.default.scaledFont(for: unscaledFont)
+        }
+        recordUnscaledMetadata(on: scaled, baseSize: baseSize, textStyle: associatedTextStyle(of: font))
+        return scaled
     }
 
-    private static func resolveUIFont(for swiftUIFont: Font, baseFont: UIFont) -> UIFont {
+    private static func recordUnscaledMetadata(
+        on font: UIFont,
+        baseSize: CGFloat,
+        textStyle: UIFont.TextStyle?
+    ) {
+        objc_setAssociatedObject(
+            font,
+            &unscaledFontBaseSizeAssociationKey,
+            NSNumber(value: Double(baseSize)),
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        )
+        if let textStyle {
+            objc_setAssociatedObject(
+                font,
+                &unscaledFontTextStyleAssociationKey,
+                textStyle.rawValue as NSString,
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        }
+    }
+
+    private static func associatedTextStyle(of font: UIFont) -> UIFont.TextStyle? {
+        guard let raw = objc_getAssociatedObject(font, &unscaledFontTextStyleAssociationKey) as? String else {
+            return nil
+        }
+        return UIFont.TextStyle(rawValue: raw)
+    }
+
+    private static func unscaledBasePointSize(of font: UIFont) -> CGFloat {
+        if let number = objc_getAssociatedObject(font, &unscaledFontBaseSizeAssociationKey) as? NSNumber {
+            return CGFloat(number.doubleValue)
+        }
+
+        let largeTraits = UITraitCollection(preferredContentSizeCategory: .large)
+
+        if let style = font.fontDescriptor.object(forKey: .textStyle) as? UIFont.TextStyle,
+           knownStandardTextStyles.contains(style) {
+            return UIFontDescriptor
+                .preferredFontDescriptor(withTextStyle: style, compatibleWith: largeTraits)
+                .pointSize
+        }
+
+        let hasDynamicScaleMetadata = font.fontDescriptor.object(forKey: .textStyle) != nil
+            || font.fontDescriptor.fontAttributes.keys.contains(where: {
+                let lower = $0.rawValue.lowercased()
+                return lower.contains("textstyle") || lower.contains("uiusage")
+            })
+        guard hasDynamicScaleMetadata else {
+            return font.pointSize
+        }
+
+        let metrics = UIFontMetrics.default
+        let reference: CGFloat = 100
+        let largeValue = metrics.scaledValue(for: reference, compatibleWith: largeTraits)
+        let currentValue = metrics.scaledValue(for: reference)
+        guard largeValue > 0, currentValue > 0 else {
+            return font.pointSize
+        }
+        return (font.pointSize * (largeValue / currentValue)).rounded()
+    }
+
+    private static func resolveUIFont(
+        for swiftUIFont: Font,
+        baseFont: UIFont,
+        compatibleWith traitCollection: UITraitCollection? = nil
+    ) -> UIFont {
         if swiftUIFont == .system(.footnote, design: .monospaced).weight(.medium) {
-            return scaledFont(textStyle: .footnote, weight: .medium, design: .monospaced)
+            return scaledFont(textStyle: .footnote, weight: .medium, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .system(.footnote, design: .monospaced).weight(.semibold) {
-            return scaledFont(textStyle: .footnote, weight: .semibold, design: .monospaced)
+            return scaledFont(textStyle: .footnote, weight: .semibold, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .system(.footnote, design: .monospaced).weight(.bold) {
-            return scaledFont(textStyle: .footnote, weight: .bold, design: .monospaced)
+            return scaledFont(textStyle: .footnote, weight: .bold, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .system(.footnote, design: .monospaced) {
-            return scaledFont(textStyle: .footnote, weight: .regular, design: .monospaced)
+            return scaledFont(textStyle: .footnote, weight: .regular, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .subheadline.weight(.semibold) {
-            return scaledFont(textStyle: .subheadline, weight: .semibold)
+            return scaledFont(textStyle: .subheadline, weight: .semibold, compatibleWith: traitCollection)
         }
         if swiftUIFont == .subheadline.weight(.bold) {
-            return scaledFont(textStyle: .subheadline, weight: .bold)
+            return scaledFont(textStyle: .subheadline, weight: .bold, compatibleWith: traitCollection)
         }
         if swiftUIFont == .subheadline.weight(.medium) {
-            return scaledFont(textStyle: .subheadline, weight: .medium)
+            return scaledFont(textStyle: .subheadline, weight: .medium, compatibleWith: traitCollection)
         }
         if swiftUIFont == .subheadline {
-            return scaledFont(textStyle: .subheadline)
+            return scaledFont(textStyle: .subheadline, compatibleWith: traitCollection)
         }
         if swiftUIFont == .footnote.weight(.bold) {
-            return scaledFont(textStyle: .footnote, weight: .bold)
+            return scaledFont(textStyle: .footnote, weight: .bold, compatibleWith: traitCollection)
         }
         if swiftUIFont == .footnote.weight(.semibold) {
-            return scaledFont(textStyle: .footnote, weight: .semibold)
+            return scaledFont(textStyle: .footnote, weight: .semibold, compatibleWith: traitCollection)
         }
         if swiftUIFont == .footnote {
-            return scaledFont(textStyle: .footnote)
+            return scaledFont(textStyle: .footnote, compatibleWith: traitCollection)
         }
         if swiftUIFont == .system(.caption, design: .monospaced).weight(.bold) {
-            return scaledFont(textStyle: .caption1, weight: .bold, design: .monospaced)
+            return scaledFont(textStyle: .caption1, weight: .bold, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .system(.caption, design: .monospaced).weight(.semibold) {
-            return scaledFont(textStyle: .caption1, weight: .semibold, design: .monospaced)
+            return scaledFont(textStyle: .caption1, weight: .semibold, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .system(.caption, design: .monospaced).weight(.medium) {
-            return scaledFont(textStyle: .caption1, weight: .medium, design: .monospaced)
+            return scaledFont(textStyle: .caption1, weight: .medium, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .system(.caption, design: .monospaced) {
-            return scaledFont(textStyle: .caption1, weight: .regular, design: .monospaced)
+            return scaledFont(textStyle: .caption1, weight: .regular, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .system(.caption2, design: .monospaced) {
-            return scaledFont(textStyle: .caption2, weight: .regular, design: .monospaced)
+            return scaledFont(textStyle: .caption2, weight: .regular, design: .monospaced, compatibleWith: traitCollection)
         }
         if swiftUIFont == .caption.weight(.bold) {
-            return scaledFont(textStyle: .caption1, weight: .bold)
+            return scaledFont(textStyle: .caption1, weight: .bold, compatibleWith: traitCollection)
         }
         if swiftUIFont == .caption.weight(.semibold) {
-            return scaledFont(textStyle: .caption1, weight: .semibold)
+            return scaledFont(textStyle: .caption1, weight: .semibold, compatibleWith: traitCollection)
         }
         if swiftUIFont == .caption {
-            return scaledFont(textStyle: .caption1)
+            return scaledFont(textStyle: .caption1, compatibleWith: traitCollection)
         }
         if swiftUIFont == .headline.weight(.bold) {
-            return scaledFont(textStyle: .headline, weight: .bold)
+            return scaledFont(textStyle: .headline, weight: .bold, compatibleWith: traitCollection)
         }
         if swiftUIFont == .headline {
-            return scaledFont(textStyle: .headline)
+            return scaledFont(textStyle: .headline, compatibleWith: traitCollection)
         }
         if swiftUIFont == .body {
-            return scaledFont(textStyle: .body)
+            return scaledFont(textStyle: .body, compatibleWith: traitCollection)
         }
 
         // Fallback heuristic for arbitrary SwiftUI fonts.
@@ -368,15 +523,25 @@ struct SelectableRichTextView: UIViewRepresentable {
             weight = nil
         }
         let isItalicDesc = desc.contains("italic")
+        let basePointSize = unscaledBasePointSize(of: baseFont)
         if isMono {
-            return UIFont.monospacedSystemFont(ofSize: baseFont.pointSize, weight: weight ?? .regular)
+            let rawMono = UIFont.monospacedSystemFont(ofSize: basePointSize, weight: weight ?? .regular)
+            if let traitCollection {
+                return UIFontMetrics.default.scaledFont(for: rawMono, compatibleWith: traitCollection)
+            }
+            return UIFontMetrics.default.scaledFont(for: rawMono)
         }
-        var derived = baseFont
+        var derived = rescaledFont(baseFont, compatibleWith: traitCollection)
         if let weight {
-            derived = UIFont.systemFont(ofSize: baseFont.pointSize, weight: weight)
+            let rawSys = UIFont.systemFont(ofSize: basePointSize, weight: weight)
+            if let traitCollection {
+                derived = UIFontMetrics.default.scaledFont(for: rawSys, compatibleWith: traitCollection)
+            } else {
+                derived = UIFontMetrics.default.scaledFont(for: rawSys)
+            }
         }
         if isItalicDesc {
-            derived = applyingSymbolicTraits(.traitItalic, to: derived)
+            derived = applyingSymbolicTraits(.traitItalic, to: derived, compatibleWith: traitCollection)
         }
         return derived
     }
@@ -394,12 +559,14 @@ struct SelectableRichTextView: UIViewRepresentable {
         isItalic: Bool = false,
         isStrikethrough: Bool = false,
         strikethroughColor: UIColor? = nil,
-        wrapsLines: Bool = true
+        wrapsLines: Bool = true,
+        compatibleWith traitCollection: UITraitCollection? = nil
     ) -> NSAttributedString {
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.lineSpacing = lineSpacing
         paragraphStyle.lineBreakMode = wrapsLines ? .byWordWrapping : .byClipping
 
+        let effectiveBaseFont = rescaledFont(baseFont, compatibleWith: traitCollection)
         let result = NSMutableAttributedString()
 
         for run in attributedString.runs {
@@ -414,13 +581,18 @@ struct SelectableRichTextView: UIViewRepresentable {
             // 1. Font: preserve explicit UIKit or SwiftUI font, otherwise derive from baseFont + markdown intent.
             var resolvedFont: UIFont
             if let existingUIKitFont = piece.attribute(.font, at: 0, effectiveRange: nil) as? UIFont {
-                resolvedFont = existingUIKitFont
+                resolvedFont = rescaledFont(existingUIKitFont, compatibleWith: traitCollection)
             } else if let swiftUIFont = run.font {
-                resolvedFont = resolveUIFont(for: swiftUIFont, baseFont: baseFont)
+                resolvedFont = resolveUIFont(for: swiftUIFont, baseFont: effectiveBaseFont, compatibleWith: traitCollection)
             } else if intent.contains(.code) {
-                resolvedFont = scaledFont(textStyle: .footnote, weight: .medium, design: .monospaced)
+                resolvedFont = scaledFont(
+                    textStyle: .footnote,
+                    weight: .medium,
+                    design: .monospaced,
+                    compatibleWith: traitCollection
+                )
             } else {
-                resolvedFont = baseFont
+                resolvedFont = effectiveBaseFont
             }
 
             var neededTraits: UIFontDescriptor.SymbolicTraits = []
@@ -433,7 +605,11 @@ struct SelectableRichTextView: UIViewRepresentable {
                 neededTraits.insert(.traitItalic)
             }
             if !neededTraits.isEmpty {
-                resolvedFont = applyingSymbolicTraits(neededTraits, to: resolvedFont)
+                resolvedFont = applyingSymbolicTraits(
+                    neededTraits,
+                    to: resolvedFont,
+                    compatibleWith: traitCollection
+                )
             }
             piece.addAttribute(.font, value: resolvedFont, range: fullRange)
 
@@ -494,13 +670,17 @@ struct SelectableRichTextView: UIViewRepresentable {
         isItalic: Bool = false,
         isStrikethrough: Bool = false,
         strikethroughColor: UIColor? = nil,
-        wrapsLines: Bool = true
+        wrapsLines: Bool = true,
+        compatibleWith traitCollection: UITraitCollection? = nil
     ) -> NSAttributedString {
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.lineSpacing = lineSpacing
         paragraphStyle.lineBreakMode = wrapsLines ? .byWordWrapping : .byClipping
 
-        let resolvedFont = isItalic ? applyingSymbolicTraits(.traitItalic, to: baseFont) : baseFont
+        let effectiveBase = rescaledFont(baseFont, compatibleWith: traitCollection)
+        let resolvedFont = isItalic
+            ? applyingSymbolicTraits(.traitItalic, to: effectiveBase, compatibleWith: traitCollection)
+            : effectiveBase
 
         var attributes: [NSAttributedString.Key: Any] = [
             .font: resolvedFont,
@@ -541,6 +721,7 @@ struct SelectableRichTextView: UIViewRepresentable {
             content: source,
             baseFontName: baseFont.fontName,
             baseFontSize: baseFont.pointSize,
+            preferredContentSizeCategory: traits.preferredContentSizeCategory,
             baseColor: ResolvedRGBA(baseColor, traitCollection: traits),
             linkColor: ResolvedRGBA(linkColor, traitCollection: traits),
             lineSpacing: lineSpacing,
@@ -567,7 +748,8 @@ struct SelectableRichTextView: UIViewRepresentable {
                 isItalic: isItalic,
                 isStrikethrough: isStrikethrough,
                 strikethroughColor: strikethroughColor,
-                wrapsLines: wrapsLines
+                wrapsLines: wrapsLines,
+                compatibleWith: traits
             )
         case .plain(let plainText):
             rendered = Self.makeNSAttributedString(
@@ -578,7 +760,8 @@ struct SelectableRichTextView: UIViewRepresentable {
                 isItalic: isItalic,
                 isStrikethrough: isStrikethrough,
                 strikethroughColor: strikethroughColor,
-                wrapsLines: wrapsLines
+                wrapsLines: wrapsLines,
+                compatibleWith: traits
             )
         }
 

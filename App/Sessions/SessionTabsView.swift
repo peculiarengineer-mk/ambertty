@@ -6,6 +6,116 @@ import SSHKit
 import Store
 import TermUI
 
+/// Pure, unit-testable deep-link routing & App Store review gate helpers for `SessionTabsView`.
+enum SessionTabsPolicy {
+    enum AgentDeepLinkDisposition: Equatable, Sendable {
+        case focusExistingLiveSession(UUID)
+        case openAgentRemoteControl(hostID: UUID, sessionName: String, agentSlug: String)
+        case openAgentsTab
+    }
+
+    /// Guards `AppReviewPrompter.recordSuccessfulSession()` so review prompts fire ONLY after a session
+    /// that actually connected closes cleanly and zero live or pending tabs remain open.
+    nonisolated static func shouldRecordSuccessfulSessionOnClose(
+        connectionStatusAtClose: LiveSession.ConnectionStatus,
+        wasEverConnected: Bool,
+        lastDisconnectWasError: Bool,
+        remainingLiveSessionCount: Int,
+        remainingPendingConnectionCount: Int
+    ) -> Bool {
+        guard !lastDisconnectWasError else { return false }
+        guard connectionStatusAtClose == .connected || wasEverConnected else { return false }
+        return remainingLiveSessionCount == 0 && remainingPendingConnectionCount == 0
+    }
+
+    /// Resolves how `SessionTabsView` routes a `.launchAgent` deep link: focusing an already-open
+    /// `LiveSession` tab if present, or opening `AgentRemoteControlView` on `.agents` instead of forcing a raw PTY tab.
+    @MainActor
+    static func resolveLaunchAgentDeepLink(
+        hostID: UUID,
+        hostExists: Bool,
+        isProUnlocked: Bool,
+        agentSlug: String?,
+        sessionName: String?,
+        liveSessions: [LiveSession],
+        cacheDefaults: UserDefaults
+    ) -> AgentDeepLinkDisposition {
+        guard isProUnlocked, hostExists else {
+            return .openAgentsTab
+        }
+
+        let trimmedSession = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedSession.isEmpty {
+            if let existing = liveSessions.first(where: {
+                $0.hostID == hostID && $0.aiAgentContext?.sessionName == trimmedSession
+            }) {
+                return .focusExistingLiveSession(existing.id)
+            }
+            let cachedEntry = AISessionCacheStore.load(defaults: cacheDefaults).first {
+                $0.hostID == hostID && $0.sessionName == trimmedSession
+            }
+            let resolvedSlug = nonEmptyTrimmed(agentSlug)
+                ?? cachedEntry?.agentSlug
+                ?? HostProjectStore.lastAgentID(for: hostID)
+                ?? BuiltInAIAgent.claude.rawValue
+            return .openAgentRemoteControl(
+                hostID: hostID,
+                sessionName: trimmedSession,
+                agentSlug: resolvedSlug
+            )
+        }
+
+        let resolvedSlug = nonEmptyTrimmed(agentSlug)
+            ?? HostProjectStore.lastAgentID(for: hostID)
+            ?? BuiltInAIAgent.claude.rawValue
+        let descriptor = AgentVisuals.agentDescriptor(forSlug: resolvedSlug)
+        let workingDirectory = HostProjectStore.recents(for: hostID).first
+            ?? HostProjectStore.favorites(for: hostID).first
+            ?? "~"
+        let computedSessionName = TMuxSessionHelper.sessionName(
+            agentSlug: descriptor.slug,
+            workingDirectory: workingDirectory
+        )
+
+        if let existing = liveSessions.first(where: {
+            $0.hostID == hostID && $0.aiAgentContext?.sessionName == computedSessionName
+        }) {
+            return .focusExistingLiveSession(existing.id)
+        }
+
+        return .openAgentRemoteControl(
+            hostID: hostID,
+            sessionName: computedSessionName,
+            agentSlug: descriptor.slug
+        )
+    }
+
+    @MainActor
+    static func postOpenAgentControl(
+        hostID: UUID,
+        sessionName: String,
+        agentSlug: String,
+        center: NotificationCenter = .default
+    ) {
+        center.post(
+            name: .termOpenAgentControl,
+            object: nil,
+            userInfo: [
+                "hostID": hostID,
+                "sessionName": sessionName,
+                "agentSlug": agentSlug,
+            ]
+        )
+    }
+
+    private nonisolated static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
 /// Reusable live status dot for tabs, switcher rows, and connected host rows.
 struct ConnectionStatusDot: View {
     let status: LiveSession.ConnectionStatus
@@ -314,6 +424,7 @@ struct SessionTabsView<HostList: View>: View {
     @Environment(ProStore.self) private var proStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @AppStorage(AppearanceSettings.fontSizeKey) private var fontSize = AppearanceSettings.defaultFontSize
@@ -707,6 +818,7 @@ struct SessionTabsView<HostList: View>: View {
                 reconcileSplitState()
             }
             .onAppear {
+                ReconnectCoordinator.bindAppLock(appLock)
                 reconcileSplitState()
                 syncModalPresentationState()
                 consumeAndFocusPendingAgentSessionIfUnlocked()
@@ -726,6 +838,7 @@ struct SessionTabsView<HostList: View>: View {
                 consumePendingNewTabIfNeeded()
             }
             .onChange(of: appLock.isLocked) { _, isLocked in
+                ReconnectCoordinator.bindAppLock(appLock)
                 if !isLocked {
                     consumeAndFocusPendingAgentSessionIfUnlocked()
                     consumePendingDeepLinkIfUnlocked()
@@ -738,6 +851,9 @@ struct SessionTabsView<HostList: View>: View {
                 if let id = note.userInfo?[AgentNotificationManager.sessionIDKey] as? UUID {
                     focusAgentSessionIfUnlocked(id)
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .termDismissModalsForDeepLink)) { _ in
+                dismissModalsForDeepLink()
             }
     }
 
@@ -890,7 +1006,7 @@ struct SessionTabsView<HostList: View>: View {
                 }
                 .padding(.horizontal, 12)
             }
-            .frame(minHeight: 48)
+            .frame(minHeight: verticalSizeClass == .compact ? 40 : 48)
 
             if !theme.isDark {
                 Rectangle()
@@ -1317,6 +1433,7 @@ struct SessionTabsView<HostList: View>: View {
             pendingLaunchCommand: pendingLaunchCommand
         )
         pendingConnections.append(pending)
+        manager.beginPendingConnection()
         tabOrder.append(pendingID)
         if let splitAxis, horizontalSizeClass == .regular, selection != nil {
             splitState.split(with: pendingID, axis: splitAxis)
@@ -1351,7 +1468,11 @@ struct SessionTabsView<HostList: View>: View {
     }
 
     private func completePending(_ pendingID: UUID, liveID: UUID) {
+        let removedCount = pendingConnections.filter { $0.id == pendingID }.count
         pendingConnections.removeAll { $0.id == pendingID }
+        for _ in 0..<removedCount {
+            manager.endPendingConnection()
+        }
         manager.show(liveID, in: windowID)
         if let index = tabOrder.firstIndex(of: pendingID) {
             tabOrder[index] = liveID
@@ -1372,6 +1493,7 @@ struct SessionTabsView<HostList: View>: View {
     private func cancelPending(_ pendingID: UUID) {
         if let index = pendingConnections.firstIndex(where: { $0.id == pendingID }) {
             let pending = pendingConnections.remove(at: index)
+            manager.endPendingConnection()
             pending.model.onConnected = nil
             pending.model.teardown()
         }
@@ -1401,6 +1523,9 @@ struct SessionTabsView<HostList: View>: View {
     private func closeLiveSession(_ live: LiveSession) {
         AppHaptics.impact(.light)
         closingTab = nil
+        let statusAtClose = live.connectionStatus
+        let wasEverConnected = live.wasEverConnected
+        let lastDisconnectWasError = live.lastDisconnectWasError
         live.controller.dismissKeyboard()
         tabOrder.removeAll { $0 == live.id }
         if selection == live.id {
@@ -1415,7 +1540,15 @@ struct SessionTabsView<HostList: View>: View {
         manager.close(live.id)
         reconcileSplitState()
         syncModalPresentationState()
-        AppReviewPrompter.recordSuccessfulSession()
+        if SessionTabsPolicy.shouldRecordSuccessfulSessionOnClose(
+            connectionStatusAtClose: statusAtClose,
+            wasEverConnected: wasEverConnected,
+            lastDisconnectWasError: lastDisconnectWasError,
+            remainingLiveSessionCount: manager.sessions.count,
+            remainingPendingConnectionCount: pendingConnections.count
+        ) {
+            AppReviewPrompter.recordSuccessfulSession()
+        }
     }
 
     func addTab(_ id: UUID) {
@@ -1453,11 +1586,16 @@ struct SessionTabsView<HostList: View>: View {
         handleDeepLink(link)
     }
 
-    private func handleDeepLink(_ link: TermAppDeepLink) {
+    private func dismissModalsForDeepLink() {
         switching = false
         splitPickerRequest = nil
         activeToolSheet = nil
+        closingTab = nil
         inspectingSecurity = nil
+    }
+
+    private func handleDeepLink(_ link: TermAppDeepLink) {
+        dismissModalsForDeepLink()
 
         switch link {
         case .connectHost(let hostID):
@@ -1475,10 +1613,7 @@ struct SessionTabsView<HostList: View>: View {
             }
             if proStore.isProUnlocked,
                let snapshot = WidgetSnapshotStore.loadAgents().first(where: { $0.sessionID == sessionID }),
-               let host = findHost(id: snapshot.hostID),
-               AISessionCacheStore.load(defaults: manager.cacheDefaults).contains(where: {
-                   $0.hostID == snapshot.hostID && $0.sessionName == snapshot.sessionName
-               }) {
+               let host = findHost(id: snapshot.hostID) {
                 handleDeepLink(
                     .launchAgent(
                         hostID: host.id,
@@ -1492,79 +1627,35 @@ struct SessionTabsView<HostList: View>: View {
             onFocusAgents()
 
         case .launchAgent(let hostID, let agentSlug, let sessionName):
-            guard proStore.isProUnlocked, let host = findHost(id: hostID) else {
+            let host = findHost(id: hostID)
+            let disposition = SessionTabsPolicy.resolveLaunchAgentDeepLink(
+                hostID: hostID,
+                hostExists: host != nil,
+                isProUnlocked: proStore.isProUnlocked,
+                agentSlug: agentSlug,
+                sessionName: sessionName,
+                liveSessions: manager.sessions,
+                cacheDefaults: manager.cacheDefaults
+            )
+            switch disposition {
+            case .focusExistingLiveSession(let existingID):
+                addTab(existingID)
+
+            case .openAgentRemoteControl(let targetHostID, let targetSessionName, let resolvedSlug):
                 selection = nil
                 onFocusAgents()
-                return
-            }
-
-            let trimmedSession = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !trimmedSession.isEmpty {
-                if let existing = manager.sessions.first(where: {
-                    $0.hostID == hostID && $0.aiAgentContext?.sessionName == trimmedSession
-                }) {
-                    addTab(existing.id)
-                    return
+                DispatchQueue.main.async {
+                    SessionTabsPolicy.postOpenAgentControl(
+                        hostID: targetHostID,
+                        sessionName: targetSessionName,
+                        agentSlug: resolvedSlug
+                    )
                 }
 
-                let cachedEntry = AISessionCacheStore.load(defaults: manager.cacheDefaults).first {
-                    $0.hostID == hostID && $0.sessionName == trimmedSession
-                }
-                let resolvedSlug = nonEmptyTrimmed(agentSlug)
-                    ?? cachedEntry?.agentSlug
-                    ?? HostProjectStore.lastAgentID(for: hostID)
-                    ?? BuiltInAIAgent.claude.rawValue
-                let descriptor = AgentVisuals.agentDescriptor(forSlug: resolvedSlug)
-                let workingDirectory = cachedEntry?.currentPath
-                    ?? HostProjectStore.recents(for: hostID).first
-                    ?? HostProjectStore.favorites(for: hostID).first
-                    ?? "~"
-                let context = AIAgentLaunchContext(
-                    agent: descriptor,
-                    sessionName: trimmedSession,
-                    workingDirectory: workingDirectory,
-                    hostID: host.id
-                )
-                let command = TMuxSessionHelper.attachCommand(sessionName: trimmedSession)
-                launchAIAgent(host: host, context: context, command: command)
-                return
+            case .openAgentsTab:
+                selection = nil
+                onFocusAgents()
             }
-
-            let resolvedSlug = nonEmptyTrimmed(agentSlug)
-                ?? HostProjectStore.lastAgentID(for: hostID)
-                ?? BuiltInAIAgent.claude.rawValue
-            let descriptor = AgentVisuals.agentDescriptor(forSlug: resolvedSlug)
-            let workingDirectory = HostProjectStore.recents(for: hostID).first
-                ?? HostProjectStore.favorites(for: hostID).first
-                ?? "~"
-            let computedSessionName = TMuxSessionHelper.sessionName(
-                agentSlug: descriptor.slug,
-                workingDirectory: workingDirectory
-            )
-
-            if let existing = manager.sessions.first(where: {
-                $0.hostID == hostID
-                    && $0.aiAgentContext?.sessionName == computedSessionName
-                    && $0.connectionStatus == .connected
-            }) {
-                addTab(existing.id)
-                return
-            }
-
-            HostProjectStore.recordRecent(workingDirectory, for: host.id)
-            HostProjectStore.setLastAgentID(descriptor.id, for: host.id)
-            let context = AIAgentLaunchContext(
-                agent: descriptor,
-                sessionName: computedSessionName,
-                workingDirectory: workingDirectory,
-                hostID: host.id
-            )
-            let command = TMuxSessionHelper.launchOrAttachCommand(
-                agent: descriptor,
-                workingDirectory: workingDirectory,
-                sessionName: computedSessionName
-            )
-            launchAIAgent(host: host, context: context, command: command)
 
         case .openAgentsTab:
             selection = nil
@@ -2394,7 +2485,11 @@ struct SessionToolsMenu: View {
     let onCloseSession: () -> Void
     let onSelect: (SessionToolSheet) -> Void
 
+    @Environment(\.modelContext) private var modelContext
+    @Environment(SessionManager.self) private var sessionManager: SessionManager?
     @AppStorage(AppearanceSettings.fontSizeKey) private var fontSize = AppearanceSettings.defaultFontSize
+    @State private var showingSaveHostAlert = false
+    @State private var saveHostLabel = ""
 
     private var sshConnection: SSHConnection? {
         live.session as? SSHConnection
@@ -2402,6 +2497,20 @@ struct SessionToolsMenu: View {
 
     var body: some View {
         Menu {
+            if live.ephemeralHost != nil {
+                Section {
+                    Button("Save Host…", systemImage: "bookmark.badge.plus") {
+                        AppHaptics.impact(.light)
+                        if let host = live.ephemeralHost {
+                            saveHostLabel = host.label.isEmpty ? host.hostname : host.label
+                        } else {
+                            saveHostLabel = live.title
+                        }
+                        showingSaveHostAlert = true
+                    }
+                }
+            }
+
             Section("Workspace") {
                 Button("SFTP Files", systemImage: "folder.fill") {
                     AppHaptics.impact(.light)
@@ -2551,6 +2660,35 @@ struct SessionToolsMenu: View {
             }
         }
         .accessibilityLabel("Session Tools")
+        .alert("Save Host", isPresented: $showingSaveHostAlert) {
+            TextField("Host label", text: $saveHostLabel)
+                .autocorrectionDisabled()
+            Button("Save") {
+                let trimmed = saveHostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let sessionManager {
+                    _ = sessionManager.saveEphemeralHost(
+                        for: live.id,
+                        customLabel: trimmed.isEmpty ? nil : trimmed,
+                        in: modelContext
+                    )
+                } else if let host = live.ephemeralHost {
+                    if !trimmed.isEmpty {
+                        host.label = trimmed
+                        host.touch()
+                    }
+                    if host.modelContext == nil {
+                        modelContext.insert(host)
+                    }
+                    if (try? modelContext.save()) != nil {
+                        live.ephemeralHost = nil
+                        AppHaptics.notify(.success)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Save \"\(live.title)\" to your Hosts list.")
+        }
     }
 }
 
@@ -2596,9 +2734,9 @@ private struct SessionToolSheetsModifier: ViewModifier {
                             live.controller.send(snippet.payloadBytes)
                         }
                     case .sftp(let live, let conn):
-                        SFTPBrowserView(connection: conn, hostTitle: live.title)
+                        SFTPBrowserView(connection: conn, hostTitle: live.title, liveSession: live)
                     case .portForwards(let live, let conn):
-                        PortForwardsView(connection: conn, hostID: live.hostID, hostTitle: live.title)
+                        PortForwardsView(connection: conn, hostID: live.hostID, hostTitle: live.title, liveSession: live)
                     case .vncScreen:
                         EmptyView()
                     case .gitDiff(let live):
@@ -2616,7 +2754,7 @@ private struct SessionToolSheetsModifier: ViewModifier {
             }
             .fullScreenCover(item: fullScreenBinding) { sheet in
                 if case .vncScreen(let live, let conn) = sheet {
-                    VNCViewerView(connection: conn, hostID: live.hostID, hostTitle: live.title)
+                    VNCViewerView(connection: conn, hostID: live.hostID, hostTitle: live.title, liveSession: live)
                         .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 }
             }

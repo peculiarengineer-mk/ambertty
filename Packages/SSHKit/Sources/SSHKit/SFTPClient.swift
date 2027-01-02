@@ -31,6 +31,39 @@ public struct SFTPEntry: Sendable, Equatable, Identifiable {
     }
 }
 
+extension SFTPEntry {
+    /// Returns a copy of a symlink entry updated with resolved target metadata while preserving `isSymlink`.
+    public func resolvingSymlinkTarget(
+        isDirectory targetIsDirectory: Bool,
+        size targetSize: UInt64? = nil,
+        permissions targetPermissions: UInt32? = nil,
+        modifiedAt targetModifiedAt: Date? = nil
+    ) -> SFTPEntry {
+        SFTPUtil.resolvingSymlinkTarget(
+            entry: self,
+            targetIsDirectory: targetIsDirectory,
+            targetSize: targetSize,
+            targetPermissions: targetPermissions,
+            targetModifiedAt: targetModifiedAt
+        )
+    }
+}
+
+/// A trailing slice of a remote file read via SFTP `fstat` + `seek64`.
+public struct SFTPTailSlice: Sendable, Equatable {
+    public let data: Data
+    public let totalSize: UInt64
+    public let startOffset: UInt64
+
+    public var wasTruncated: Bool { startOffset > 0 }
+
+    public init(data: Data, totalSize: UInt64, startOffset: UInt64) {
+        self.data = data
+        self.totalSize = totalSize
+        self.startOffset = startOffset
+    }
+}
+
 /// Pure POSIX-style path helpers and entry sorting for SFTP paths.
 public enum SFTPPath {
     /// Joins a directory path and a child entry name without duplicating slashes.
@@ -114,6 +147,59 @@ public enum SFTPError: Error, Equatable, Sendable, LocalizedError {
             return "Permission denied: \(path)"
         }
     }
+
+    /// Maps a `LIBSSH2_FX_*` SFTP protocol status code to a clear, human-readable `SFTPError`.
+    public static func fromStatus(_ status: UInt, context: String, isDirectoryDelete: Bool = false) -> SFTPError {
+        switch status {
+        case UInt(LIBSSH2_FX_OK):
+            return .ioFailed("Operation completed with unexpected status for \(context).")
+        case UInt(LIBSSH2_FX_EOF):
+            return .ioFailed("Unexpected end of file while accessing \(context).")
+        case UInt(LIBSSH2_FX_NO_SUCH_FILE), UInt(LIBSSH2_FX_NO_SUCH_PATH):
+            return .notFound(context)
+        case UInt(LIBSSH2_FX_PERMISSION_DENIED):
+            return .permissionDenied(context)
+        case UInt(LIBSSH2_FX_FAILURE):
+            if isDirectoryDelete {
+                return .ioFailed("Could not remove directory \"\(context)\" — ensure the directory is empty.")
+            }
+            return .ioFailed("Remote SFTP operation failed for \"\(context)\" (the target may already exist, be non-empty, or reject this change).")
+        case UInt(LIBSSH2_FX_BAD_MESSAGE):
+            return .ioFailed("Malformed SFTP message received from server while accessing \(context).")
+        case UInt(LIBSSH2_FX_NO_CONNECTION):
+            return .ioFailed("No active SFTP connection while accessing \(context).")
+        case UInt(LIBSSH2_FX_CONNECTION_LOST):
+            return .ioFailed("SFTP connection to the server was lost while accessing \(context).")
+        case UInt(LIBSSH2_FX_OP_UNSUPPORTED):
+            return .ioFailed("This SFTP operation is not supported by the remote server (\(context)).")
+        case UInt(LIBSSH2_FX_INVALID_HANDLE):
+            return .ioFailed("Invalid or expired SFTP file handle for \(context).")
+        case UInt(LIBSSH2_FX_FILE_ALREADY_EXISTS):
+            return .ioFailed("A file or folder already exists at \(context).")
+        case UInt(LIBSSH2_FX_WRITE_PROTECT):
+            return .ioFailed("Remote filesystem is write-protected (\(context)).")
+        case UInt(LIBSSH2_FX_NO_MEDIA):
+            return .ioFailed("No storage media is available on remote path \(context).")
+        case UInt(LIBSSH2_FX_NO_SPACE_ON_FILESYSTEM):
+            return .ioFailed("No space left on remote filesystem (\(context)).")
+        case UInt(LIBSSH2_FX_QUOTA_EXCEEDED):
+            return .ioFailed("Disk quota exceeded on remote server (\(context)).")
+        case UInt(LIBSSH2_FX_UNKNOWN_PRINCIPAL):
+            return .ioFailed("Unknown file owner or group principal for \(context).")
+        case UInt(LIBSSH2_FX_LOCK_CONFLICT):
+            return .ioFailed("Remote file is locked by another process (\(context)).")
+        case UInt(LIBSSH2_FX_DIR_NOT_EMPTY):
+            return .ioFailed("Directory is not empty: \(context).")
+        case UInt(LIBSSH2_FX_NOT_A_DIRECTORY):
+            return .ioFailed("Remote path is not a directory: \(context).")
+        case UInt(LIBSSH2_FX_INVALID_FILENAME):
+            return .ioFailed("Invalid remote filename: \(context).")
+        case UInt(LIBSSH2_FX_LINK_LOOP):
+            return .ioFailed("Too many levels of symbolic links (link loop) at \(context).")
+        default:
+            return .ioFailed("Remote SFTP error (code \(status)) while accessing \(context).")
+        }
+    }
 }
 
 enum SFTPUtil {
@@ -155,15 +241,50 @@ enum SFTPUtil {
         )
     }
 
-    static func mapStatus(_ status: UInt, context: String) -> SFTPError {
-        switch status {
-        case UInt(LIBSSH2_FX_NO_SUCH_FILE), UInt(LIBSSH2_FX_NO_SUCH_PATH):
-            return .notFound(context)
-        case UInt(LIBSSH2_FX_PERMISSION_DENIED):
-            return .permissionDenied(context)
-        default:
-            return .ioFailed("\(context) (SFTP status \(status))")
-        }
+    /// Merges resolved `STAT` target attributes onto a symlink `SFTPEntry`, setting `isDirectory = true`
+    /// for symlinked directories while preserving `isSymlink = true` for UI badge rendering.
+    static func resolvingSymlinkTarget(
+        entry: SFTPEntry,
+        targetAttrs: LIBSSH2_SFTP_ATTRIBUTES
+    ) -> SFTPEntry {
+        let hasPerms = (targetAttrs.flags & UInt(LIBSSH2_SFTP_ATTR_PERMISSIONS)) != 0
+        let targetPerms = hasPerms ? UInt32(truncatingIfNeeded: targetAttrs.permissions) : nil
+        let targetIsDir = hasPerms && ((targetPerms ?? 0) & UInt32(LIBSSH2_SFTP_S_IFMT)) == UInt32(LIBSSH2_SFTP_S_IFDIR)
+        let targetSize: UInt64? = (targetAttrs.flags & UInt(LIBSSH2_SFTP_ATTR_SIZE)) != 0
+            ? UInt64(targetAttrs.filesize)
+            : nil
+        let targetModifiedAt: Date? = (targetAttrs.flags & UInt(LIBSSH2_SFTP_ATTR_ACMODTIME)) != 0
+            ? Date(timeIntervalSince1970: TimeInterval(targetAttrs.mtime))
+            : nil
+        return resolvingSymlinkTarget(
+            entry: entry,
+            targetIsDirectory: targetIsDir,
+            targetSize: targetSize,
+            targetPermissions: targetPerms,
+            targetModifiedAt: targetModifiedAt
+        )
+    }
+
+    static func resolvingSymlinkTarget(
+        entry: SFTPEntry,
+        targetIsDirectory: Bool,
+        targetSize: UInt64? = nil,
+        targetPermissions: UInt32? = nil,
+        targetModifiedAt: Date? = nil
+    ) -> SFTPEntry {
+        SFTPEntry(
+            name: entry.name,
+            path: entry.path,
+            isDirectory: targetIsDirectory,
+            isSymlink: entry.isSymlink,
+            size: targetSize ?? entry.size,
+            permissions: targetPermissions ?? entry.permissions,
+            modifiedAt: targetModifiedAt ?? entry.modifiedAt
+        )
+    }
+
+    static func mapStatus(_ status: UInt, context: String, isDirectoryDelete: Bool = false) -> SFTPError {
+        SFTPError.fromStatus(status, context: context, isDirectoryDelete: isDirectoryDelete)
     }
 
     static let streamChunkSize = 64 * 1024

@@ -6,7 +6,7 @@ public struct KeychainError: Error, Equatable, Sendable {
     public init(status: OSStatus) { self.status = status }
 }
 
-internal protocol KeychainStoring: Sendable {
+public protocol KeychainStoring: Sendable {
     func save(_ data: Data, service: String, account: String, synchronizable: Bool) throws
     func read(service: String, account: String) throws -> Data?
     func read(service: String, account: String, synchronizable: Bool) throws -> Data?
@@ -79,7 +79,7 @@ public struct KeychainStore: Sendable, KeychainStoring {
         return try read(service: service, account: account, synchronizable: false)
     }
 
-    internal func read(service: String, account: String, synchronizable: Bool) throws -> Data? {
+    public func read(service: String, account: String, synchronizable: Bool) throws -> Data? {
         var q = baseQuery(service: service, account: account)
         q[kSecAttrSynchronizable as String] = synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!
         q[kSecReturnData as String] = true
@@ -155,16 +155,27 @@ public struct KeychainStore: Sendable, KeychainStoring {
 
     /// Moves the item to the `synchronizable` flag. Reads the copy with the opposite flag; if none
     /// exists, an existing copy with the target flag means nothing to do, else `errSecItemNotFound`.
-    /// Adds the target copy first (treating `errSecDuplicateItem` as keeping the existing target copy)
-    /// and deletes the old copy only once the target copy exists, so a failed add never loses the secret.
+    /// Adds or updates the target copy first (overwriting any stale existing target copy via
+    /// `SecItemUpdate` on `errSecDuplicateItem`) and deletes the old copy only once the target copy
+    /// reflects the latest secret, so a failed write never loses the secret.
     public func setSynchronizable(_ synchronizable: Bool, service: String, account: String) throws {
         guard let data = try read(service: service, account: account, synchronizable: !synchronizable) else {
             if try read(service: service, account: account, synchronizable: synchronizable) != nil { return }
             throw KeychainError(status: errSecItemNotFound)
         }
-        let addStatus = add(data, service: service, account: account, synchronizable: synchronizable)
-        guard addStatus == errSecSuccess || addStatus == errSecDuplicateItem else {
-            throw KeychainError(status: addStatus)
+        let syncFlag: CFBoolean = synchronizable ? kCFBooleanTrue : kCFBooleanFalse
+        var status = add(data, service: service, account: account, synchronizable: synchronizable)
+        if status == errSecDuplicateItem {
+            var match = baseQuery(service: service, account: account)
+            match[kSecAttrSynchronizable as String] = syncFlag
+            let update: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: accessible(synchronizable: synchronizable),
+            ]
+            status = SecItemUpdate(match as CFDictionary, update as CFDictionary)
+        }
+        guard status == errSecSuccess else {
+            throw KeychainError(status: status)
         }
         var del = baseQuery(service: service, account: account)
         del[kSecAttrSynchronizable as String] = synchronizable ? kCFBooleanFalse! : kCFBooleanTrue!

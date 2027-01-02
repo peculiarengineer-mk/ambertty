@@ -3,6 +3,56 @@ import Store
 import TermUI
 import UIKit
 
+/// Stores per-snippet `"Confirm before running"` preferences, defaulting to `true` for multi-line snippets.
+enum SnippetConfirmationPreferences {
+    static let overridesKey = "termapp.snippets.confirmOverrides.v1"
+
+    static func isMultiLine(_ command: String) -> Bool {
+        command.split(whereSeparator: \.isNewline).count > 1
+    }
+
+    static func defaultConfirmBeforeRunning(for command: String) -> Bool {
+        isMultiLine(command)
+    }
+
+    static func shouldConfirm(for snippet: CommandSnippet, defaults: UserDefaults = .standard) -> Bool {
+        let overrides = loadOverrides(defaults: defaults)
+        if let explicit = overrides[snippet.id.uuidString] {
+            return explicit
+        }
+        return defaultConfirmBeforeRunning(for: snippet.command)
+    }
+
+    static func hasExplicitOverride(for snippetID: UUID, defaults: UserDefaults = .standard) -> Bool {
+        loadOverrides(defaults: defaults)[snippetID.uuidString] != nil
+    }
+
+    static func setConfirm(_ confirm: Bool, for snippetID: UUID, defaults: UserDefaults = .standard) {
+        var overrides = loadOverrides(defaults: defaults)
+        overrides[snippetID.uuidString] = confirm
+        saveOverrides(overrides, defaults: defaults)
+    }
+
+    static func removeOverride(for snippetID: UUID, defaults: UserDefaults = .standard) {
+        var overrides = loadOverrides(defaults: defaults)
+        guard overrides.removeValue(forKey: snippetID.uuidString) != nil else { return }
+        saveOverrides(overrides, defaults: defaults)
+    }
+
+    private static func loadOverrides(defaults: UserDefaults) -> [String: Bool] {
+        guard let data = defaults.data(forKey: overridesKey),
+              let decoded = try? JSONDecoder().decode([String: Bool].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func saveOverrides(_ overrides: [String: Bool], defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(overrides) else { return }
+        defaults.set(data, forKey: overridesKey)
+    }
+}
+
 /// Drawer / management list for reusable terminal `CommandSnippet`s.
 struct SnippetDrawerView: View {
     let onRun: ((CommandSnippet) -> Void)?
@@ -12,6 +62,8 @@ struct SnippetDrawerView: View {
     @State private var snippets: [CommandSnippet] = SnippetStore.load()
     @State private var adding = false
     @State private var editing: CommandSnippet?
+    @State private var confirmingSnippet: CommandSnippet?
+    @State private var refreshCounter = 0
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
@@ -40,7 +92,8 @@ struct SnippetDrawerView: View {
     }
 
     private var snippetList: some View {
-        List {
+        let _ = refreshCounter
+        return List {
             if !snippets.isEmpty {
                 Section {
                     ForEach(snippets) { snippet in
@@ -86,8 +139,15 @@ struct SnippetDrawerView: View {
                 } description: {
                     Text("Tap + to save a command snippet.")
                 } actions: {
-                    Button("New Snippet") { adding = true }
-                        .buttonStyle(.borderedProminent)
+                    Button {
+                        adding = true
+                    } label: {
+                        Text("New Snippet")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(palette.proBrandAmberButtonInk)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.proBrandAmber)
                 }
             }
         }
@@ -110,6 +170,7 @@ struct SnippetDrawerView: View {
             SnippetEditorView(snippet: nil) { saved in
                 snippets.append(saved)
                 SnippetStore.save(snippets)
+                refreshCounter += 1
             }
             .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
             .tint(palette.accent)
@@ -119,15 +180,38 @@ struct SnippetDrawerView: View {
                 if let index = snippets.firstIndex(where: { $0.id == saved.id }) {
                     snippets[index] = saved
                     SnippetStore.save(snippets)
+                    refreshCounter += 1
                 }
             }
             .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
             .tint(palette.accent)
         }
+        .alert(
+            "Run Snippet?",
+            isPresented: Binding(
+                get: { confirmingSnippet != nil },
+                set: { if !$0 { confirmingSnippet = nil } }
+            ),
+            presenting: confirmingSnippet
+        ) { snippet in
+            Button("Run") {
+                confirmingSnippet = nil
+                if let onRun {
+                    executeSnippetImmediately(snippet, handler: onRun)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                confirmingSnippet = nil
+            }
+        } message: { snippet in
+            Text("Run \"\(snippet.name)\" in the active terminal?\n\n\(snippet.command)")
+        }
     }
 
     private func snippetRow(for snippet: CommandSnippet) -> some View {
-        Button {
+        let requiresConfirm = SnippetConfirmationPreferences.shouldConfirm(for: snippet)
+
+        return Button {
             if let onRun {
                 runSnippet(snippet, handler: onRun)
             } else {
@@ -155,6 +239,16 @@ struct SnippetDrawerView: View {
                                 )
                                 .accessibilityLabel("Sends Return")
                         }
+
+                        if requiresConfirm {
+                            Text("Confirm")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .foregroundStyle(palette.warning)
+                                .background(palette.pillFill(for: palette.warning), in: Capsule())
+                                .accessibilityLabel("Confirms before running")
+                        }
                     }
 
                     Text(snippet.command)
@@ -179,6 +273,15 @@ struct SnippetDrawerView: View {
     }
 
     private func runSnippet(_ snippet: CommandSnippet, handler: (CommandSnippet) -> Void) {
+        if SnippetConfirmationPreferences.shouldConfirm(for: snippet) {
+            AppHaptics.impact(.light)
+            confirmingSnippet = snippet
+        } else {
+            executeSnippetImmediately(snippet, handler: handler)
+        }
+    }
+
+    private func executeSnippetImmediately(_ snippet: CommandSnippet, handler: (CommandSnippet) -> Void) {
         AppHaptics.impact(.light)
         handler(snippet)
         dismiss()
@@ -187,6 +290,7 @@ struct SnippetDrawerView: View {
     private func deleteSnippet(_ snippet: CommandSnippet) {
         snippets.removeAll { $0.id == snippet.id }
         SnippetStore.save(snippets)
+        SnippetConfirmationPreferences.removeOverride(for: snippet.id)
         AppHaptics.notify(.warning)
     }
 }
@@ -200,6 +304,8 @@ private struct SnippetEditorView: View {
     @State private var name: String
     @State private var command: String
     @State private var appendNewline: Bool
+    @State private var confirmBeforeRunning: Bool
+    @State private var userCustomizedConfirm: Bool
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
@@ -213,6 +319,17 @@ private struct SnippetEditorView: View {
         _name = State(initialValue: snippet?.name ?? "")
         _command = State(initialValue: snippet?.command ?? "")
         _appendNewline = State(initialValue: snippet?.appendNewline ?? true)
+        if let snippet {
+            _confirmBeforeRunning = State(
+                initialValue: SnippetConfirmationPreferences.shouldConfirm(for: snippet)
+            )
+            _userCustomizedConfirm = State(
+                initialValue: SnippetConfirmationPreferences.hasExplicitOverride(for: snippet.id)
+            )
+        } else {
+            _confirmBeforeRunning = State(initialValue: false)
+            _userCustomizedConfirm = State(initialValue: false)
+        }
     }
 
     private var trimmedName: String {
@@ -231,7 +348,7 @@ private struct SnippetEditorView: View {
                 }
                 .listRowBackground(listRowFill)
 
-                Section("Command") {
+                Section {
                     TextField("Command", text: $command, axis: .vertical)
                         .font(.system(.body, design: .monospaced))
                         .textInputAutocapitalization(.never)
@@ -239,8 +356,28 @@ private struct SnippetEditorView: View {
                         .lineLimit(1...5)
 
                     Toggle("Send Return (↵)", isOn: $appendNewline)
+
+                    Toggle(
+                        "Confirm before running",
+                        isOn: Binding(
+                            get: { confirmBeforeRunning },
+                            set: { newValue in
+                                userCustomizedConfirm = true
+                                confirmBeforeRunning = newValue
+                            }
+                        )
+                    )
+                } header: {
+                    Text("Command")
+                } footer: {
+                    Text("Multi-line snippets enable confirmation by default to prevent accidental execution.")
                 }
                 .listRowBackground(listRowFill)
+            }
+            .onChange(of: command) { _, newCommand in
+                if !userCustomizedConfirm {
+                    confirmBeforeRunning = SnippetConfirmationPreferences.defaultConfirmBeforeRunning(for: newCommand)
+                }
             }
             .scrollContentBackground(.hidden)
             .background(palette.surfaceCanvas)
@@ -258,6 +395,7 @@ private struct SnippetEditorView: View {
                             command: command,
                             appendNewline: appendNewline
                         )
+                        SnippetConfirmationPreferences.setConfirm(confirmBeforeRunning, for: saved.id)
                         AppHaptics.notify(.success)
                         onSave(saved)
                         dismiss()

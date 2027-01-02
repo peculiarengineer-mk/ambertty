@@ -185,7 +185,7 @@ public enum WidgetSnapshotStore {
     }
 }
 
-/// Type-safe `termapp://` deep-link routes shared between the main app, widgets, Live Activities, and App Intents.
+/// Type-safe `termapp://` / `ambertty://` deep-link routes shared between the main app, widgets, Live Activities, and App Intents.
 public enum TermAppDeepLink: Equatable, Hashable, Sendable {
     case connectHost(hostID: UUID)
     case launchAgent(hostID: UUID, agentSlug: String?, sessionName: String?)
@@ -193,6 +193,15 @@ public enum TermAppDeepLink: Equatable, Hashable, Sendable {
     case openAgentsTab
 
     public static let scheme = "termapp"
+    public static let alternateScheme = "ambertty"
+    public static let supportedSchemes: Set<String> = [scheme, alternateScheme]
+
+    /// Sentinel host UUID representing the top-level Hosts tab route (`termapp://hosts`) while keeping
+    /// existing `switch` statements over `TermAppDeepLink` exhaustive across modules.
+    public static let openHostsTabSentinelID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+    /// Route that opens the top-level Hosts tab (`termapp://hosts`).
+    public static let openHostsTab: TermAppDeepLink = .connectHost(hostID: openHostsTabSentinelID)
 
     /// Encodes this deep link as a `termapp://` URL.
     public var url: URL {
@@ -201,8 +210,12 @@ public enum TermAppDeepLink: Equatable, Hashable, Sendable {
 
         switch self {
         case .connectHost(let hostID):
-            components.host = "host"
-            components.path = "/\(hostID.uuidString)"
+            if hostID == Self.openHostsTabSentinelID {
+                components.host = "hosts"
+            } else {
+                components.host = "host"
+                components.path = "/\(hostID.uuidString)"
+            }
 
         case .launchAgent(let hostID, let agentSlug, let sessionName):
             components.host = "agent"
@@ -230,11 +243,75 @@ public enum TermAppDeepLink: Equatable, Hashable, Sendable {
         return builtURL
     }
 
-    /// Parses a `termapp://` URL into a validated `TermAppDeepLink`, returning `nil` for unsupported or malformed URLs.
+    /// Builds a Live Activity / active-agent deep-link URL that focuses `sessionID` when alive and carries
+    /// `hostID`, `agentSlug`, and `sessionName` query parameters so cold-launch taps resolve after process eviction.
+    public static func liveActivityURL(
+        sessionID: UUID,
+        hostID: UUID,
+        agentSlug: String?,
+        sessionName: String?
+    ) -> URL {
+        var components = URLComponents()
+        components.scheme = Self.scheme
+        components.host = "session"
+        components.path = "/\(sessionID.uuidString)"
+
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "hostID", value: hostID.uuidString)
+        ]
+        if let trimmedSlug = agentSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedSlug.isEmpty {
+            queryItems.append(URLQueryItem(name: "agentSlug", value: trimmedSlug))
+        }
+        if let trimmedSession = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedSession.isEmpty {
+            queryItems.append(URLQueryItem(name: "sessionName", value: trimmedSession))
+        }
+        components.queryItems = queryItems
+
+        guard let builtURL = components.url else {
+            preconditionFailure("Failed to build Live Activity deep link URL for session \(sessionID)")
+        }
+        return builtURL
+    }
+
+    /// Extracts an agent fallback route (`.launchAgent(...)`) from a `session/<sessionID>?hostID=...` URL, if present.
+    public static func parseAgentFallback(from url: URL) -> TermAppDeepLink? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              supportedSchemes.contains(scheme),
+              components.user == nil,
+              components.password == nil,
+              components.port == nil,
+              components.host?.lowercased() == "session"
+        else {
+            return nil
+        }
+
+        let pathSegments = components.path
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+        guard pathSegments.count == 1, UUID(uuidString: pathSegments[0]) != nil else {
+            return nil
+        }
+
+        guard let rawHostID = firstNonEmptyQueryValue(named: "hostid", in: components.queryItems),
+              let hostID = UUID(uuidString: rawHostID),
+              hostID != openHostsTabSentinelID
+        else {
+            return nil
+        }
+
+        let agentSlug = firstNonEmptyQueryValue(named: "agentslug", in: components.queryItems)
+            ?? firstNonEmptyQueryValue(named: "agent", in: components.queryItems)
+        let sessionName = firstNonEmptyQueryValue(named: "sessionname", in: components.queryItems)
+            ?? firstNonEmptyQueryValue(named: "session", in: components.queryItems)
+        return .launchAgent(hostID: hostID, agentSlug: agentSlug, sessionName: sessionName)
+    }
+
+    /// Parses a `termapp://` or `ambertty://` URL into a validated `TermAppDeepLink`, returning `nil` for unsupported or malformed URLs.
     public static func parse(_ url: URL) -> TermAppDeepLink? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(),
-              scheme == Self.scheme,
+              supportedSchemes.contains(scheme),
               components.user == nil,
               components.password == nil,
               components.port == nil,
@@ -250,17 +327,31 @@ public enum TermAppDeepLink: Equatable, Hashable, Sendable {
 
         switch route {
         case "host":
-            guard pathSegments.count == 1, let hostID = UUID(uuidString: pathSegments[0]) else {
+            guard pathSegments.count == 1,
+                  let hostID = UUID(uuidString: pathSegments[0]),
+                  hostID != openHostsTabSentinelID
+            else {
                 return nil
             }
             return .connectHost(hostID: hostID)
 
+        case "hosts":
+            guard pathSegments.isEmpty else {
+                return nil
+            }
+            return .openHostsTab
+
         case "agent":
-            guard pathSegments.count == 1, let hostID = UUID(uuidString: pathSegments[0]) else {
+            guard pathSegments.count == 1,
+                  let hostID = UUID(uuidString: pathSegments[0]),
+                  hostID != openHostsTabSentinelID
+            else {
                 return nil
             }
             let agentSlug = firstNonEmptyQueryValue(named: "agent", in: components.queryItems)
+                ?? firstNonEmptyQueryValue(named: "agentslug", in: components.queryItems)
             let sessionName = firstNonEmptyQueryValue(named: "session", in: components.queryItems)
+                ?? firstNonEmptyQueryValue(named: "sessionname", in: components.queryItems)
             return .launchAgent(hostID: hostID, agentSlug: agentSlug, sessionName: sessionName)
 
         case "session":

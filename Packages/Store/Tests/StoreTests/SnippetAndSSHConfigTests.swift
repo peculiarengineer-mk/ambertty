@@ -121,6 +121,8 @@ final class SnippetAndSSHConfigTests: XCTestCase {
         Host omitted-host
             User orphan
 
+        Host bare-alias
+
         Host empty-host
             HostName ""
             User orphan2
@@ -140,6 +142,7 @@ final class SnippetAndSSHConfigTests: XCTestCase {
             "badport-alpha",
             "app.example.org",
             "172.16.0.4",
+            "omitted-host",
         ])
 
         // web1 & web2 inherit Host * defaults
@@ -163,11 +166,13 @@ final class SnippetAndSSHConfigTests: XCTestCase {
         XCTAssertEqual(entries[4].port, 2022)
         XCTAssertEqual(entries[5].port, 2022)
 
-        // Omitted HostName falls back to alias when alias looks like a hostname or IP
+        // Omitted HostName falls back to alias for domain/IP aliases and single-label LAN/MagicDNS blocks with directives
         XCTAssertEqual(entries[6].hostname, "app.example.org")
         XCTAssertEqual(entries[6].username, "appuser")
         XCTAssertEqual(entries[7].hostname, "172.16.0.4")
         XCTAssertEqual(entries[7].port, 2200)
+        XCTAssertEqual(entries[8].hostname, "omitted-host")
+        XCTAssertEqual(entries[8].username, "orphan")
     }
 
     func testSSHConfigParserDefaultsPort22WithoutHostStarAndHandlesTrailingHostStar() {

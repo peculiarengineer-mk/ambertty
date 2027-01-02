@@ -3,6 +3,30 @@ import Darwin
 import os
 import CLibSSH2
 
+/// Thread-safe single-round responder for PAM / macOS Remote Login `keyboard-interactive` password fallback.
+/// Feeds the password at most once, and only to a single non-echo prompt item.
+public final class SingleRoundPasswordKbdResponder: @unchecked Sendable {
+    private let lock = NSLock()
+    private let password: String
+    private var used = false
+
+    public init(password: String) {
+        self.password = password
+    }
+
+    public func respond(to prompt: Prompt) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !used,
+              prompt.items.count == 1,
+              !prompt.items[0].echo else {
+            return []
+        }
+        used = true
+        return [password]
+    }
+}
+
 /// Bridges the synchronous libssh2 keyboard-interactive callback to an async handler.
 /// The actor runs on a dedicated dispatch queue (not the cooperative pool), and the wait is
 /// bounded and can be cancelled from `close()` / task cancellation without entering the actor.
@@ -422,6 +446,7 @@ public actor SSHConnection: Session {
     private var activeSocketWaits: [UUID: SocketPoller.CancelFlag] = [:]
     private var socketWaitDrainContinuations: [CheckedContinuation<Void, Never>] = []
     private var activeForwards: [UUID: LocalForwardState] = [:]
+    private var lastActiveForwardRulesBeforeTeardown: [PortForwardRule] = []
     private var stoppingForwardTasks: [UUID: Task<Void, Never>] = [:]
     private var activeForwardChannels: [UUID: OpaquePointer] {
         _read { yield resources.activeForwardChannels }
@@ -1061,10 +1086,14 @@ public actor SSHConnection: Session {
         let nameBuf = UnsafeMutablePointer<CChar>.allocate(capacity: nameCapacity)
         let attrsPtr = UnsafeMutablePointer<LIBSSH2_SFTP_ATTRIBUTES>.allocate(capacity: 1)
         attrsPtr.initialize(to: LIBSSH2_SFTP_ATTRIBUTES())
+        let targetAttrsPtr = UnsafeMutablePointer<LIBSSH2_SFTP_ATTRIBUTES>.allocate(capacity: 1)
+        targetAttrsPtr.initialize(to: LIBSSH2_SFTP_ATTRIBUTES())
         defer {
             nameBuf.deallocate()
             attrsPtr.deinitialize(count: 1)
             attrsPtr.deallocate()
+            targetAttrsPtr.deinitialize(count: 1)
+            targetAttrsPtr.deallocate()
         }
 
         do {
@@ -1085,10 +1114,110 @@ public actor SSHConnection: Session {
                 if name.isEmpty || name == "." || name == ".." {
                     continue
                 }
-                entries.append(SFTPUtil.makeEntry(directory: resolvedPath, name: name, attrs: attrsPtr.pointee))
+                var entry = SFTPUtil.makeEntry(directory: resolvedPath, name: name, attrs: attrsPtr.pointee)
+                if entry.isSymlink, let entryPathLen = try? SFTPUtil.pathLength(entry.path) {
+                    targetAttrsPtr.pointee = LIBSSH2_SFTP_ATTRIBUTES()
+                    do {
+                        _ = try await performSFTP(sftp: sftp, context: entry.path) {
+                            entry.path.withCString { targetPtr in
+                                Int(libssh2_sftp_stat_ex(
+                                    sftp,
+                                    targetPtr,
+                                    entryPathLen,
+                                    LIBSSH2_SFTP_STAT,
+                                    targetAttrsPtr
+                                ))
+                            }
+                        }
+                        entry = SFTPUtil.resolvingSymlinkTarget(entry: entry, targetAttrs: targetAttrsPtr.pointee)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch SFTPError.notConnected {
+                        throw SFTPError.notConnected
+                    } catch {
+                        // Dangling symlink, permission denied on target, or link loop: keep lstat entry intact.
+                    }
+                }
+                entries.append(entry)
             }
             await closeSFTPHandle(handleID: handleID)
             return SFTPPath.sortEntries(entries)
+        } catch {
+            await closeSFTPHandle(handleID: handleID)
+            throw error
+        }
+    }
+
+    /// Reads up to the trailing `maxBytes` bytes of `remotePath` via SFTP `fstat` + `seek64`
+    /// without downloading preceding megabytes/gigabytes (e.g. for tailing large log files).
+    public func sftpReadFileTail(remotePath: String, maxBytes: Int = 64 * 1024) async throws -> SFTPTailSlice {
+        guard lifecycle == .connected, session != nil else { throw SFTPError.notConnected }
+        guard maxBytes > 0 else { return SFTPTailSlice(data: Data(), totalSize: 0, startOffset: 0) }
+        let remotePathLen = try SFTPUtil.pathLength(remotePath)
+        try await acquireLock(.sftp)
+        defer { releaseLock(.sftp) }
+        let sftp = try await ensureSFTP()
+
+        let (handleID, handle) = try await openSFTPHandle(sftp: sftp, context: remotePath) {
+            remotePath.withCString { ptr in
+                libssh2_sftp_open_ex(
+                    sftp,
+                    ptr,
+                    remotePathLen,
+                    UInt(LIBSSH2_FXF_READ),
+                    0,
+                    LIBSSH2_SFTP_OPENFILE
+                )
+            }
+        }
+
+        let attrsPtr = UnsafeMutablePointer<LIBSSH2_SFTP_ATTRIBUTES>.allocate(capacity: 1)
+        attrsPtr.initialize(to: LIBSSH2_SFTP_ATTRIBUTES())
+        let chunkCapacity = min(32 * 1024, maxBytes)
+        let chunkBuf = UnsafeMutablePointer<CChar>.allocate(capacity: chunkCapacity)
+        defer {
+            attrsPtr.deinitialize(count: 1)
+            attrsPtr.deallocate()
+            chunkBuf.deallocate()
+        }
+
+        do {
+            _ = try await performSFTP(sftp: sftp, context: remotePath) {
+                Int(libssh2_sftp_fstat_ex(handle, attrsPtr, 0))
+            }
+            let totalSize: UInt64 = (attrsPtr.pointee.flags & UInt(LIBSSH2_SFTP_ATTR_SIZE)) != 0
+                ? UInt64(attrsPtr.pointee.filesize)
+                : 0
+            let window = UInt64(maxBytes)
+            let startOffset: UInt64 = totalSize > window ? (totalSize - window) : 0
+
+            if startOffset > 0 {
+                do {
+                    try await acquireLock(.libssh2, deadline: ContinuousClock.now + Self.sftpOperationTimeout)
+                } catch let error as SSHError {
+                    throw mapSFTPError(error, context: remotePath)
+                }
+                guard lifecycle == .connected, session != nil, sftpSession == sftp else {
+                    releaseLock(.libssh2)
+                    throw SFTPError.notConnected
+                }
+                libssh2_sftp_seek64(handle, startOffset)
+                releaseLock(.libssh2)
+            }
+
+            var data = Data()
+            data.reserveCapacity(Int(min(totalSize - startOffset, window)))
+            while data.count < maxBytes {
+                try Task.checkCancellation()
+                let toRead = min(chunkCapacity, maxBytes - data.count)
+                let n = try await performSFTP(sftp: sftp, context: remotePath) {
+                    libssh2_sftp_read(handle, chunkBuf, toRead)
+                }
+                if n == 0 { break }
+                data.append(UnsafeRawBufferPointer(start: chunkBuf, count: n).bindMemory(to: UInt8.self))
+            }
+            await closeSFTPHandle(handleID: handleID)
+            return SFTPTailSlice(data: data, totalSize: totalSize, startOffset: startOffset)
         } catch {
             await closeSFTPHandle(handleID: handleID)
             throw error
@@ -1233,6 +1362,17 @@ public actor SSHConnection: Session {
         defer { releaseLock(.sftp) }
         let sftp = try await ensureSFTP()
 
+        let createdNewRemoteFile: Bool
+        if exclusive {
+            createdNewRemoteFile = true
+        } else {
+            createdNewRemoteFile = !(try await remotePathExistsLocked(
+                sftp: sftp,
+                remotePath: remotePath,
+                remotePathLen: remotePathLen
+            ))
+        }
+
         let flags = SFTPUtil.uploadOpenFlags(exclusive: exclusive)
         let (handleID, handle) = try await openSFTPHandle(sftp: sftp, context: remotePath) {
             remotePath.withCString { ptr in
@@ -1269,7 +1409,16 @@ public actor SSHConnection: Session {
             }
             await closeSFTPHandle(handleID: handleID)
         } catch {
+            let wasCancelled = error is CancellationError || Task.isCancelled
             await closeSFTPHandle(handleID: handleID)
+            if createdNewRemoteFile && wasCancelled {
+                await unlinkPartialUploadAfterCancellation(
+                    sftp: sftp,
+                    remotePath: remotePath,
+                    remotePathLen: remotePathLen
+                )
+                throw CancellationError()
+            }
             throw error
         }
     }
@@ -1291,6 +1440,17 @@ public actor SSHConnection: Session {
         try await acquireLock(.sftp)
         defer { releaseLock(.sftp) }
         let sftp = try await ensureSFTP()
+
+        let createdNewRemoteFile: Bool
+        if exclusive {
+            createdNewRemoteFile = true
+        } else {
+            createdNewRemoteFile = !(try await remotePathExistsLocked(
+                sftp: sftp,
+                remotePath: remotePath,
+                remotePathLen: remotePathLen
+            ))
+        }
 
         let flags = SFTPUtil.uploadOpenFlags(exclusive: exclusive)
         let (handleID, handle) = try await openSFTPHandle(sftp: sftp, context: remotePath) {
@@ -1344,7 +1504,16 @@ public actor SSHConnection: Session {
             await closeSFTPHandle(handleID: handleID)
             return totalSent
         } catch {
+            let wasCancelled = error is CancellationError || Task.isCancelled
             await closeSFTPHandle(handleID: handleID)
+            if createdNewRemoteFile && wasCancelled {
+                await unlinkPartialUploadAfterCancellation(
+                    sftp: sftp,
+                    remotePath: remotePath,
+                    remotePathLen: remotePathLen
+                )
+                throw CancellationError()
+            }
             throw error
         }
     }
@@ -1370,7 +1539,7 @@ public actor SSHConnection: Session {
         try await acquireLock(.sftp)
         defer { releaseLock(.sftp) }
         let sftp = try await ensureSFTP()
-        _ = try await performSFTP(sftp: sftp, context: path) {
+        _ = try await performSFTP(sftp: sftp, context: path, isDirectoryDelete: isDirectory) {
             path.withCString { ptr in
                 if isDirectory {
                     return Int(libssh2_sftp_rmdir_ex(sftp, ptr, pathLen))
@@ -1484,6 +1653,7 @@ public actor SSHConnection: Session {
     private func performSFTP(
         sftp: OpaquePointer,
         context: String,
+        isDirectoryDelete: Bool = false,
         timeout: Duration = SSHConnection.sftpOperationTimeout,
         _ op: () -> Int
     ) async throws -> Int {
@@ -1506,7 +1676,7 @@ public actor SSHConnection: Session {
                 rc = op()
                 if rc != Int(LIBSSH2_ERROR_EAGAIN) {
                     if rc < 0 {
-                        let err = captureSFTPError(sftp: sftp, context: context)
+                        let err = captureSFTPError(sftp: sftp, context: context, isDirectoryDelete: isDirectoryDelete)
                         releaseLock(.libssh2)
                         notifyWaitersIfDataArrived(receivedBefore: receivedBefore)
                         throw err
@@ -1585,17 +1755,102 @@ public actor SSHConnection: Session {
     }
 
     /// Call only while `.libssh2` lock is held.
-    private func captureSFTPError(sftp: OpaquePointer, context: String) -> SFTPError {
+    private func captureSFTPError(sftp: OpaquePointer, context: String, isDirectoryDelete: Bool = false) -> SFTPError {
         guard let s = session else { return .notConnected }
         let sshCode = libssh2_session_last_errno(s)
         if sshCode == LIBSSH2_ERROR_SFTP_PROTOCOL {
-            return SFTPUtil.mapStatus(libssh2_sftp_last_error(sftp), context: context)
+            return SFTPUtil.mapStatus(libssh2_sftp_last_error(sftp), context: context, isDirectoryDelete: isDirectoryDelete)
         }
         var msg: UnsafeMutablePointer<CChar>?
         var len: Int32 = 0
         _ = libssh2_session_last_error(s, &msg, &len, 0)
         let text = msg.map { String(cString: $0) } ?? "error \(sshCode)"
         return .ioFailed("\(context): \(text)")
+    }
+
+    private func remotePathExistsLocked(
+        sftp: OpaquePointer,
+        remotePath: String,
+        remotePathLen: UInt32
+    ) async throws -> Bool {
+        let attrsPtr = UnsafeMutablePointer<LIBSSH2_SFTP_ATTRIBUTES>.allocate(capacity: 1)
+        attrsPtr.initialize(to: LIBSSH2_SFTP_ATTRIBUTES())
+        defer {
+            attrsPtr.deinitialize(count: 1)
+            attrsPtr.deallocate()
+        }
+        do {
+            _ = try await performSFTP(sftp: sftp, context: remotePath) {
+                remotePath.withCString { ptr in
+                    Int(libssh2_sftp_stat_ex(
+                        sftp,
+                        ptr,
+                        remotePathLen,
+                        LIBSSH2_SFTP_LSTAT,
+                        attrsPtr
+                    ))
+                }
+            }
+            return true
+        } catch SFTPError.notFound {
+            return false
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch SFTPError.notConnected {
+            throw SFTPError.notConnected
+        } catch {
+            return true
+        }
+    }
+
+    private func unlinkPartialUploadAfterCancellation(
+        sftp: OpaquePointer,
+        remotePath: String,
+        remotePathLen: UInt32
+    ) async {
+        // Run outside caller cancellation so we still send the SFTP UNLINK packet cleanly.
+        await Task {
+            await self.performUnlinkPartialUpload(
+                sftp: sftp,
+                remotePath: remotePath,
+                remotePathLen: remotePathLen
+            )
+        }.value
+    }
+
+    private func performUnlinkPartialUpload(
+        sftp: OpaquePointer,
+        remotePath: String,
+        remotePathLen: UInt32
+    ) async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while true {
+            try? await acquireLock(.libssh2, cancellable: false)
+            guard lifecycle == .connected,
+                  session != nil,
+                  sftpSession == sftp else {
+                releaseLock(.libssh2)
+                return
+            }
+            let receivedBefore = callbacks.received
+            let rc = remotePath.withCString { ptr in
+                libssh2_sftp_unlink_ex(sftp, ptr, remotePathLen)
+            }
+            if rc != LIBSSH2_ERROR_EAGAIN {
+                releaseLock(.libssh2)
+                notifyWaitersIfDataArrived(receivedBefore: receivedBefore)
+                return
+            }
+            if ContinuousClock.now >= deadline || fd < 0 {
+                releaseLock(.libssh2)
+                notifyWaitersIfDataArrived(receivedBefore: receivedBefore)
+                return
+            }
+            let interest = blockInterest()
+            releaseLock(.libssh2)
+            notifyWaitersIfDataArrived(receivedBefore: receivedBefore)
+            await waitForChannelDrainSocket(interest: interest)
+        }
     }
 
     private func closeSFTPHandle(handleID: UUID) async {
@@ -1682,6 +1937,14 @@ public actor SSHConnection: Session {
         activeForwards.values.map(\.active)
     }
 
+    /// Returns currently active port forward rules, or the rules that were active immediately before teardown.
+    public func activeOrSnapshottedPortForwardRules() -> [PortForwardRule] {
+        if !activeForwards.isEmpty {
+            return activeForwards.values.map(\.active.rule)
+        }
+        return lastActiveForwardRulesBeforeTeardown
+    }
+
     private func teardownForwardState(_ state: LocalForwardState) async {
         state.acceptCancelFlag.cancel()
         state.acceptTask?.cancel()
@@ -1705,6 +1968,9 @@ public actor SSHConnection: Session {
     }
 
     private func stopAllForwardsForTeardown() async {
+        if !activeForwards.isEmpty {
+            lastActiveForwardRulesBeforeTeardown = activeForwards.values.map(\.active.rule)
+        }
         let forwards = Array(activeForwards.values)
         activeForwards.removeAll()
         for state in forwards {
@@ -2418,8 +2684,9 @@ public actor SSHConnection: Session {
         guard let ulen = UInt32(exactly: user.utf8.count) else {
             throw SSHError.authenticationFailed("Username exceeds maximum length")
         }
-        let rc: Int
-        let opErr: SSHError?
+        var rc: Int
+        var opErr: SSHError?
+        var isPrivateKeyAuth = false
         switch currentAuth {
         case .password(let pw):
             guard let pwLen = UInt32(exactly: pw.utf8.count) else {
@@ -2428,7 +2695,21 @@ public actor SSHConnection: Session {
             (rc, opErr) = try await perform(deadline: deadline, allowKeyboardInteractiveGrace: allowKeyboardInteractiveGrace) {
                 Int(libssh2_userauth_password_ex(s, user, ulen, pw, pwLen, nil))
             }
+            if rc == Int(LIBSSH2_ERROR_AUTHENTICATION_FAILED),
+               lifecycle == .connecting,
+               !Task.isCancelled {
+                // Single-round keyboard-interactive PAM fallback (e.g. macOS Remote Login & PAM Linux sshd).
+                let responder = SingleRoundPasswordKbdResponder(password: pw)
+                kbd.setHandler { prompt in
+                    responder.respond(to: prompt)
+                }
+                defer { kbd.clearHandler() }
+                (rc, opErr) = try await perform(deadline: deadline, allowKeyboardInteractiveGrace: false) {
+                    Int(libssh2_userauth_keyboard_interactive_ex(s, user, ulen, kbdCallback))
+                }
+            }
         case .privateKey(let pem, let passphrase):
+            isPrivateKeyAuth = true
             guard !pem.isEmpty else { throw SSHError.authenticationFailed("Empty private key") }
             let keyLen = pem.count
             let keyBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: keyLen)
@@ -2464,11 +2745,39 @@ public actor SSHConnection: Session {
             }
         }
         if rc != 0 {
-            if rc == Int(LIBSSH2_ERROR_AUTHENTICATION_FAILED) || rc == Int(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED) {
-                throw SSHError.authenticationFailed("Authentication failed")
-            }
-            throw opErr ?? SSHError.authenticationFailed("Authentication failed (\(rc))")
+            throw Self.mapAuthenticationFailure(rc: rc, isPrivateKeyAuth: isPrivateKeyAuth, opError: opErr)
         }
+    }
+
+    /// Maps `libssh2_userauth_*` non-zero error codes to `SSHError`, turning local private-key/passphrase
+    /// decryption failures (`-16`, `-19`, `-48`) into `.authenticationFailed` so `ConnectFlow` re-prompts.
+    public static func mapAuthenticationFailure(
+        rc: Int,
+        isPrivateKeyAuth: Bool,
+        opError: SSHError?
+    ) -> SSHError {
+        if isPrivateKeyAuth {
+            if rc == Int(LIBSSH2_ERROR_FILE)
+                || rc == -19
+                || rc == Int(LIBSSH2_ERROR_KEYFILE_AUTH_FAILED)
+                || (rc == Int(LIBSSH2_ERROR_PUBLICKEY_UNRECOGNIZED) && isLocalPrivateKeyFailure(opError)) {
+                return .authenticationFailed("Incorrect key passphrase or unreadable private key")
+            }
+        }
+        if rc == Int(LIBSSH2_ERROR_AUTHENTICATION_FAILED) || rc == Int(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED) {
+            return .authenticationFailed("Authentication failed")
+        }
+        return opError ?? .authenticationFailed("Authentication failed (\(rc))")
+    }
+
+    private static func isLocalPrivateKeyFailure(_ opError: SSHError?) -> Bool {
+        guard case .protocolError(_, let message) = opError else { return false }
+        let lower = message.lowercased()
+        return lower.contains("private key")
+            || lower.contains("passphrase")
+            || lower.contains("decrypt")
+            || lower.contains("unable to initialize")
+            || lower.contains("unrecognized")
     }
 
     // MARK: Bounded output stream

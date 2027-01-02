@@ -4,6 +4,16 @@ import Store
 /// Adaptive polling cadence for `AgentRemoteControlView` so active generation and post-send
 /// responses stream at 500ms while idle/blocked/done sessions conserve SSH bandwidth.
 enum AgentPollCadence {
+    /// Returns `true` only when the app is active, unlocked, backed by a host, and the session is still alive.
+    static func shouldPoll(
+        scenePhaseIsActive: Bool,
+        isAppLocked: Bool,
+        hasHost: Bool,
+        isSessionEnded: Bool = false
+    ) -> Bool {
+        scenePhaseIsActive && !isAppLocked && hasHost && !isSessionEnded
+    }
+
     /// Returns the poll sleep interval in milliseconds.
     ///
     /// - `500ms` when `status == .working` OR `secondsSinceLastSend` is non-nil and `< 8.0`.
@@ -34,22 +44,29 @@ enum AgentPollCadence {
 struct OptimisticUserMessage: Identifiable, Equatable, Sendable {
     let id: UUID
     let text: String
-    let sentAt: Date
+    var sentAt: Date
     var isDelivered: Bool
     var isConfirmed: Bool
+    var failureMessage: String?
+
+    var isFailed: Bool {
+        failureMessage != nil
+    }
 
     init(
         id: UUID = UUID(),
         text: String,
         sentAt: Date = Date(),
         isDelivered: Bool = false,
-        isConfirmed: Bool = false
+        isConfirmed: Bool = false,
+        failureMessage: String? = nil
     ) {
         self.id = id
         self.text = text
         self.sentAt = sentAt
         self.isDelivered = isDelivered
         self.isConfirmed = isConfirmed
+        self.failureMessage = failureMessage
     }
 }
 
@@ -63,6 +80,9 @@ enum AgentOptimisticReconciler {
     /// Returns only the pending optimistic messages that have not yet appeared in the last 3
     /// `.userMessage` blocks or in the tail of `rawTranscript` (normalized substring or wrapped
     /// 28-char prefix match) and are not older than 8 seconds.
+    ///
+    /// Failed messages (`isFailed == true`) are NEVER expired or silently dropped until explicitly
+    /// retried, restored to the composer, or dismissed by the user.
     static func unconfirmedMessages(
         _ pending: [OptimisticUserMessage],
         blocks: [AgentChatBlock],
@@ -86,6 +106,10 @@ enum AgentOptimisticReconciler {
 
         return pending.filter { message in
             guard !message.isConfirmed else { return false }
+
+            if message.isFailed {
+                return true
+            }
 
             let normalizedMessage = normalizedForMatching(message.text)
             guard !normalizedMessage.isEmpty else { return false }
@@ -141,7 +165,7 @@ enum AgentOptimisticReconciler {
 }
 
 /// A follow-up prompt queued by the user while the agent is actively working.
-struct QueuedAgentPrompt: Identifiable, Equatable, Sendable {
+struct QueuedAgentPrompt: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     let text: String
     let queuedAt: Date
@@ -171,6 +195,15 @@ enum AgentQueuePolicy {
             && !isSending
             && previousStatus == .working
             && (newStatus == .done || newStatus == .idle)
+    }
+
+    /// Re-inserts a queued prompt at index `0` when its delivery attempt fails so queued work is never lost.
+    static func reinsertFailedPrompt(
+        _ prompt: QueuedAgentPrompt,
+        into queue: inout [QueuedAgentPrompt]
+    ) {
+        queue.removeAll { $0.id == prompt.id }
+        queue.insert(prompt, at: 0)
     }
 }
 

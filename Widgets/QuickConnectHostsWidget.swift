@@ -37,7 +37,7 @@ struct QuickConnectHostsProvider: TimelineProvider {
             id: UUID(),
             label: "Mac Studio",
             hostname: "studio.local",
-            username: "keith",
+            username: "dev",
             tags: ["homelab"],
             lastConnectedAt: .now.addingTimeInterval(-3600)
         ),
@@ -69,7 +69,7 @@ private struct QuickConnectHostsWidgetView: View {
     @Environment(\.widgetFamily) private var family
     let entry: QuickConnectHostsEntry
 
-    private static let hostsTabURL = URL(string: "termapp://hosts")
+    private static let hostsTabURL = TermAppDeepLink.openHostsTab.url
 
     var body: some View {
         switch family {
@@ -123,6 +123,7 @@ private struct QuickConnectHostsWidgetView: View {
                         .foregroundStyle(WidgetPalette.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .privacySensitive()
                 }
 
                 HStack(spacing: 4) {
@@ -230,6 +231,7 @@ private struct QuickConnectHostsWidgetView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .privacySensitive()
 
                 Text("Tap to SSH")
                     .font(.caption2)
@@ -269,6 +271,7 @@ private struct QuickConnectHostsWidgetView: View {
                 .foregroundStyle(WidgetPalette.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .privacySensitive()
 
             Image(systemName: "arrow.up.right.circle.fill")
                 .font(.caption)

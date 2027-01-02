@@ -44,7 +44,10 @@ struct KeyImportView: View {
         return nil
     }
 
-    private static func describe(_ error: Error) -> String {
+    static func describe(_ error: Error) -> String {
+        if let importError = error as? KeyImportError {
+            return importError.localizedDescription
+        }
         switch error as? KeyFormatError {
         case .malformed(let reason): return "Invalid key: \(reason)."
         case .unsupported(let reason): return "Unsupported key: \(reason)."
@@ -104,11 +107,12 @@ struct KeyImportView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if p.isEncrypted {
+                        SecureField(
+                            savePassphrase ? "Passphrase" : "Passphrase (optional — verifies key)",
+                            text: $passphrase
+                        )
+                        .focused($focusedField, equals: .passphrase)
                         Toggle("Save passphrase in Keychain", isOn: $savePassphrase)
-                        if savePassphrase {
-                            SecureField("Passphrase", text: $passphrase)
-                                .focused($focusedField, equals: .passphrase)
-                        }
                     }
                 case .failure(let parseError):
                     Text(Self.describe(parseError))
@@ -126,7 +130,12 @@ struct KeyImportView: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: savePassphrase) { _, on in if !on { passphrase = "" } }
+            .onChange(of: passphrase) { _, _ in
+                error = nil
+            }
+            .onChange(of: savePassphrase) { _, _ in
+                error = nil
+            }
             .onChange(of: text) { _, newValue in
                 error = nil
                 passphrase = ""
@@ -150,7 +159,7 @@ struct KeyImportView: View {
                             let imported = try KeyImporter.importKey(
                                 name: trimmedName,
                                 text: text,
-                                passphrase: savePassphrase && !passphrase.isEmpty ? passphrase : nil,
+                                passphrase: passphrase.isEmpty ? nil : passphrase,
                                 savePassphrase: savePassphrase,
                                 syncsViaICloud: sync
                             )
@@ -159,6 +168,7 @@ struct KeyImportView: View {
                             onCreatedKey?(imported)
                             dismiss()
                         } catch {
+                            AppHaptics.notify(.error)
                             self.error = Self.describe(error)
                         }
                     }

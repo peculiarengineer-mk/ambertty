@@ -187,6 +187,17 @@ enum WidgetSyncCoordinator {
 
             let descriptor = AgentVisuals.agentDescriptor(forSlug: cached.agentSlug)
             let resolvedProject = cached.projectSlug.isEmpty ? cached.sessionName : cached.projectSlug
+            let rawInboxStatus = cached.lastInboxStatus ?? .idle
+            let effectiveInboxStatus = AgentInboxReducer.effectiveStatus(
+                rawStatus: rawInboxStatus,
+                acknowledgedAt: cached.acknowledgedAt,
+                previewSnippet: cached.previewSnippet,
+                lastPreviewHash: cached.lastPreviewHash
+            )
+            let status = mappedStatus(for: effectiveInboxStatus)
+            let trimmedSnippet = cached.previewSnippet?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let promptSnippet = trimmedSnippet.isEmpty ? nil : trimmedSnippet
+
             results.append(
                 WidgetAgentSnapshot(
                     sessionID: nil,
@@ -196,8 +207,8 @@ enum WidgetSyncCoordinator {
                     agentSlug: cached.agentSlug,
                     agentName: descriptor.name,
                     projectSlug: resolvedProject,
-                    status: .idle,
-                    promptSnippet: nil,
+                    status: status,
+                    promptSnippet: promptSnippet,
                     updatedAt: cached.lastSeenAt
                 )
             )
@@ -241,6 +252,19 @@ enum WidgetSyncCoordinator {
             return (.done, nil)
         case .idle:
             return (.idle, nil)
+        }
+    }
+
+    private static func mappedStatus(for inboxStatus: AgentInboxStatus) -> WidgetAgentStatus {
+        switch inboxStatus {
+        case .blocked:
+            return .approval
+        case .working:
+            return .running
+        case .done:
+            return .done
+        case .idle:
+            return .idle
         }
     }
 

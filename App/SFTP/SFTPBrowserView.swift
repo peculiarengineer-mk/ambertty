@@ -8,6 +8,30 @@ import TermUI
 struct SFTPBrowserView: View {
     nonisolated static let textPreviewByteLimit: UInt64 = 1 * 1024 * 1024
     nonisolated static let imagePreviewByteLimit: UInt64 = 10 * 1024 * 1024
+    nonisolated static let inlineEditByteLimit: UInt64 = 512 * 1024
+    nonisolated static let logTailByteCount: Int = 64 * 1024
+
+    enum SortField: String, CaseIterable, Sendable {
+        case name
+        case modifiedDate
+        case size
+
+        var title: String {
+            switch self {
+            case .name: "Name"
+            case .modifiedDate: "Date Modified"
+            case .size: "Size"
+            }
+        }
+
+        var defaultAscending: Bool {
+            switch self {
+            case .name: true
+            case .modifiedDate: false
+            case .size: false
+            }
+        }
+    }
 
     struct PendingUpload {
         let localURL: URL
@@ -17,9 +41,22 @@ struct SFTPBrowserView: View {
 
     let connection: SSHConnection
     let hostTitle: String
+    let liveSession: LiveSession?
+
+    init(
+        connection: SSHConnection,
+        hostTitle: String,
+        liveSession: LiveSession? = nil
+    ) {
+        self.connection = connection
+        self.hostTitle = hostTitle
+        self.liveSession = liveSession
+    }
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
+    @AppStorage("sftp.showHiddenFiles") private var showHiddenFiles = true
+    @AppStorage("sftp.sortField") private var sortFieldRaw = SortField.name.rawValue
 
     @State private var rootPath = ""
     @State private var navigationPath: [String] = []
@@ -35,6 +72,9 @@ struct SFTPBrowserView: View {
     @State private var showingNewFolderAlert = false
     @State private var newFolderTargetDirectory = ""
     @State private var newFolderName = ""
+    @State private var showingGoToFolderAlert = false
+    @State private var goToFolderSourceDirectory = ""
+    @State private var goToFolderText = ""
     @State private var renamingEntry: SFTPEntry?
     @State private var renameSourceDirectory = ""
     @State private var renameText = ""
@@ -46,6 +86,16 @@ struct SFTPBrowserView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var activeConnection: SSHConnection {
+        (liveSession?.session as? SSHConnection) ?? connection
+    }
+    private var bridgeIdentity: ObjectIdentifier? {
+        liveSession.map { ObjectIdentifier($0.bridge) }
+    }
+    private var sortField: SortField {
+        get { SortField(rawValue: sortFieldRaw) ?? .name }
+        nonmutating set { sortFieldRaw = newValue.rawValue }
+    }
     private var listRowFill: Color {
         palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
     }
@@ -77,9 +127,17 @@ struct SFTPBrowserView: View {
             workingStatusOverlay
         }
         .sheet(item: $previewEntry) { entry in
-            SFTPFileDetailSheet(entry: entry, connection: connection)
-                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
-                .tint(palette.accent)
+            SFTPFileDetailSheet(
+                entry: entry,
+                connection: activeConnection,
+                liveSession: liveSession,
+                onDidSaveFile: {
+                    let parentDir = SFTPPath.parent(of: entry.path)
+                    triggerRefresh(for: parentDir)
+                }
+            )
+            .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+            .tint(palette.accent)
         }
         .sheet(item: $shareFile) { item in
             SFTPActivityShareSheet(url: item.url)
@@ -99,6 +157,8 @@ struct SFTPBrowserView: View {
                 currentPath: newFolderTargetDirectory,
                 showingNewFolderAlert: $showingNewFolderAlert,
                 newFolderName: $newFolderName,
+                showingGoToFolderAlert: $showingGoToFolderAlert,
+                goToFolderText: $goToFolderText,
                 showingRenameAlert: $showingRenameAlert,
                 renamingEntry: $renamingEntry,
                 renameText: $renameText,
@@ -106,6 +166,7 @@ struct SFTPBrowserView: View {
                 pendingOverwriteUpload: $pendingOverwriteUpload,
                 actionError: $actionError,
                 onCreateFolder: { name in createFolder(named: name, in: newFolderTargetDirectory) },
+                onGoToFolder: { rawPath in jumpToFolder(rawPath, from: goToFolderSourceDirectory) },
                 onRename: { entry, name in renameEntry(entry, to: name, in: renameSourceDirectory) },
                 onDelete: { entry in deleteEntry(entry, in: deleteSourceDirectory) },
                 onConfirmOverwrite: { pending in
@@ -132,10 +193,24 @@ struct SFTPBrowserView: View {
             directoryPath: path,
             isRoot: isRoot,
             hostTitle: hostTitle,
-            connection: connection,
+            connection: activeConnection,
+            bridgeIdentity: bridgeIdentity,
             theme: theme,
             isMutating: isMutating,
             refreshToken: directoryRefreshTokens[path] ?? 0,
+            sortField: sortField,
+            showHiddenFiles: showHiddenFiles,
+            onSelectSortField: { selected in
+                sortField = selected
+            },
+            onToggleShowHiddenFiles: {
+                showHiddenFiles.toggle()
+            },
+            onRequestGoToFolder: { currentDir in
+                goToFolderSourceDirectory = currentDir
+                goToFolderText = currentDir.isEmpty ? "~" : currentDir
+                showingGoToFolderAlert = true
+            },
             onResolvedRootPath: { resolved in
                 rootPath = resolved
             },
@@ -313,22 +388,30 @@ struct SFTPBrowserView: View {
                     localURL.stopAccessingSecurityScopedResource()
                 }
             }
-            _ = try await connection.sftpUploadFile(
-                from: localURL,
-                remotePath: remotePath,
-                exclusive: exclusive,
-                onProgress: { sent, total in
-                    updateStatus(
-                        Self.formatTransferStatus(
-                            verb: "Uploading",
-                            fileName: fileName,
-                            transferredBytes: sent,
-                            totalBytes: total
+            do {
+                _ = try await activeConnection.sftpUploadFile(
+                    from: localURL,
+                    remotePath: remotePath,
+                    exclusive: exclusive,
+                    onProgress: { sent, total in
+                        updateStatus(
+                            Self.formatTransferStatus(
+                                verb: "Uploading",
+                                fileName: fileName,
+                                transferredBytes: sent,
+                                totalBytes: total
+                            )
                         )
-                    )
-                }
-            )
-            guard !Task.isCancelled else { return }
+                    }
+                )
+            } catch is CancellationError {
+                triggerRefresh(for: targetDir)
+                throw CancellationError()
+            }
+            guard !Task.isCancelled else {
+                triggerRefresh(for: targetDir)
+                return
+            }
             AppHaptics.notify(.success)
             triggerRefresh(for: targetDir)
         }
@@ -347,7 +430,7 @@ struct SFTPBrowserView: View {
             failurePrefix: "Download failed"
         ) { updateStatus in
             do {
-                _ = try await connection.sftpDownloadFile(
+                _ = try await activeConnection.sftpDownloadFile(
                     remotePath: entry.path,
                     to: destination.url,
                     onProgress: { received in
@@ -384,10 +467,24 @@ struct SFTPBrowserView: View {
         guard !targetDir.isEmpty else { return }
         let folderPath = SFTPPath.join(targetDir, trimmed)
         startMutation(status: "Creating folder…", failurePrefix: "Could not create folder") { _ in
-            try await connection.sftpMakeDirectory(path: folderPath)
+            try await activeConnection.sftpMakeDirectory(path: folderPath)
             guard !Task.isCancelled else { return }
             AppHaptics.notify(.success)
             triggerRefresh(for: targetDir)
+        }
+    }
+
+    private func jumpToFolder(_ rawPath: String, from currentDir: String) {
+        guard let targetInput = Self.resolveGoToFolderInput(rawPath, currentDirectory: currentDir) else {
+            return
+        }
+        startMutation(status: "Opening folder…", failurePrefix: "Could not open folder") { _ in
+            let resolved = try await activeConnection.sftpResolvePath(targetInput)
+            guard !Task.isCancelled else { return }
+            let listing = try await activeConnection.sftpListDirectory(path: resolved)
+            guard !Task.isCancelled else { return }
+            loadedEntriesByDirectory[resolved] = listing
+            navigateToDirectory(resolved)
         }
     }
 
@@ -401,7 +498,7 @@ struct SFTPBrowserView: View {
         guard trimmed != entry.name else { return }
         let destination = SFTPPath.join(SFTPPath.parent(of: entry.path), trimmed)
         startMutation(status: "Renaming…", failurePrefix: "Rename failed") { _ in
-            try await connection.sftpRename(from: entry.path, to: destination)
+            try await activeConnection.sftpRename(from: entry.path, to: destination)
             guard !Task.isCancelled else { return }
             AppHaptics.notify(.success)
             triggerRefresh(for: targetDir)
@@ -410,7 +507,11 @@ struct SFTPBrowserView: View {
 
     private func deleteEntry(_ entry: SFTPEntry, in targetDir: String) {
         startMutation(status: "Deleting…", failurePrefix: "Delete failed") { _ in
-            try await connection.sftpDelete(path: entry.path, isDirectory: entry.isDirectory)
+            // Symlinks (even symlinked directories) must be removed via UNLINK, not RMDIR.
+            try await activeConnection.sftpDelete(
+                path: entry.path,
+                isDirectory: entry.isDirectory && !entry.isSymlink
+            )
             guard !Task.isCancelled else { return }
             AppHaptics.notify(.warning)
             triggerRefresh(for: targetDir)
@@ -424,6 +525,126 @@ struct SFTPBrowserView: View {
 
     nonisolated static func canPreviewInline(entry: SFTPEntry) -> Bool {
         !entry.isDirectory && entry.size <= previewByteLimit(for: entry.name)
+    }
+
+    nonisolated static func canEditInline(
+        entry: SFTPEntry,
+        isUTF8Text: Bool,
+        loadedByteCount: Int? = nil,
+        isTailPreview: Bool = false
+    ) -> Bool {
+        guard !entry.isDirectory, !isTailPreview, isUTF8Text else { return false }
+        let ext = URL(fileURLWithPath: entry.name).pathExtension.lowercased()
+        guard !imageExtensions.contains(ext) else { return false }
+        guard entry.size <= inlineEditByteLimit else { return false }
+        if let loadedByteCount, UInt64(max(0, loadedByteCount)) > inlineEditByteLimit {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func canLoadLogTail(entry: SFTPEntry, previewTooLarge: Bool = false) -> Bool {
+        guard !entry.isDirectory else { return false }
+        let ext = URL(fileURLWithPath: entry.name).pathExtension.lowercased()
+        guard !imageExtensions.contains(ext) else { return false }
+        return entry.size > textPreviewByteLimit || previewTooLarge
+    }
+
+    /// Decodes a trailing UTF-8 file slice safely even when `seek64` landed mid-multi-byte codepoint.
+    nonisolated static func decodeUTF8Tail(_ data: Data, wasTruncatedFromStart: Bool) -> String? {
+        if data.isEmpty { return "" }
+        guard !data.contains(0) else { return nil }
+        if !wasTruncatedFromStart, let full = String(data: data, encoding: .utf8) {
+            return full
+        }
+
+        let bytes = Array(data)
+        var initialTrim = 0
+        if wasTruncatedFromStart {
+            while initialTrim < min(3, bytes.count) && (bytes[initialTrim] & 0xC0) == 0x80 {
+                initialTrim += 1
+            }
+        }
+
+        for headSkip in initialTrim...min(initialTrim + 3, bytes.count) {
+            for tailTrim in 0...min(3, bytes.count - headSkip) {
+                let end = bytes.count - tailTrim
+                if let decoded = String(bytes: bytes[headSkip..<end], encoding: .utf8) {
+                    return decoded
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Normalizes a user-entered `"Go to Folder…"` target against `currentDirectory`.
+    nonisolated static func resolveGoToFolderInput(_ rawInput: String, currentDirectory: String) -> String? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "~" || trimmed.hasPrefix("~/") || trimmed.hasPrefix("/") {
+            return trimmed
+        }
+        let base = currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SFTPPath.join(base.isEmpty ? "." : base, trimmed)
+    }
+
+    /// Pure filtering (hidden dotfiles + search query) and sorting (directories first, then Name, Date Modified, or Size).
+    nonisolated static func filterAndSortEntries(
+        _ entries: [SFTPEntry],
+        query: String = "",
+        showHiddenFiles: Bool = true,
+        sortField: SortField = .name,
+        ascending: Bool? = nil
+    ) -> [SFTPEntry] {
+        let isAscending = ascending ?? sortField.defaultAscending
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let filtered = entries.filter { entry in
+            if !showHiddenFiles && entry.name.hasPrefix(".") {
+                return false
+            }
+            if !trimmedQuery.isEmpty && !entry.name.localizedCaseInsensitiveContains(trimmedQuery) {
+                return false
+            }
+            return true
+        }
+
+        return filtered.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory {
+                return lhs.isDirectory && !rhs.isDirectory
+            }
+            switch sortField {
+            case .name:
+                return compareNames(lhs, rhs, ascending: isAscending)
+            case .modifiedDate:
+                switch (lhs.modifiedAt, rhs.modifiedAt) {
+                case let (d1?, d2?) where d1 != d2:
+                    return isAscending ? (d1 < d2) : (d1 > d2)
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    return compareNames(lhs, rhs, ascending: true)
+                }
+            case .size:
+                if !lhs.isDirectory && !rhs.isDirectory && lhs.size != rhs.size {
+                    return isAscending ? (lhs.size < rhs.size) : (lhs.size > rhs.size)
+                }
+                return compareNames(lhs, rhs, ascending: true)
+            }
+        }
+    }
+
+    private nonisolated static func compareNames(_ lhs: SFTPEntry, _ rhs: SFTPEntry, ascending: Bool) -> Bool {
+        let cmp = lhs.name.caseInsensitiveCompare(rhs.name)
+        if cmp != .orderedSame {
+            return ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+        }
+        if lhs.name != rhs.name {
+            return ascending ? (lhs.name < rhs.name) : (lhs.name > rhs.name)
+        }
+        return lhs.path < rhs.path
     }
 
     nonisolated static func formatTransferStatus(
@@ -504,9 +725,15 @@ private struct SFTPDirectoryView: View {
     let isRoot: Bool
     let hostTitle: String
     let connection: SSHConnection
+    let bridgeIdentity: ObjectIdentifier?
     let theme: TerminalTheme
     let isMutating: Bool
     let refreshToken: Int
+    let sortField: SFTPBrowserView.SortField
+    let showHiddenFiles: Bool
+    let onSelectSortField: (SFTPBrowserView.SortField) -> Void
+    let onToggleShowHiddenFiles: () -> Void
+    let onRequestGoToFolder: (String) -> Void
     let onResolvedRootPath: (String) -> Void
     let onLoadedEntries: (String, [SFTPEntry]) -> Void
     let onNavigateToDirectory: (String) -> Void
@@ -562,9 +789,12 @@ private struct SFTPDirectoryView: View {
     }
 
     private var filteredEntries: [SFTPEntry] {
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return entries }
-        return entries.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        SFTPBrowserView.filterAndSortEntries(
+            entries,
+            query: searchQuery,
+            showHiddenFiles: showHiddenFiles,
+            sortField: sortField
+        )
     }
 
     var body: some View {
@@ -618,6 +848,47 @@ private struct SFTPDirectoryView: View {
                     Label("Upload File", systemImage: "arrow.up.doc")
                 }
                 .disabled(displayPath.isEmpty || isLoading || isMutating)
+
+                Menu {
+                    Section("Sort By") {
+                        ForEach(SFTPBrowserView.SortField.allCases, id: \.self) { field in
+                            Button {
+                                AppHaptics.impact(.light)
+                                onSelectSortField(field)
+                            } label: {
+                                if sortField == field {
+                                    Label(field.title, systemImage: "checkmark")
+                                } else {
+                                    Text(field.title)
+                                }
+                            }
+                        }
+                    }
+
+                    Section("View") {
+                        Button {
+                            AppHaptics.impact(.light)
+                            onToggleShowHiddenFiles()
+                        } label: {
+                            Label(
+                                "Show Hidden Files",
+                                systemImage: showHiddenFiles ? "checkmark" : "eye"
+                            )
+                        }
+                    }
+
+                    Section {
+                        Button {
+                            AppHaptics.impact(.light)
+                            onRequestGoToFolder(displayPath)
+                        } label: {
+                            Label("Go to Folder…", systemImage: "arrow.right.doc.on.clipboard")
+                        }
+                        .disabled(isLoading || isMutating)
+                    }
+                } label: {
+                    Label("View & Sort Options", systemImage: "ellipsis.circle")
+                }
             }
         }
         .task(id: directoryPath) {
@@ -632,6 +903,16 @@ private struct SFTPDirectoryView: View {
         .onChange(of: refreshToken) { _, _ in
             guard !displayPath.isEmpty else { return }
             Task { await loadDirectory(path: displayPath, isRefresh: true) }
+        }
+        .onChange(of: bridgeIdentity) { oldBridge, newBridge in
+            guard oldBridge != nil, newBridge != nil, oldBridge != newBridge else { return }
+            Task {
+                if displayPath.isEmpty {
+                    await loadInitialDirectory()
+                } else {
+                    await loadDirectory(path: displayPath, isRefresh: true)
+                }
+            }
         }
     }
 
@@ -694,18 +975,38 @@ private struct SFTPDirectoryView: View {
 
     private func entryLabelContent(_ entry: SFTPEntry) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: SFTPBrowserView.iconName(for: entry))
-                .font(.title3)
-                .foregroundStyle(entry.isDirectory ? palette.accent : Color.secondary)
-                .frame(width: 28, alignment: .center)
-                .accessibilityHidden(true)
+            ZStack(alignment: .bottomTrailing) {
+                Image(systemName: SFTPBrowserView.iconName(for: entry))
+                    .font(.title3)
+                    .foregroundStyle(entry.isDirectory ? palette.accent : Color.secondary)
+                    .frame(width: 28, alignment: .center)
+
+                if entry.isSymlink {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(palette.accent)
+                        .padding(2)
+                        .background(listRowFill, in: Circle())
+                        .offset(x: 3, y: 3)
+                }
+            }
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(entry.name)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(entry.name)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if entry.isSymlink {
+                        Image(systemName: "link")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Symlink")
+                    }
+                }
 
                 let subtitle = entrySubtitle(for: entry)
                 if !subtitle.isEmpty {
@@ -752,7 +1053,21 @@ private struct SFTPDirectoryView: View {
                 Text("There are no files in \(displayPath).")
             }
         } else if !isLoading && !entries.isEmpty && filteredEntries.isEmpty {
-            ContentUnavailableView.search(text: searchQuery)
+            if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ContentUnavailableView.search(text: searchQuery)
+            } else {
+                ContentUnavailableView {
+                    Label("Only Hidden Files", systemImage: "eye.slash")
+                } description: {
+                    Text("Hidden dotfiles in \(displayPath) are currently filtered out.")
+                } actions: {
+                    Button("Show Hidden Files") {
+                        onToggleShowHiddenFiles()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.accent)
+                }
+            }
         }
     }
 
@@ -947,10 +1262,72 @@ private struct SFTPActivityShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-/// File detail / image & text preview / streaming download & share sheet opened when tapping a remote file in `SFTPBrowserView`.
+/// Monospaced `UITextView` wrapper disabling Smart Quotes, Smart Dashes, and Autocorrection so editing
+/// `.env`, `nginx.conf`, `.json`, or scripts over SFTP never corrupts ASCII quotes or hyphens.
+private struct SFTPMonospacedTextEditor: UIViewRepresentable {
+    @Binding var text: String
+    let isDark: Bool
+    let backgroundColor: UIColor
+    let textColor: UIColor
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: SFTPMonospacedTextEditor
+
+        init(_ parent: SFTPMonospacedTextEditor) {
+            self.parent = parent
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            if parent.text != textView.text {
+                parent.text = textView.text
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.delegate = context.coordinator
+        tv.font = UIFont.monospacedSystemFont(
+            ofSize: UIFont.preferredFont(forTextStyle: .footnote).pointSize,
+            weight: .regular
+        )
+        tv.adjustsFontForContentSizeCategory = true
+        tv.autocorrectionType = .no
+        tv.autocapitalizationType = .none
+        tv.spellCheckingType = .no
+        tv.smartQuotesType = .no
+        tv.smartDashesType = .no
+        tv.smartInsertDeleteType = .no
+        tv.keyboardAppearance = isDark ? .dark : .light
+        tv.backgroundColor = backgroundColor
+        tv.textColor = textColor
+        tv.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 20, right: 12)
+        tv.alwaysBounceVertical = true
+        tv.text = text
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if uiView.text != text {
+            uiView.text = text
+        }
+        uiView.keyboardAppearance = isDark ? .dark : .light
+        uiView.backgroundColor = backgroundColor
+        uiView.textColor = textColor
+    }
+}
+
+/// File detail / image & text preview / in-place UTF-8 editor / log tail / streaming download & share sheet.
 private struct SFTPFileDetailSheet: View {
     let entry: SFTPEntry
     let connection: SSHConnection
+    var liveSession: LiveSession? = nil
+    var onDidSaveFile: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
@@ -958,6 +1335,13 @@ private struct SFTPFileDetailSheet: View {
     @State private var downloadedData: Data?
     @State private var previewImage: UIImage?
     @State private var previewText: String?
+    @State private var isTailPreview = false
+    @State private var tailStartOffset: UInt64 = 0
+    @State private var effectiveFileSize: UInt64?
+    @State private var isEditing = false
+    @State private var draftText = ""
+    @State private var isSavingEdit = false
+    @State private var saveErrorMessage: String?
     @State private var previewTooLarge = false
     @State private var isLoadingPreview = false
     @State private var isDownloadingForExport = false
@@ -966,12 +1350,19 @@ private struct SFTPFileDetailSheet: View {
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
     @State private var previewTask: Task<Void, Never>?
+    @State private var saveTask: Task<Void, Never>?
     @State private var exportTask: Task<Void, Never>?
     @State private var shareFile: SFTPShareFile?
     @State private var didStartInitialLoad = false
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var activeConnection: SSHConnection {
+        (liveSession?.session as? SSHConnection) ?? connection
+    }
+    private var bridgeIdentity: ObjectIdentifier? {
+        liveSession.map { ObjectIdentifier($0.bridge) }
+    }
     private var listRowFill: Color {
         palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
     }
@@ -979,6 +1370,17 @@ private struct SFTPFileDetailSheet: View {
     private var isImageFile: Bool { SFTPBrowserView.imageExtensions.contains(fileExtension) }
     private var previewByteLimit: UInt64 { SFTPBrowserView.previewByteLimit(for: entry.name) }
     private var canPreviewInline: Bool { SFTPBrowserView.canPreviewInline(entry: entry) && !previewTooLarge }
+    private var canEditInline: Bool {
+        SFTPBrowserView.canEditInline(
+            entry: entry,
+            isUTF8Text: previewText != nil,
+            loadedByteCount: downloadedData?.count,
+            isTailPreview: isTailPreview
+        )
+    }
+    private var canLoadLogTail: Bool {
+        SFTPBrowserView.canLoadLogTail(entry: entry, previewTooLarge: previewTooLarge)
+    }
 
     private static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
@@ -989,7 +1391,9 @@ private struct SFTPFileDetailSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let previewImage {
+                if isEditing {
+                    inlineEditorContent
+                } else if let previewImage {
                     imagePreviewContent(previewImage)
                 } else if let previewText {
                     textPreviewContent(previewText)
@@ -999,30 +1403,70 @@ private struct SFTPFileDetailSheet: View {
             }
             .navigationTitle(entry.name)
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isEditing && draftText != (previewText ?? ""))
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
-                }
+                if isEditing {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") {
+                            cancelEditing()
+                        }
+                        .disabled(isSavingEdit)
+                    }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if let previewText {
+                    ToolbarItem(placement: .confirmationAction) {
                         Button {
-                            copyText(previewText)
+                            saveEditedFile()
                         } label: {
-                            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            if isSavingEdit {
+                                ProgressView()
+                            } else {
+                                Text("Save")
+                                    .fontWeight(.semibold)
+                            }
                         }
+                        .disabled(isSavingEdit || draftText == (previewText ?? ""))
+                    }
+                } else {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") { dismiss() }
                     }
 
-                    Button {
-                        startExport()
-                    } label: {
-                        if isDownloadingForExport {
-                            ProgressView()
-                        } else {
-                            Label("Download / Share", systemImage: "square.and.arrow.up")
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if canEditInline {
+                            Button {
+                                beginEditing()
+                            } label: {
+                                Label("Edit", systemImage: "pencil")
+                            }
+                            .disabled(isLoadingPreview || isDownloadingForExport)
+                        } else if isTailPreview {
+                            Button {
+                                startLoadLogTail()
+                            } label: {
+                                Label("Reload Tail", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(isLoadingPreview || isDownloadingForExport)
                         }
+
+                        if let previewText {
+                            Button {
+                                copyText(previewText)
+                            } label: {
+                                Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            }
+                        }
+
+                        Button {
+                            startExport()
+                        } label: {
+                            if isDownloadingForExport {
+                                ProgressView()
+                            } else {
+                                Label("Download / Share", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        .disabled(isLoadingPreview || isDownloadingForExport)
                     }
-                    .disabled(isLoadingPreview || isDownloadingForExport)
                 }
             }
             .task {
@@ -1032,15 +1476,37 @@ private struct SFTPFileDetailSheet: View {
                     await loadInlinePreview()
                 }
             }
+            .onChange(of: bridgeIdentity) { oldBridge, newBridge in
+                guard oldBridge != nil, newBridge != nil, oldBridge != newBridge else { return }
+                guard !isEditing, previewImage == nil, previewText == nil, canPreviewInline else { return }
+                previewTask?.cancel()
+                previewTask = Task { @MainActor in
+                    defer { previewTask = nil }
+                    await loadInlinePreview()
+                }
+            }
             .onDisappear {
                 copyResetTask?.cancel()
                 copyResetTask = nil
                 previewTask?.cancel()
                 previewTask = nil
+                saveTask?.cancel()
+                saveTask = nil
                 exportTask?.cancel()
                 exportTask = nil
                 shareFile?.cleanup()
                 shareFile = nil
+            }
+            .alert(
+                "Could Not Save File",
+                isPresented: Binding(
+                    get: { saveErrorMessage != nil },
+                    set: { if !$0 { saveErrorMessage = nil } }
+                )
+            ) {
+                Button("OK") {}
+            } message: {
+                Text(saveErrorMessage ?? "")
             }
             .sheet(item: $shareFile) { item in
                 SFTPActivityShareSheet(url: item.url)
@@ -1082,9 +1548,60 @@ private struct SFTPFileDetailSheet: View {
         }
     }
 
+    private var inlineEditorContent: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "pencil.line")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                Text("Editing \(entry.path)")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer()
+                Text(Self.byteFormatter.string(fromByteCount: Int64(draftText.utf8.count)))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(.bar)
+
+            Divider()
+
+            SFTPMonospacedTextEditor(
+                text: $draftText,
+                isDark: theme.isDark,
+                backgroundColor: UIColor(theme.backgroundColor),
+                textColor: UIColor(theme.foregroundColor)
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(theme.backgroundColor)
+        }
+    }
+
     private func textPreviewContent(_ text: String) -> some View {
         VStack(spacing: 0) {
             metadataBanner
+            if isTailPreview {
+                HStack(spacing: 8) {
+                    Image(systemName: "text.append")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                    Text(
+                        tailStartOffset > 0
+                            ? "Showing last \(Self.byteFormatter.string(fromByteCount: Int64(text.utf8.count))) (Log Tail · Read-only)"
+                            : "Log Tail Preview"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(palette.pillFill(for: palette.accent))
+            }
             Divider()
             ScrollView {
                 Text(text.isEmpty ? "(Empty file)" : text)
@@ -1113,6 +1630,17 @@ private struct SFTPFileDetailSheet: View {
             }
 
             Spacer()
+
+            if canEditInline {
+                Button {
+                    beginEditing()
+                } label: {
+                    Label("Edit", systemImage: "pencil")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isDownloadingForExport)
+            }
 
             Button {
                 startExport()
@@ -1172,6 +1700,14 @@ private struct SFTPFileDetailSheet: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                        } else if canLoadLogTail {
+                            Button {
+                                startLoadLogTail()
+                            } label: {
+                                Label("Load Last 64 KB (Log Tail)", systemImage: "text.append")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
                 } else if canPreviewInline {
@@ -1179,9 +1715,23 @@ private struct SFTPFileDetailSheet: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Files larger than \(Self.byteFormatter.string(fromByteCount: Int64(previewByteLimit))) are not previewed inline. Tap Download / Share below to stream the full file at unlimited size.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Files larger than \(Self.byteFormatter.string(fromByteCount: Int64(previewByteLimit))) are not previewed in full inline. Load the last 64 KB to inspect recent log lines, or tap Download / Share below to stream the full file.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        if canLoadLogTail {
+                            Button {
+                                startLoadLogTail()
+                            } label: {
+                                Label("Load Last 64 KB (Log Tail)", systemImage: "text.append")
+                                    .fontWeight(.medium)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(palette.accent)
+                            .controlSize(.small)
+                        }
+                    }
                 }
             }
             .listRowBackground(listRowFill)
@@ -1227,11 +1777,104 @@ private struct SFTPFileDetailSheet: View {
     }
 
     private var formattedSizeAndDate: String {
-        var parts = [Self.byteFormatter.string(fromByteCount: Int64(clamping: entry.size))]
+        let byteCount = effectiveFileSize ?? entry.size
+        var parts = [Self.byteFormatter.string(fromByteCount: Int64(clamping: byteCount))]
         if let modifiedAt = entry.modifiedAt {
             parts.append(modifiedAt.formatted(date: .abbreviated, time: .shortened))
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func beginEditing() {
+        guard let previewText, canEditInline else { return }
+        AppHaptics.impact(.light)
+        draftText = previewText
+        isEditing = true
+    }
+
+    private func cancelEditing() {
+        AppHaptics.impact(.light)
+        isEditing = false
+        draftText = previewText ?? ""
+    }
+
+    private func saveEditedFile() {
+        guard !isSavingEdit else { return }
+        let updatedText = draftText
+        let payload = Data(updatedText.utf8)
+        let mode = (entry.permissions & 0o7777) != 0 ? Int(entry.permissions & 0o7777) : 0o644
+        isSavingEdit = true
+        saveErrorMessage = nil
+
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
+            defer {
+                isSavingEdit = false
+                saveTask = nil
+            }
+            do {
+                try await activeConnection.sftpUploadFile(
+                    data: payload,
+                    remotePath: entry.path,
+                    permissions: mode,
+                    exclusive: false
+                )
+                guard !Task.isCancelled else { return }
+                downloadedData = payload
+                previewText = updatedText
+                effectiveFileSize = UInt64(payload.count)
+                isTailPreview = false
+                isEditing = false
+                AppHaptics.notify(.success)
+                onDidSaveFile?()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                AppHaptics.notify(.error)
+                saveErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func startLoadLogTail() {
+        previewTask?.cancel()
+        previewTask = Task { @MainActor in
+            defer { previewTask = nil }
+            await loadLogTailPreview()
+        }
+    }
+
+    private func loadLogTailPreview() async {
+        isLoadingPreview = true
+        errorMessage = nil
+        defer { isLoadingPreview = false }
+
+        do {
+            let slice = try await activeConnection.sftpReadFileTail(
+                remotePath: entry.path,
+                maxBytes: SFTPBrowserView.logTailByteCount
+            )
+            guard !Task.isCancelled else { return }
+            if let text = SFTPBrowserView.decodeUTF8Tail(slice.data, wasTruncatedFromStart: slice.wasTruncated) {
+                downloadedData = nil
+                previewImage = nil
+                previewText = text
+                isTailPreview = true
+                tailStartOffset = slice.startOffset
+                effectiveFileSize = slice.totalSize > 0 ? slice.totalSize : entry.size
+            } else {
+                previewImage = nil
+                previewText = nil
+                isTailPreview = false
+                errorMessage = "Binary file — log tail preview is only available for UTF-8 text files."
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func loadInlinePreview() async {
@@ -1240,12 +1883,15 @@ private struct SFTPFileDetailSheet: View {
         defer { isLoadingPreview = false }
 
         do {
-            let data = try await connection.sftpDownloadFile(
+            let data = try await activeConnection.sftpDownloadFile(
                 remotePath: entry.path,
                 maxBytes: Int(previewByteLimit)
             )
             guard !Task.isCancelled else { return }
             downloadedData = data
+            effectiveFileSize = UInt64(data.count)
+            isTailPreview = false
+            tailStartOffset = 0
             previewTooLarge = false
             if isImageFile, let image = UIImage(data: data) {
                 previewImage = image
@@ -1320,7 +1966,7 @@ private struct SFTPFileDetailSheet: View {
         }
 
         do {
-            _ = try await connection.sftpDownloadFile(
+            _ = try await activeConnection.sftpDownloadFile(
                 remotePath: entry.path,
                 to: destination.url,
                 onProgress: { received in
@@ -1375,6 +2021,7 @@ private struct SFTPFileDetailSheet: View {
 private struct SFTPAlertsModifier: ViewModifier {
     private enum ActiveAlert {
         case newFolder
+        case goToFolder
         case rename(SFTPEntry)
         case delete(SFTPEntry)
         case overwrite(SFTPBrowserView.PendingUpload)
@@ -1383,6 +2030,7 @@ private struct SFTPAlertsModifier: ViewModifier {
         var title: String {
             switch self {
             case .newFolder: "New Folder"
+            case .goToFolder: "Go to Folder"
             case .rename: "Rename"
             case .delete(let entry): "Delete \"\(entry.name)\"?"
             case .overwrite(let upload): "Replace \"\(upload.fileName)\"?"
@@ -1394,6 +2042,8 @@ private struct SFTPAlertsModifier: ViewModifier {
     let currentPath: String
     @Binding var showingNewFolderAlert: Bool
     @Binding var newFolderName: String
+    @Binding var showingGoToFolderAlert: Bool
+    @Binding var goToFolderText: String
     @Binding var showingRenameAlert: Bool
     @Binding var renamingEntry: SFTPEntry?
     @Binding var renameText: String
@@ -1401,6 +2051,7 @@ private struct SFTPAlertsModifier: ViewModifier {
     @Binding var pendingOverwriteUpload: SFTPBrowserView.PendingUpload?
     @Binding var actionError: String?
     let onCreateFolder: (String) -> Void
+    let onGoToFolder: (String) -> Void
     let onRename: (SFTPEntry, String) -> Void
     let onDelete: (SFTPEntry) -> Void
     let onConfirmOverwrite: (SFTPBrowserView.PendingUpload) -> Void
@@ -1410,6 +2061,10 @@ private struct SFTPAlertsModifier: ViewModifier {
 
     private var isNewFolderNameValid: Bool {
         SFTPBrowserView.isValidEntryName(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var isGoToFolderValid: Bool {
+        !goToFolderText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var isRenameTextValid: Bool {
@@ -1439,6 +2094,16 @@ private struct SFTPAlertsModifier: ViewModifier {
                         onCreateFolder(newFolderName)
                     }
                     .disabled(!isNewFolderNameValid)
+                    Button("Cancel", role: .cancel) {}
+
+                case .goToFolder:
+                    TextField("/etc/nginx or ~/projects", text: $goToFolderText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Go") {
+                        onGoToFolder(goToFolderText)
+                    }
+                    .disabled(!isGoToFolderValid)
                     Button("Cancel", role: .cancel) {}
 
                 case .rename(let entry):
@@ -1478,10 +2143,14 @@ private struct SFTPAlertsModifier: ViewModifier {
                 switch alert {
                 case .newFolder:
                     Text("Create a new directory inside \(currentPath).")
+                case .goToFolder:
+                    Text("Enter an absolute remote path (such as /var/log) or ~/ path.")
                 case .rename(let entry):
                     Text("Enter a new name for \"\(entry.name)\".")
                 case .delete(let entry):
-                    if entry.isDirectory {
+                    if entry.isSymlink {
+                        Text("This removes the symbolic link \"\(entry.name)\" without deleting its target.")
+                    } else if entry.isDirectory {
                         Text("This removes the empty directory \"\(entry.name)\" from the remote server.")
                     } else {
                         Text("This permanently deletes \"\(entry.name)\" from the remote server.")
@@ -1496,6 +2165,9 @@ private struct SFTPAlertsModifier: ViewModifier {
                 syncAlertPresentation()
             }
             .onChange(of: showingNewFolderAlert) { _, _ in
+                syncAlertPresentation()
+            }
+            .onChange(of: showingGoToFolderAlert) { _, _ in
                 syncAlertPresentation()
             }
             .onChange(of: showingRenameAlert) { _, _ in
@@ -1519,6 +2191,9 @@ private struct SFTPAlertsModifier: ViewModifier {
     private func desiredAlert() -> ActiveAlert? {
         if showingNewFolderAlert {
             return .newFolder
+        }
+        if showingGoToFolderAlert {
+            return .goToFolder
         }
         if showingRenameAlert, let renamingEntry {
             return .rename(renamingEntry)
@@ -1548,6 +2223,8 @@ private struct SFTPAlertsModifier: ViewModifier {
         switch presentedAlert {
         case .newFolder:
             showingNewFolderAlert = false
+        case .goToFolder:
+            showingGoToFolderAlert = false
         case .rename:
             showingRenameAlert = false
             renamingEntry = nil

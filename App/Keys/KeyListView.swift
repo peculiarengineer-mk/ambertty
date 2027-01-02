@@ -213,6 +213,49 @@ struct KeyListView: View {
         return typeLabel
     }
 
+    static func deleteWarningMessage(for key: StoredKey, hosts: [Host]) -> String {
+        var parts: [String] = []
+        if key.type == .secureEnclaveP256 {
+            parts.append("This Secure Enclave key cannot be recovered once deleted.")
+        } else {
+            parts.append("This removes \"\(key.name)\" from Keychain.")
+        }
+
+        let jumpBastionIDs = Set(hosts.compactMap(\.proxyJumpHostID))
+        let affectedHosts = hosts.filter { $0.keyID == key.id }
+        guard !affectedHosts.isEmpty else {
+            return parts.joined(separator: " ")
+        }
+
+        // Prioritize ProxyJump bastions in the visible top-5 preview so critical hops are never hidden.
+        let orderedAffected = affectedHosts.enumerated().sorted { lhs, rhs in
+            let lhsIsBastion = jumpBastionIDs.contains(lhs.element.id)
+            let rhsIsBastion = jumpBastionIDs.contains(rhs.element.id)
+            if lhsIsBastion != rhsIsBastion {
+                return lhsIsBastion
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        let formattedNames = orderedAffected.map { host -> String in
+            let trimmed = host.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseName = trimmed.isEmpty ? host.hostname : trimmed
+            return jumpBastionIDs.contains(host.id) ? "\(baseName) (ProxyJump bastion)" : baseName
+        }
+
+        let visibleLimit = 5
+        let previewNames = Array(formattedNames.prefix(visibleLimit))
+        let remainingCount = formattedNames.count - previewNames.count
+        var listSummary = previewNames.joined(separator: ", ")
+        if remainingCount > 0 {
+            listSummary += ", +\(remainingCount) more"
+        }
+
+        let noun = affectedHosts.count == 1 ? "saved host" : "saved hosts"
+        parts.append("Used by \(affectedHosts.count) \(noun): \(listSummary).")
+        return parts.joined(separator: " ")
+    }
+
     var body: some View {
         keysList
             .sheet(isPresented: $showGenerate, onDismiss: reload) {
@@ -266,7 +309,7 @@ struct KeyListView: View {
                 Button("Delete Key", role: .destructive) { deleteKey(key) }
                 Button("Cancel", role: .cancel) {}
             } message: { key in
-                Text(deleteWarningMessage(for: key))
+                Text(Self.deleteWarningMessage(for: key, hosts: hosts))
             }
             .alert(
                 "Clear saved passphrase?",
@@ -545,21 +588,6 @@ struct KeyListView: View {
         Button("Delete Key", systemImage: "trash", role: .destructive) {
             confirmDelete = key
         }
-    }
-
-    private func deleteWarningMessage(for key: StoredKey) -> String {
-        var parts: [String] = []
-        if key.type == .secureEnclaveP256 {
-            parts.append("This Secure Enclave key cannot be recovered once deleted.")
-        } else {
-            parts.append("This removes \"\(key.name)\" from Keychain.")
-        }
-        let referencingCount = hosts.count(where: { $0.keyID == key.id })
-        if referencingCount > 0 {
-            let noun = referencingCount == 1 ? "saved host uses" : "saved hosts use"
-            parts.append("\(referencingCount) \(noun) this key.")
-        }
-        return parts.joined(separator: " ")
     }
 
     private func copyPublicKey(for key: StoredKey) {

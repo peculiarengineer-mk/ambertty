@@ -492,9 +492,10 @@ final class SSHKeyInstallerAndBonjourTests: XCTestCase {
             await tofuModel.performInstall(hosts: [], modelContext: context, sessionManager: nil)
         }
 
-        for _ in 0..<50 {
+        for _ in 0..<100 {
             if case .hostKeyPrompt = tofuModel.phase { break }
-            await Task.yield()
+            if tofuModel.errorMessage != nil { break }
+            try? await Task.sleep(for: .milliseconds(10))
         }
 
         if case .hostKeyPrompt(let host, let port, let presented) = tofuModel.phase {

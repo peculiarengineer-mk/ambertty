@@ -1204,6 +1204,15 @@ enum GlobalQuickSwitcherEngine {
         }
         return .copyToClipboard(command: snippet.command)
     }
+
+    /// Action pill text displayed on every `CommandSnippet` row across all size classes.
+    static func snippetActionBadgeTitle(targetSessionTitle: String?) -> String {
+        guard let trimmed = targetSessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return "COPY"
+        }
+        return "RUN IN \(trimmed)"
+    }
 }
 
 /// Spotlight-style Global `⌘K` Quick Switcher styled in Smoked Carbon (`#0C0E11` / `#13161B`, `#242933` border).
@@ -1211,16 +1220,32 @@ struct GlobalQuickSwitcherView: View {
     let inputs: GlobalQuickSwitcherInputs
     let lastFocusedSessionID: UUID?
     let theme: TerminalTheme
+    var isProUnlocked: Bool = true
     var onDismiss: (() -> Void)? = nil
     let onSelect: (GlobalQuickSwitcherItem) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ScaledMetric(relativeTo: .caption2) private var microFontSize: CGFloat = 9
+    @ScaledMetric(relativeTo: .caption2) private var miniFontSize: CGFloat = 10
+    @ScaledMetric(relativeTo: .caption) private var monoDetailFontSize: CGFloat = 11
+    @ScaledMetric(relativeTo: .callout) private var searchIconSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .title2) private var emptyIconSize: CGFloat = 28
     @State private var query = ""
     @State private var selectedIndex = 0
     @State private var hasExecuted = false
     @State private var hoveredItemID: String?
     @FocusState private var isSearchFocused: Bool
+
+    static func showsProBadge(for item: GlobalQuickSwitcherItem, isProUnlocked: Bool) -> Bool {
+        guard !isProUnlocked else { return false }
+        switch item {
+        case .agentSession, .savedVNC:
+            return true
+        case .quickConnect, .openSession, .savedHost, .snippet, .section:
+            return false
+        }
+    }
 
     private var style: GlobalQuickSwitcherStyle {
         GlobalQuickSwitcherStyle(theme: theme)
@@ -1328,7 +1353,7 @@ struct GlobalQuickSwitcherView: View {
     private var searchHeader: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: searchIconSize, weight: .semibold))
                 .foregroundStyle(style.accentPhosphor)
                 .accessibilityHidden(true)
 
@@ -1361,7 +1386,7 @@ struct GlobalQuickSwitcherView: View {
 
             HStack(spacing: 6) {
                 Text("⌘K")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(.system(size: miniFontSize, weight: .bold, design: .monospaced))
                     .foregroundStyle(style.secondaryInk)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 5)
@@ -1379,7 +1404,7 @@ struct GlobalQuickSwitcherView: View {
                     closeSwitcher()
                 } label: {
                     Text("ESC")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .font(.system(size: miniFontSize, weight: .bold, design: .monospaced))
                         .foregroundStyle(style.secondaryInk)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
@@ -1451,12 +1476,12 @@ struct GlobalQuickSwitcherView: View {
 
         return HStack(spacing: 6) {
             Text(category.title)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(.system(size: miniFontSize, weight: .bold, design: .monospaced))
                 .tracking(0.8)
                 .foregroundStyle(tint)
 
             Text("\(count)")
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .font(.system(size: microFontSize, weight: .bold, design: .monospaced))
                 .foregroundStyle(style.secondaryInk)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1.5)
@@ -1538,7 +1563,7 @@ struct GlobalQuickSwitcherView: View {
                     .lineLimit(1)
 
                 Text(session.subtitle)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: monoDetailFontSize, design: .monospaced))
                     .foregroundStyle(style.secondaryInk)
                     .lineLimit(1)
             }
@@ -1580,7 +1605,7 @@ struct GlobalQuickSwitcherView: View {
 
                 HStack(spacing: 6) {
                     Text(entry.hostLabel)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .font(.system(size: miniFontSize, weight: .semibold, design: .monospaced))
                         .foregroundStyle(style.secondaryInk)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1589,7 +1614,7 @@ struct GlobalQuickSwitcherView: View {
                         .background(style.recessedSurface, in: Capsule())
 
                     Text(entry.blockedPrompt ?? entry.sessionName)
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: miniFontSize, design: .monospaced))
                         .foregroundStyle(style.secondaryInk)
                         .lineLimit(1)
                 }
@@ -1597,15 +1622,21 @@ struct GlobalQuickSwitcherView: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(ledColor)
-                    .frame(width: 7, height: 7)
-                    .shadow(color: ledColor.opacity(0.6), radius: 3)
+            HStack(spacing: 6) {
+                if Self.showsProBadge(for: .agentSession(entry), isProUnlocked: isProUnlocked) {
+                    badgePill("PRO", tint: palette.proBrandAmber)
+                }
 
-                Text(agentStatusBadgeText(for: entry))
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(ledColor)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(ledColor)
+                        .frame(width: 7, height: 7)
+                        .shadow(color: ledColor.opacity(0.6), radius: 3)
+
+                    Text(agentStatusBadgeText(for: entry))
+                        .font(.system(size: miniFontSize, weight: .bold, design: .monospaced))
+                        .foregroundStyle(ledColor)
+                }
             }
         }
     }
@@ -1634,7 +1665,7 @@ struct GlobalQuickSwitcherView: View {
 
                     if host.isPinned {
                         Image(systemName: "pin.fill")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: microFontSize, weight: .semibold))
                             .foregroundStyle(style.secondaryInk)
                             .rotationEffect(.degrees(45))
                             .accessibilityHidden(true)
@@ -1643,13 +1674,13 @@ struct GlobalQuickSwitcherView: View {
 
                 HStack(spacing: 6) {
                     Text(host.endpointSummary)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: monoDetailFontSize, design: .monospaced))
                         .foregroundStyle(style.secondaryInk)
                         .lineLimit(1)
 
                     if let firstTag = host.tags.first {
                         Text(firstTag)
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .font(.system(size: microFontSize, weight: .semibold, design: .monospaced))
                             .foregroundStyle(style.secondaryInk)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -1685,19 +1716,28 @@ struct GlobalQuickSwitcherView: View {
                     .lineLimit(1)
 
                 Text(vnc.subtitle)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: monoDetailFontSize, design: .monospaced))
                     .foregroundStyle(style.secondaryInk)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 8)
 
-            badgePill("VNC", tint: palette.proBrandAmber)
+            HStack(spacing: 5) {
+                if Self.showsProBadge(for: .savedVNC(vnc), isProUnlocked: isProUnlocked) {
+                    badgePill("PRO", tint: palette.proBrandAmber)
+                }
+                badgePill("VNC", tint: palette.proBrandAmber)
+            }
         }
     }
 
     private func snippetRow(_ snippet: CommandSnippet, isHighlighted: Bool) -> some View {
-        let canRunLive = snippetTargetSession != nil
+        let targetTitle = snippetTargetSession?.title
+        let canRunLive = targetTitle != nil
+        let actionBadgeText = GlobalQuickSwitcherEngine.snippetActionBadgeTitle(
+            targetSessionTitle: targetTitle
+        )
 
         return rowButton(item: .snippet(snippet), isHighlighted: isHighlighted) {
             ProSquircleIcon(
@@ -1716,7 +1756,7 @@ struct GlobalQuickSwitcherView: View {
 
                     if snippet.appendNewline {
                         Text("↵")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .font(.system(size: microFontSize, weight: .bold, design: .monospaced))
                             .foregroundStyle(style.accentPhosphor)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
@@ -1725,7 +1765,7 @@ struct GlobalQuickSwitcherView: View {
                 }
 
                 Text(snippet.command)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: monoDetailFontSize, design: .monospaced))
                     .foregroundStyle(style.secondaryInk)
                     .lineLimit(1)
             }
@@ -1733,9 +1773,10 @@ struct GlobalQuickSwitcherView: View {
             Spacer(minLength: 8)
 
             badgePill(
-                canRunLive ? "RUN" : "COPY",
+                actionBadgeText,
                 tint: canRunLive ? style.mintSignal : style.blueSignal
             )
+            .frame(maxWidth: 210, alignment: .trailing)
         }
     }
 
@@ -1763,7 +1804,7 @@ struct GlobalQuickSwitcherView: View {
             Spacer(minLength: 8)
 
             Text(section.shortcutHint)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(.system(size: miniFontSize, weight: .bold, design: .monospaced))
                 .foregroundStyle(style.secondaryInk)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
@@ -1809,7 +1850,9 @@ struct GlobalQuickSwitcherView: View {
     private func badgePill(_ text: String, tint: Color) -> some View {
         let isNeutral = tint == style.secondaryInk
         return Text(text)
-            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .font(.system(size: microFontSize, weight: .bold, design: .monospaced))
+            .lineLimit(1)
+            .truncationMode(.tail)
             .foregroundStyle(tint)
             .padding(.horizontal, 7)
             .padding(.vertical, 3.5)
@@ -1852,7 +1895,7 @@ struct GlobalQuickSwitcherView: View {
     private var emptyResultsView: some View {
         VStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 28, weight: .medium))
+                .font(.system(size: emptyIconSize, weight: .medium))
                 .foregroundStyle(style.secondaryInk)
                 .accessibilityHidden(true)
 
@@ -1883,13 +1926,13 @@ struct GlobalQuickSwitcherView: View {
                         .fill(style.mintSignal)
                         .frame(width: 6, height: 6)
                     Text("Snippets run in \(target.title)")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: miniFontSize, weight: .medium))
                         .foregroundStyle(style.secondaryInk)
                         .lineLimit(1)
                 }
             } else {
                 Text("Tip: type user@host for ad-hoc SSH")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: miniFontSize, weight: .medium))
                     .foregroundStyle(style.secondaryInk)
                     .lineLimit(1)
             }
@@ -1897,7 +1940,7 @@ struct GlobalQuickSwitcherView: View {
             Spacer(minLength: 8)
 
             Text("\(results.totalCount) \(results.totalCount == 1 ? "item" : "items")")
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: miniFontSize, design: .monospaced))
                 .foregroundStyle(style.secondaryInk)
         }
         .padding(.horizontal, 16)
@@ -1908,7 +1951,7 @@ struct GlobalQuickSwitcherView: View {
     private func keyHint(_ key: String, label: String) -> some View {
         HStack(spacing: 4) {
             Text(key)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(.system(size: miniFontSize, weight: .bold, design: .monospaced))
                 .foregroundStyle(style.accentPhosphor)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
@@ -1919,7 +1962,7 @@ struct GlobalQuickSwitcherView: View {
                 )
 
             Text(label)
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: miniFontSize, weight: .medium))
                 .foregroundStyle(style.secondaryInk)
         }
     }

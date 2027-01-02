@@ -9,29 +9,58 @@ struct QuickConnectTarget: Equatable, Sendable {
     let host: String
     let port: Int
 
+    private static let benignNoArgFlags: Set<Character> = ["A", "a", "v", "C", "t", "T", "4", "6", "q", "N", "n"]
+    private static let benignArgFlags: Set<String> = ["-i", "-J", "-o"]
+
     var display: String {
-        port == 22 ? "\(user)@\(host)" : "\(user)@\(host):\(port)"
+        port == 22 ? "\(user)@\(host)" : "\(user)@\(host):\(String(port))"
     }
 
     static func parse(_ input: String) -> QuickConnectTarget? {
+        guard let details = parseDetailed(input) else { return nil }
+        return QuickConnectTarget(user: details.user, host: details.host, port: details.port)
+    }
+
+    static func extractExplicitUser(from input: String) -> String? {
+        parseDetailed(input)?.explicitUser
+    }
+
+    static func extractExplicitPort(from input: String) -> Int? {
+        parseDetailed(input)?.explicitPort
+    }
+
+    private struct DetailedTarget {
+        let user: String
+        let explicitUser: String?
+        let host: String
+        let port: Int
+        let explicitPort: Int?
+    }
+
+    private static func parseDetailed(_ input: String) -> DetailedTarget? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         var tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !tokens.isEmpty else { return nil }
 
+        var sawSSHCommandOrScheme = false
         if tokens[0].lowercased() == "ssh" {
+            sawSSHCommandOrScheme = true
             tokens.removeFirst()
             guard !tokens.isEmpty else { return nil }
         }
 
         var flagPort: Int?
+        var flagUser: String?
         var endpointToken: String?
         var index = 0
+
         while index < tokens.count {
             let token = tokens[index]
             if token == "-p" {
-                guard flagPort == nil, index + 1 < tokens.count,
+                guard flagPort == nil,
+                      index + 1 < tokens.count,
                       let parsedPort = validPort(tokens[index + 1]) else {
                     return nil
                 }
@@ -44,6 +73,37 @@ struct QuickConnectTarget: Equatable, Sendable {
                 }
                 flagPort = parsedPort
                 index += 1
+            } else if token == "-l" {
+                guard flagUser == nil, index + 1 < tokens.count else {
+                    return nil
+                }
+                let candidateUser = tokens[index + 1]
+                guard !candidateUser.isEmpty,
+                      !candidateUser.hasPrefix("-"),
+                      !candidateUser.contains("@"),
+                      !candidateUser.contains("/") else {
+                    return nil
+                }
+                flagUser = candidateUser
+                index += 2
+            } else if token.hasPrefix("-l"), token.count > 2 {
+                guard flagUser == nil else { return nil }
+                let candidateUser = String(token.dropFirst(2))
+                guard !candidateUser.isEmpty,
+                      !candidateUser.contains("@"),
+                      !candidateUser.contains("/") else {
+                    return nil
+                }
+                flagUser = candidateUser
+                index += 1
+            } else if benignArgFlags.contains(token) {
+                guard index + 1 < tokens.count else { return nil }
+                index += 2
+            } else if benignArgFlags.contains(where: { token.hasPrefix($0) && token.count > $0.count }) {
+                index += 1
+            } else if token.hasPrefix("-"), token.count >= 2,
+                      token.dropFirst().allSatisfy({ benignNoArgFlags.contains($0) }) {
+                index += 1
             } else if token.hasPrefix("-") {
                 return nil
             } else {
@@ -53,30 +113,70 @@ struct QuickConnectTarget: Equatable, Sendable {
             }
         }
 
-        guard let endpointToken,
-              let parsedEndpoint = parseEndpoint(endpointToken) else {
+        guard var rawEndpoint = endpointToken else { return nil }
+        if rawEndpoint.lowercased().hasPrefix("ssh://") {
+            sawSSHCommandOrScheme = true
+            rawEndpoint = String(rawEndpoint.dropFirst("ssh://".count))
+        }
+        if rawEndpoint.hasSuffix("/") {
+            rawEndpoint = String(rawEndpoint.dropLast())
+        }
+        // Reject URLs containing non-root paths or extra slashes (`ssh://host/foo`).
+        guard !rawEndpoint.isEmpty, !rawEndpoint.contains("/") else { return nil }
+
+        guard let parsedEndpoint = parseEndpoint(
+            rawEndpoint,
+            allowMissingUser: sawSSHCommandOrScheme || flagUser != nil
+        ) else {
             return nil
         }
 
+        if let flagUser, let inlineUser = parsedEndpoint.user, flagUser != inlineUser {
+            return nil
+        }
         if let flagPort, let inlinePort = parsedEndpoint.port, flagPort != inlinePort {
             return nil
         }
 
-        let resolvedPort = flagPort ?? parsedEndpoint.port ?? 22
-        return QuickConnectTarget(user: parsedEndpoint.user, host: parsedEndpoint.host, port: resolvedPort)
+        let explicitUser = flagUser ?? parsedEndpoint.user
+        let resolvedUser = explicitUser ?? "root"
+        let explicitPort = flagPort ?? parsedEndpoint.port
+        let resolvedPort = explicitPort ?? 22
+
+        return DetailedTarget(
+            user: resolvedUser,
+            explicitUser: explicitUser,
+            host: parsedEndpoint.host,
+            port: resolvedPort,
+            explicitPort: explicitPort
+        )
     }
 
-    private static func parseEndpoint(_ token: String) -> (user: String, host: String, port: Int?)? {
-        let parts = token.split(separator: "@", omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return nil }
-        let user = String(parts[0])
-        let hostAndPort = String(parts[1])
-        guard !user.isEmpty, !hostAndPort.isEmpty else { return nil }
+    private static func parseEndpoint(
+        _ token: String,
+        allowMissingUser: Bool
+    ) -> (user: String?, host: String, port: Int?)? {
+        let user: String?
+        let hostAndPort: String
+
+        if token.contains("@") {
+            let parts = token.split(separator: "@", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let rawUser = String(parts[0])
+            let rawHostPort = String(parts[1])
+            guard !rawUser.isEmpty, !rawHostPort.isEmpty else { return nil }
+            user = rawUser
+            hostAndPort = rawHostPort
+        } else {
+            guard allowMissingUser else { return nil }
+            user = nil
+            hostAndPort = token
+        }
 
         if hostAndPort.hasPrefix("[") {
             guard let closeBracket = hostAndPort.firstIndex(of: "]") else { return nil }
             let host = String(hostAndPort[hostAndPort.index(after: hostAndPort.startIndex)..<closeBracket])
-            guard !host.isEmpty else { return nil }
+            guard !host.isEmpty, !host.contains("@"), !host.contains("/") else { return nil }
             let remainder = hostAndPort[hostAndPort.index(after: closeBracket)...]
             if remainder.isEmpty {
                 return (user, host, nil)
@@ -88,17 +188,33 @@ struct QuickConnectTarget: Equatable, Sendable {
             return (user, host, port)
         }
 
+        guard !hostAndPort.hasPrefix("-"),
+              !hostAndPort.contains("@"),
+              !hostAndPort.contains("/") else {
+            return nil
+        }
+
         let hostParts = hostAndPort.split(separator: ":", omittingEmptySubsequences: false)
         switch hostParts.count {
         case 1:
+            guard !hostAndPort.isEmpty else { return nil }
             return (user, hostAndPort, nil)
         case 2:
             let host = String(hostParts[0])
             guard !host.isEmpty, let port = validPort(String(hostParts[1])) else { return nil }
             return (user, host, port)
         default:
+            // Unbracketed IPv6 literal (e.g. `ssh 2001:db8::1`)
+            if isIPv6Literal(hostAndPort) {
+                return (user, hostAndPort, nil)
+            }
             return nil
         }
+    }
+
+    private static func isIPv6Literal(_ value: String) -> Bool {
+        var addr = in6_addr()
+        return value.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
     }
 
     private static func validPort(_ raw: String) -> Int? {
@@ -261,6 +377,8 @@ private struct HostGroupedRowBackground: View {
 }
 
 struct HostListView: View {
+    static let dismissModalsForDeepLinkNotification = Notification.Name("termapp.dismissModalsForDeepLink")
+
     @Environment(\.modelContext) private var context
     @Environment(SessionManager.self) private var manager
     @Environment(ProStore.self) private var proStore
@@ -282,6 +400,8 @@ struct HostListView: View {
     @State private var deletingHost: Host?
     @State private var deleteError: String?
     @State private var savedVNCConnections: [VNCSavedConnection] = []
+    @State private var localSSHKeys: [StoredKey] = []
+    @State private var quickConnectKeyID: UUID?
     @State private var addingVNC = false
     @State private var editingVNC: VNCSavedConnection?
     @State private var deletingVNC: VNCSavedConnection?
@@ -352,6 +472,14 @@ struct HostListView: View {
         let tags: [String]
         let source: String
         let updatedAt: Date
+    }
+
+    nonisolated static func canPresentVNCEditorUpfront(isProUnlocked: Bool) -> Bool {
+        isProUnlocked
+    }
+
+    nonisolated static func addVNCMenuTitle(isProUnlocked: Bool) -> String {
+        isProUnlocked ? "Add VNC Desktop" : "Add VNC Desktop · PRO"
     }
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
@@ -461,6 +589,9 @@ struct HostListView: View {
     var body: some View {
         hostsContent
             .navigationTitle("Hosts")
+            .onReceive(NotificationCenter.default.publisher(for: Self.dismissModalsForDeepLinkNotification)) { _ in
+                dismissTransientModalsForDeepLink()
+            }
             .sheet(isPresented: $adding) {
                 NavigationStack {
                     HostEditorView(host: nil)
@@ -621,6 +752,44 @@ struct HostListView: View {
             }
     }
 
+    private func dismissTransientModalsForDeepLink() {
+        isSearchFocused = false
+        adding = false
+        addingVNC = false
+        importingConfig = false
+        editing = nil
+        editingVNC = nil
+        deletingHost = nil
+        deletingVNC = nil
+        deleteError = nil
+        serverPulseHost = nil
+        agentLaunchHost = nil
+        showingPaywall = false
+        queuedPostTunnelLaunch = nil
+        pendingSSHTunnelLaunch = nil
+        activeVNCLaunch = nil
+        activeSFTPLaunch = nil
+        activePortForwardsLaunch = nil
+    }
+
+    private func handleAddVNCDesktop() {
+        AppHaptics.impact(.light)
+        if Self.canPresentVNCEditorUpfront(isProUnlocked: proStore.isProUnlocked) {
+            addingVNC = true
+        } else {
+            showingPaywall = true
+        }
+    }
+
+    private func reloadLocalSSHKeys() {
+        let store = KeyStore()
+        let listed = (try? store.list()) ?? []
+        localSSHKeys = listed.filter { ((try? store.privateKey(for: $0)) ?? nil) != nil }
+        if let quickConnectKeyID, !localSSHKeys.contains(where: { $0.id == quickConnectKeyID }) {
+            self.quickConnectKeyID = nil
+        }
+    }
+
     private func presentQueuedPostTunnelLaunchIfNeeded() {
         guard let next = queuedPostTunnelLaunch else { return }
         queuedPostTunnelLaunch = nil
@@ -747,19 +916,29 @@ struct HostListView: View {
                                 .buttonStyle(.borderless)
 
                                 Button {
-                                    AppHaptics.impact(.light)
-                                    addingVNC = true
+                                    handleAddVNCDesktop()
                                 } label: {
-                                    Label("Add VNC Desktop", systemImage: "display")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(titleColor)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 9)
-                                        .background(palette.cardFill, in: Capsule())
-                                        .overlay(
-                                            Capsule()
-                                                .strokeBorder(palette.borderSubtle, lineWidth: 1)
-                                        )
+                                    HStack(spacing: 6) {
+                                        Label("Add VNC Desktop", systemImage: "display")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(titleColor)
+
+                                        if !proStore.isProUnlocked {
+                                            Text("PRO")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(palette.proBrandAmber)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(palette.pillFill(for: palette.proBrandAmber), in: Capsule())
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+                                    .background(palette.cardFill, in: Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(palette.borderSubtle, lineWidth: 1)
+                                    )
                                 }
                                 .buttonStyle(.borderless)
 
@@ -822,6 +1001,7 @@ struct HostListView: View {
             pinnedHostIDs = PinnedHostsStore.loadPinnedIDs()
             WidgetSyncCoordinator.syncHosts(hosts)
             reloadSavedVNCConnections()
+            reloadLocalSSHKeys()
         }
         .onChange(of: hostSyncSignature) { _, _ in
             WidgetSyncCoordinator.syncHosts(hosts)
@@ -864,7 +1044,9 @@ struct HostListView: View {
 
             Menu {
                 Button("Add SSH Host", systemImage: "server.rack") { adding = true }
-                Button("Add VNC Desktop", systemImage: "display") { addingVNC = true }
+                Button(Self.addVNCMenuTitle(isProUnlocked: proStore.isProUnlocked), systemImage: "display") {
+                    handleAddVNCDesktop()
+                }
                 Button("Import ~/.ssh/config…", systemImage: "doc.text") { importingConfig = true }
             } label: {
                 toolbarCircleIcon(
@@ -949,7 +1131,8 @@ struct HostListView: View {
             }
         }
         .padding(.horizontal, 14)
-        .frame(height: 40)
+        .padding(.vertical, 8)
+        .frame(minHeight: 40)
         .background(fillColor, in: Capsule())
         .overlay(
             Capsule()
@@ -962,12 +1145,16 @@ struct HostListView: View {
 
     private func launchQuickConnect(_ target: QuickConnectTarget) {
         AppHaptics.impact(.light)
+        let selectedKey = quickConnectKeyID.flatMap { id in
+            localSSHKeys.first(where: { $0.id == id })
+        }
         let ephemeral = Host(
             label: target.host,
             hostname: target.host,
             port: target.port,
             username: target.user,
-            authMethod: "password"
+            authMethod: selectedKey != nil ? "key" : "password",
+            keyID: selectedKey?.id
         )
         connectHost?(ephemeral)
     }
@@ -985,49 +1172,97 @@ struct HostListView: View {
     }
 
     private func quickConnectRow(for target: QuickConnectTarget) -> some View {
-        Button {
-            launchQuickConnect(target)
-        } label: {
-            HStack(spacing: 12) {
-                ProSquircleIcon(
-                    symbolName: "terminal.fill",
-                    tint: palette.proBrandAmber,
-                    size: .row,
-                    theme: theme
-                )
+        let selectedKey = quickConnectKeyID.flatMap { id in
+            localSSHKeys.first(where: { $0.id == id })
+        }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Connect to \(target.display)")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(titleColor)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+        return HStack(spacing: 8) {
+            Button {
+                launchQuickConnect(target)
+            } label: {
+                HStack(spacing: 12) {
+                    ProSquircleIcon(
+                        symbolName: "terminal.fill",
+                        tint: palette.proBrandAmber,
+                        size: .row,
+                        theme: theme
+                    )
 
-                    Text("Ad-hoc SSH session")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Connect to \(target.display)")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(titleColor)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+
+                        Text(
+                            selectedKey.map { "Ad-hoc SSH · Key: \($0.name)" }
+                                ?? "Ad-hoc SSH · Password"
+                        )
                         .font(.caption)
                         .foregroundStyle(subtitleColor)
+                    }
+
+                    Spacer(minLength: 4)
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
 
-                Spacer(minLength: 8)
+            if !localSSHKeys.isEmpty {
+                Menu {
+                    Button {
+                        AppHaptics.impact(.light)
+                        quickConnectKeyID = nil
+                    } label: {
+                        Label(
+                            "Password",
+                            systemImage: selectedKey == nil ? "checkmark" : "lock.fill"
+                        )
+                    }
+                    Divider()
+                    ForEach(localSSHKeys) { key in
+                        Button {
+                            AppHaptics.impact(.light)
+                            quickConnectKeyID = key.id
+                        } label: {
+                            Label(
+                                "Key: \(key.name)",
+                                systemImage: selectedKey?.id == key.id ? "checkmark" : "key.fill"
+                            )
+                        }
+                    }
+                } label: {
+                    Image(systemName: selectedKey != nil ? "key.fill" : "lock.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(selectedKey != nil ? palette.proBrandAmber : subtitleColor)
+                        .frame(width: 32, height: 32)
+                        .background(palette.pillFill(for: selectedKey != nil ? palette.proBrandAmber : subtitleColor), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Choose authentication method for Quick Connect")
+            }
 
+            Button {
+                launchQuickConnect(target)
+            } label: {
                 Image(systemName: "arrow.right.circle.fill")
                     .font(.title3)
                     .foregroundStyle(palette.proBrandAmber)
-                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(minHeight: 58)
-            .background(
-                HostGroupedRowBackground(
-                    position: .single,
-                    theme: theme,
-                    dividerLeadingInset: 62
-                )
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel("Connect to \(target.display)")
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.primary)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 58)
+        .background(
+            HostGroupedRowBackground(
+                position: .single,
+                theme: theme,
+                dividerLeadingInset: 62
+            )
+        )
         .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
@@ -1406,7 +1641,7 @@ struct HostListView: View {
 
     private func connectionSubtitle(for host: Host) -> String {
         let userPart = host.username.isEmpty ? "" : "\(host.username)@"
-        let portPart = host.port == 22 ? "" : ":\(host.port)"
+        let portPart = host.port == 22 ? "" : ":\(String(host.port))"
         return "\(userPart)\(host.hostname)\(portPart)"
     }
 

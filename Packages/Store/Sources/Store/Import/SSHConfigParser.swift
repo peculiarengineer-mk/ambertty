@@ -59,6 +59,15 @@ public enum SSHConfigParser {
         var proxyJump: ProxyJumpSetting?
         var forwardAgent: Bool?
 
+        var hasDirectives: Bool {
+            hostname != nil
+                || username != nil
+                || port != nil
+                || identityFile != nil
+                || proxyJump != nil
+                || forwardAgent != nil
+        }
+
         mutating func apply(key: String, tokens: [String]) {
             guard let first = tokens.first else { return }
             switch key {
@@ -89,6 +98,15 @@ public enum SSHConfigParser {
             }
         }
 
+        mutating func mergeMissing(from fallback: PartialHost) {
+            if hostname == nil { hostname = fallback.hostname }
+            if username == nil { username = fallback.username }
+            if port == nil { port = fallback.port }
+            if identityFile == nil { identityFile = fallback.identityFile }
+            if proxyJump == nil { proxyJump = fallback.proxyJump }
+            if forwardAgent == nil { forwardAgent = fallback.forwardAgent }
+        }
+
         private static func parseBool(_ token: String) -> Bool? {
             switch token.lowercased() {
             case "yes", "true", "1":
@@ -101,14 +119,20 @@ public enum SSHConfigParser {
         }
     }
 
+    private struct WildcardBlock {
+        let patterns: [String]
+        var settings: PartialHost
+    }
+
     private enum ActiveTarget {
         case globals
-        case hosts([String])
+        case block(concreteAliases: [String], wildcardIndex: Int?)
         case ignored
     }
 
     public static func parse(_ text: String) -> [SSHConfigEntry] {
         var globalDefaults = PartialHost()
+        var wildcardBlocks: [WildcardBlock] = []
         var orderedAliases: [String] = []
         var hostsByAlias: [String: PartialHost] = [:]
         var active: ActiveTarget = .globals
@@ -123,24 +147,38 @@ public enum SSHConfigParser {
                     continue
                 }
                 let concreteAliases = tokens.filter { !isWildcardOrNegated($0) }
-                if concreteAliases.isEmpty {
-                    active = .ignored
-                    continue
-                }
+                let hasWildcardOrNegated = tokens.contains { isWildcardOrNegated($0) }
+
                 for alias in concreteAliases where hostsByAlias[alias] == nil {
                     orderedAliases.append(alias)
                     hostsByAlias[alias] = PartialHost()
                 }
-                active = .hosts(concreteAliases)
+
+                var wildcardIndex: Int?
+                if hasWildcardOrNegated {
+                    wildcardBlocks.append(WildcardBlock(patterns: tokens, settings: PartialHost()))
+                    wildcardIndex = wildcardBlocks.count - 1
+                }
+
+                if concreteAliases.isEmpty && wildcardIndex == nil {
+                    active = .ignored
+                } else {
+                    active = .block(concreteAliases: concreteAliases, wildcardIndex: wildcardIndex)
+                }
+
             case "match":
                 active = .ignored
+
             default:
                 switch active {
                 case .globals:
                     globalDefaults.apply(key: key, tokens: tokens)
-                case .hosts(let aliases):
+                case .block(let aliases, let wildcardIndex):
                     for alias in aliases {
                         hostsByAlias[alias]?.apply(key: key, tokens: tokens)
+                    }
+                    if let wildcardIndex {
+                        wildcardBlocks[wildcardIndex].settings.apply(key: key, tokens: tokens)
                     }
                 case .ignored:
                     break
@@ -149,13 +187,22 @@ public enum SSHConfigParser {
         }
 
         return orderedAliases.compactMap { alias in
-            guard let partial = hostsByAlias[alias] else { return nil }
+            guard let concrete = hostsByAlias[alias] else { return nil }
+
+            var wildcardInherited = PartialHost()
+            for block in wildcardBlocks where matchesPatternList(alias: alias, patterns: block.patterns) {
+                wildcardInherited.mergeMissing(from: block.settings)
+            }
+
             let resolvedHostname: String
-            if let explicitHost = partial.hostname {
+            if let explicitHost = concrete.hostname ?? wildcardInherited.hostname {
                 let expanded = expandHostNameTokens(explicitHost, alias: alias)
                 guard !expanded.isEmpty else { return nil }
                 resolvedHostname = expanded
             } else if looksLikeHostnameOrIP(alias) {
+                resolvedHostname = alias
+            } else if isValidSingleLabelAliasHostname(alias)
+                        && (concrete.hasDirectives || wildcardInherited.hasDirectives) {
                 resolvedHostname = alias
             } else {
                 return nil
@@ -164,17 +211,67 @@ public enum SSHConfigParser {
             return SSHConfigEntry(
                 alias: alias,
                 hostname: resolvedHostname,
-                port: partial.port ?? globalDefaults.port ?? 22,
-                username: partial.username ?? globalDefaults.username ?? "",
-                identityFile: partial.identityFile ?? globalDefaults.identityFile,
-                proxyJump: (partial.proxyJump ?? globalDefaults.proxyJump)?.value,
-                forwardAgent: partial.forwardAgent ?? globalDefaults.forwardAgent ?? false
+                port: concrete.port ?? wildcardInherited.port ?? globalDefaults.port ?? 22,
+                username: concrete.username ?? wildcardInherited.username ?? globalDefaults.username ?? "",
+                identityFile: concrete.identityFile ?? wildcardInherited.identityFile ?? globalDefaults.identityFile,
+                proxyJump: (concrete.proxyJump ?? wildcardInherited.proxyJump ?? globalDefaults.proxyJump)?.value,
+                forwardAgent: concrete.forwardAgent ?? wildcardInherited.forwardAgent ?? globalDefaults.forwardAgent ?? false
             )
         }
     }
 
     private static func isWildcardOrNegated(_ pattern: String) -> Bool {
         pattern.isEmpty || pattern.contains("*") || pattern.contains("?") || pattern.contains("!")
+    }
+
+    /// Evaluates an OpenSSH `Host` pattern list (`*`, `?`, and `!negation`) against `alias`.
+    public static func matchesPatternList(alias: String, patterns: [String]) -> Bool {
+        var matchedPositive = false
+        for raw in patterns where !raw.isEmpty {
+            if raw.hasPrefix("!") {
+                let negated = String(raw.dropFirst())
+                if !negated.isEmpty, fnmatchStyleGlob(pattern: negated, text: alias) {
+                    return false
+                }
+            } else if raw != "*", fnmatchStyleGlob(pattern: raw, text: alias) {
+                matchedPositive = true
+            } else if raw == "*" {
+                matchedPositive = true
+            }
+        }
+        return matchedPositive
+    }
+
+    /// Case-insensitive `fnmatch`-style glob matcher supporting `*` and `?` wildcards.
+    public static func fnmatchStyleGlob(pattern: String, text: String) -> Bool {
+        let p = Array(pattern.lowercased().utf8)
+        let t = Array(text.lowercased().utf8)
+        var pIdx = 0
+        var tIdx = 0
+        var starIdx: Int?
+        var matchIdx = 0
+
+        while tIdx < t.count {
+            if pIdx < p.count, (p[pIdx] == UInt8(ascii: "?") || p[pIdx] == t[tIdx]) {
+                pIdx += 1
+                tIdx += 1
+            } else if pIdx < p.count, p[pIdx] == UInt8(ascii: "*") {
+                starIdx = pIdx
+                matchIdx = tIdx
+                pIdx += 1
+            } else if let sIdx = starIdx {
+                pIdx = sIdx + 1
+                matchIdx += 1
+                tIdx = matchIdx
+            } else {
+                return false
+            }
+        }
+
+        while pIdx < p.count, p[pIdx] == UInt8(ascii: "*") {
+            pIdx += 1
+        }
+        return pIdx == p.count
     }
 
     private static func looksLikeHostnameOrIP(_ alias: String) -> Bool {
@@ -186,6 +283,25 @@ public enum SSHConfigParser {
             return parts.count >= 2 && parts.allSatisfy { !$0.isEmpty }
         }
         return false
+    }
+
+    /// Validates a single-label host alias (e.g. Tailscale MagicDNS `devbox` or LAN `nas-01`)
+    /// so blocks with SSH directives can default `hostname = alias` while rejecting invalid syntax like `dev:web`.
+    private static func isValidSingleLabelAliasHostname(_ alias: String) -> Bool {
+        let utf8 = Array(alias.utf8)
+        guard !utf8.isEmpty, utf8.count <= 63 else { return false }
+        guard isASCIIAlphaNumeric(utf8[0]), isASCIIAlphaNumeric(utf8[utf8.count - 1]) else {
+            return false
+        }
+        return utf8.allSatisfy { byte in
+            isASCIIAlphaNumeric(byte) || byte == UInt8(ascii: "-") || byte == UInt8(ascii: "_")
+        }
+    }
+
+    private static func isASCIIAlphaNumeric(_ byte: UInt8) -> Bool {
+        (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+            || (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
+            || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
     }
 
     private static func isValidIPv6(_ string: String) -> Bool {

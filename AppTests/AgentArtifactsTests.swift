@@ -254,8 +254,9 @@ final class AgentArtifactsTests: XCTestCase {
             isUntracked: false
         )
         XCTAssertNotNil(tracked)
+        XCTAssertTrue(tracked?.contains("git reset -q HEAD -- 'App/Agents/AgentArtifactsView.swift'") == true)
         XCTAssertTrue(tracked?.contains("git checkout -- 'App/Agents/AgentArtifactsView.swift'") == true)
-        XCTAssertFalse(tracked?.contains("rm -f") == true)
+        XCTAssertFalse(tracked?.contains("git clean") == true)
 
         let untracked = AgentArtifactsHelper.discardFileCommand(
             workingDirectory: "~/repo",
@@ -263,7 +264,7 @@ final class AgentArtifactsTests: XCTestCase {
             isUntracked: true
         )
         XCTAssertNotNil(untracked)
-        XCTAssertTrue(untracked?.contains("rm -f -- 'tmp/scratch.txt'") == true)
+        XCTAssertTrue(untracked?.contains("git clean -fd -- 'tmp/scratch.txt'") == true)
         XCTAssertFalse(untracked?.contains("git checkout") == true)
 
         XCTAssertNil(AgentArtifactsHelper.discardFileCommand(workingDirectory: "~/repo", path: "../outside.txt", isUntracked: true))

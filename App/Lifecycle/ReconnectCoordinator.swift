@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UIKit
 import SSHKit
 import Store
 
@@ -11,9 +12,33 @@ import Store
 /// - Ended while the app is active (remote `exit`, server close): in-tab Reconnect / Close Tab overlay.
 @MainActor
 final class ReconnectCoordinator {
+    struct BackgroundTaskHooks {
+        var begin: @MainActor (_ name: String, _ onExpire: @escaping @Sendable () -> Void) -> UIBackgroundTaskIdentifier
+        var end: @MainActor (_ id: UIBackgroundTaskIdentifier) -> Void
+
+        static let live = BackgroundTaskHooks(
+            begin: { name, onExpire in
+                UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: onExpire)
+            },
+            end: { id in
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        )
+    }
+
+    static let backgroundGraceDuration: Duration = .seconds(28)
+
     private let manager: SessionManager
     private let monitor: AppPhaseMonitor
     private let container: ModelContainer
+    private let backgroundTaskHooks: BackgroundTaskHooks
+    private let graceDuration: Duration
+    private let isAppLockedOverride: (@MainActor () -> Bool)?
+    private weak var boundAppLock: AppLockManager?
+
+    private(set) var activeBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundGraceTimerTask: Task<Void, Never>?
+    private(set) var hasDeferredActivePassWhileLocked = false
 
     @MainActor private final class Entry {
         let model: HostConnectionModel
@@ -45,8 +70,20 @@ final class ReconnectCoordinator {
 
     private static let maxRetries = 3
 
-    init(manager: SessionManager, monitor: AppPhaseMonitor, container: ModelContainer) {
-        self.manager = manager; self.monitor = monitor; self.container = container
+    init(
+        manager: SessionManager,
+        monitor: AppPhaseMonitor,
+        container: ModelContainer,
+        backgroundTaskHooks: BackgroundTaskHooks = .live,
+        graceDuration: Duration = ReconnectCoordinator.backgroundGraceDuration,
+        isAppLockedOverride: (@MainActor () -> Bool)? = nil
+    ) {
+        self.manager = manager
+        self.monitor = monitor
+        self.container = container
+        self.backgroundTaskHooks = backgroundTaskHooks
+        self.graceDuration = graceDuration
+        self.isAppLockedOverride = isAppLockedOverride
     }
 
     private static var shared: ReconnectCoordinator?
@@ -57,6 +94,27 @@ final class ReconnectCoordinator {
         let c = ReconnectCoordinator(manager: manager, monitor: AppPhaseMonitor(), container: container)
         shared = c
         c.start()
+    }
+
+    /// Binds the live `AppLockManager` and resumes any reconnect pass that was deferred while locked.
+    static func bindAppLock(_ appLock: AppLockManager) {
+        shared?.attachAppLock(appLock)
+    }
+
+    func attachAppLock(_ appLock: AppLockManager) {
+        boundAppLock = appLock
+        handleAppLockStateChanged(isLocked: appLock.isLocked)
+    }
+
+    func handleAppLockStateChanged(isLocked: Bool) {
+        if !isLocked && hasDeferredActivePassWhileLocked {
+            hasDeferredActivePassWhileLocked = false
+            appBecameActive()
+        }
+    }
+
+    var isAppLocked: Bool {
+        isAppLockedOverride?() ?? boundAppLock?.isLocked ?? false
     }
 
     func start() {
@@ -77,9 +135,15 @@ final class ReconnectCoordinator {
     /// belongs to the pass (probe, then automatic reconnect), not to the "ended while in front" overlay.
     private var resuming = false
 
-    private func appBecameActive() {
-        resuming = false
+    func appBecameActive() {
+        endBackgroundGraceTask()
         watchSessions()
+        if isAppLocked {
+            hasDeferredActivePassWhileLocked = true
+            return
+        }
+        hasDeferredActivePassWhileLocked = false
+        resuming = false
         // A failed automatic reconnect starts over with the saved credentials.
         for (id, entry) in entries where entry.auto {
             if case .failed = entry.model.phase {
@@ -115,7 +179,7 @@ final class ReconnectCoordinator {
         }
     }
 
-    private func appBecameBackground() {
+    func appBecameBackground() {
         resuming = true
         for t in probes.values { t.cancel() }
         probes = [:]
@@ -132,6 +196,44 @@ final class ReconnectCoordinator {
                 }
             }
         }
+        beginBackgroundGraceTaskIfNeeded()
+    }
+
+    private var shouldHoldBackgroundGrace: Bool {
+        !manager.sessions.isEmpty || manager.pendingConnectionCount > 0 || !entries.isEmpty
+    }
+
+    private func beginBackgroundGraceTaskIfNeeded() {
+        endBackgroundGraceTask()
+        guard shouldHoldBackgroundGrace else { return }
+        let taskID = backgroundTaskHooks.begin("AmberTTY.SSHBackgroundGrace") { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.endBackgroundGraceTask()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self?.endBackgroundGraceTask()
+                }
+            }
+        }
+        guard taskID != .invalid else { return }
+        activeBackgroundTaskID = taskID
+        let duration = graceDuration
+        backgroundGraceTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            self?.endBackgroundGraceTask()
+        }
+    }
+
+    func endBackgroundGraceTask() {
+        backgroundGraceTimerTask?.cancel()
+        backgroundGraceTimerTask = nil
+        let currentID = activeBackgroundTaskID
+        guard currentID != .invalid else { return }
+        activeBackgroundTaskID = .invalid
+        backgroundTaskHooks.end(currentID)
     }
 
     // MARK: Watching
@@ -147,6 +249,9 @@ final class ReconnectCoordinator {
         }
         autoPending.formIntersection(ids)
         for id in Array(entries.keys) where !ids.contains(id) { dropEntry(id) }
+        if !shouldHoldBackgroundGrace {
+            endBackgroundGraceTask()
+        }
         for live in manager.sessions {
             let bridgeID = ObjectIdentifier(live.bridge)
             if watched[live.id] == bridgeID { continue }
@@ -184,7 +289,12 @@ final class ReconnectCoordinator {
     private func markDead(_ id: UUID, bridge: ObjectIdentifier, error: SSHError?) {
         // Relies on SessionManager.replace/close swapping or removing the session before closing the old connection.
         guard let live = manager.session(id: id), ObjectIdentifier(live.bridge) == bridge else { return }
-        guard monitor.phase != .background, !resuming, entries[id] == nil, !autoPending.contains(id) else { return }
+        guard monitor.phase != .background,
+              !resuming,
+              !isAppLocked,
+              !hasDeferredActivePassWhileLocked,
+              entries[id] == nil,
+              !autoPending.contains(id) else { return }
         // Ended while the app is in front: a clean end (exit, server close) asks; a transport error retries.
         reconnect(live, auto: error != nil)
     }
@@ -223,7 +333,7 @@ final class ReconnectCoordinator {
         }
         return HostSnapshot(
             model: HostConnectionModel(host: host, allHosts: allHosts),
-            tmuxCommand: host.tmuxCommand,
+            tmuxCommand: live.attachedTmuxCommand ?? host.tmuxCommand,
             needsUser: needsUser
         )
     }
@@ -248,10 +358,13 @@ final class ReconnectCoordinator {
             let currentLive = self.manager.session(id: id)
             let aiContext = currentLive?.aiAgentContext
             let isTmuxBacked = currentLive?.isTmuxBacked ?? true
+            let rememberedTmuxCommand = currentLive?.attachedTmuxCommand
+            let fallbackTmuxCommand = entry.tmuxCommand
             self.entries[id] = nil
             entry.cancel()
             self.manager.replace(id, session: conn, bridge: bridge)
             self.manager.session(id: id)?.overlay = nil
+            self.manager.session(id: id)?.lastDisconnectWasError = false
             if let aiContext {
                 if isTmuxBacked {
                     let tmux = TMuxSessionHelper.safeAttachCommand(sessionName: aiContext.sessionName)
@@ -268,8 +381,21 @@ final class ReconnectCoordinator {
                         current.sendProgrammaticTmuxAttach(tmux)
                     }
                 }
+            } else if let rememberedTmuxCommand {
+                let targetBridge = bridge
+                let sessionManager = self.manager
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled,
+                          let current = sessionManager.session(id: id),
+                          current.connectionStatus == .connected,
+                          current.bridge === targetBridge else {
+                        return
+                    }
+                    current.sendProgrammaticTmuxAttach(rememberedTmuxCommand)
+                }
             } else {
-                self.manager.session(id: id)?.sendProgrammaticTmuxAttach(entry.tmuxCommand)
+                self.manager.session(id: id)?.sendProgrammaticTmuxAttach(fallbackTmuxCommand)
             }
             self.watchSessions()
         }
@@ -285,6 +411,7 @@ final class ReconnectCoordinator {
                     entry?.model.retry()
                 }
             } else {
+                self.manager.session(id: id)?.lastDisconnectWasError = true
                 self.manager.session(id: id)?.connectionStatus = .disconnected
             }
         }
@@ -298,10 +425,24 @@ final class ReconnectCoordinator {
     private func showOverlay(_ live: LiveSession) {
         let id = live.id
         guard let entry = entries[id] else { return }
-        live.overlay = AnyView(ReconnectOverlay(model: entry.model, title: entry.model.title,
-                                                started: entry.started,
-                                                onReconnect: { [weak self] in self?.userReconnect(id) },
-                                                onClose: { [weak self] in self?.close(id) }))
+        live.overlay = AnyView(
+            ReconnectOverlay(
+                model: entry.model,
+                title: entry.model.title,
+                started: entry.started,
+                liveSession: live,
+                onReconnect: { [weak self] in self?.userReconnect(id) },
+                onClose: { [weak self] in self?.close(id) },
+                onSaveHost: { [weak self] customLabel in
+                    guard let self else { return }
+                    _ = self.manager.saveEphemeralHost(
+                        for: id,
+                        customLabel: customLabel,
+                        in: self.container.mainContext
+                    )
+                }
+            )
+        )
     }
 
     private func userReconnect(_ id: UUID) {
@@ -315,7 +456,7 @@ final class ReconnectCoordinator {
             return
         }
         let previousTitle = entry.model.title
-        entry.tmuxCommand = host.tmuxCommand
+        entry.tmuxCommand = live.attachedTmuxCommand ?? host.tmuxCommand
         entry.model.refresh(from: host, allHosts: fetchAllHosts())
         let wasStarted = entry.started
         entry.started = true
@@ -341,10 +482,20 @@ private struct ReconnectOverlay: View {
     let model: HostConnectionModel
     let title: String
     let started: Bool
+    let liveSession: LiveSession?
     let onReconnect: () -> Void
     let onClose: () -> Void
+    let onSaveHost: (String?) -> Void
 
     var body: some View {
-        ReconnectPromptView(model: model, title: title, onClose: onClose, started: started, onReconnect: onReconnect)
+        ReconnectPromptView(
+            model: model,
+            title: title,
+            onClose: onClose,
+            started: started,
+            onReconnect: onReconnect,
+            liveSession: liveSession,
+            onSaveHost: onSaveHost
+        )
     }
 }

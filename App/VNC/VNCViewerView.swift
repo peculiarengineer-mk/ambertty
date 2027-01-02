@@ -12,26 +12,61 @@ struct VNCViewerView: View {
     let hostID: UUID
     let hostTitle: String
     let savedConnection: VNCSavedConnection?
+    let liveSession: LiveSession?
 
-    init(connection: SSHConnection, hostID: UUID, hostTitle: String) {
+    init(
+        connection: SSHConnection,
+        hostID: UUID,
+        hostTitle: String,
+        liveSession: LiveSession? = nil
+    ) {
         self.connection = connection
         self.hostID = hostID
         self.hostTitle = hostTitle
         self.savedConnection = nil
+        self.liveSession = liveSession
     }
 
-    init(savedConnection: VNCSavedConnection, tunnelSSHConnection: SSHConnection? = nil) {
+    init(
+        savedConnection: VNCSavedConnection,
+        tunnelSSHConnection: SSHConnection? = nil,
+        liveSession: LiveSession? = nil
+    ) {
         self.connection = tunnelSSHConnection
         self.hostID = savedConnection.id
         self.hostTitle = savedConnection.displayTitle
         self.savedConnection = savedConnection
+        self.liveSession = liveSession
     }
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.displayScale) private var displayScale
+    @Environment(AppLockManager.self) private var appLock: AppLockManager?
     @Query private var hosts: [Host]
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
+
+    /// Hides the `1920×1080` top-bar resolution capsule below `375pt` container width (e.g. `320pt` Slide Over)
+    /// so `hostTitle` is never crushed to 2 characters.
+    nonisolated static func shouldShowTopBarResolutionPill(
+        containerWidth: CGFloat,
+        resolutionText: String?
+    ) -> Bool {
+        guard let resolutionText, !resolutionText.isEmpty else { return false }
+        return containerWidth >= 375
+    }
+
+    /// Returns `true` when the horizontal `bottomToolbar` has more scrollable items off its trailing edge.
+    nonisolated static func shouldShowBottomToolbarTrailingFade(
+        contentWidth: CGFloat,
+        viewportWidth: CGFloat,
+        contentOffsetX: CGFloat = 0
+    ) -> Bool {
+        guard viewportWidth > 0, contentWidth > viewportWidth + 2 else { return false }
+        let remainingRight = contentWidth - (contentOffsetX + viewportWidth)
+        return remainingRight > 4
+    }
 
     static var defaultInteractionMode: VNCInteractionMode {
         #if targetEnvironment(macCatalyst)
@@ -68,11 +103,22 @@ struct VNCViewerView: View {
     @State private var passwordInput: String = ""
     @State private var savePasswordToKeychain: Bool = true
     @State private var toastMessage: String?
+    @State private var containerWidth: CGFloat = 390
+    @State private var hasInitiatedConnection: Bool = false
+    @State private var toolbarContentWidth: CGFloat = 0
+    @State private var toolbarViewportWidth: CGFloat = 0
+    @State private var toolbarScrollOffsetX: CGFloat = 0
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
     private var p3: P3PhosphorPalette { P3PhosphorPalette(isDark: palette.isDark) }
-    private var isDirectMode: Bool { connection == nil }
+    private var activeConnection: SSHConnection? {
+        (liveSession?.session as? SSHConnection) ?? connection
+    }
+    private var bridgeIdentity: ObjectIdentifier? {
+        liveSession.map { ObjectIdentifier($0.bridge) }
+    }
+    private var isDirectMode: Bool { activeConnection == nil }
 
     private var dockBorderColor: Color {
         palette.isDark
@@ -197,7 +243,7 @@ struct VNCViewerView: View {
                     }
 
                     // Hidden UIKeyInput proxy for software & hardware keyboard forwarding.
-                    if isConnected && !session.viewOnly {
+                    if isConnected && !session.viewOnly && appLock?.isLocked != true {
                         VNCKeyboardProxyView(
                             isActive: $isKeyboardActive,
                             onText: { text in
@@ -239,6 +285,26 @@ struct VNCViewerView: View {
             }
         }
         .statusBarHidden(isConnected && isImmersiveFullscreen)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth > 0 {
+                containerWidth = newWidth
+            }
+        }
+        .onChange(of: appLock?.isLocked) { _, isLocked in
+            if isLocked == true {
+                isKeyboardActive = false
+            }
+        }
+        .onChange(of: bridgeIdentity) { oldBridge, newBridge in
+            guard oldBridge != nil, newBridge != nil, oldBridge != newBridge else { return }
+            if hasInitiatedConnection {
+                startConnection()
+            } else {
+                Task { await detectPorts() }
+            }
+        }
         .sheet(isPresented: $showingGesturesGuide) {
             fingerGesturesGuideSheet
                 .presentationDetents([.medium, .large])
@@ -278,12 +344,12 @@ struct VNCViewerView: View {
         }
         #if targetEnvironment(macCatalyst)
         .onChange(of: isConnected) { _, connected in
-            if connected && !session.viewOnly {
+            if connected && !session.viewOnly && appLock?.isLocked != true {
                 isKeyboardActive = true
             }
         }
         .onChange(of: session.viewOnly) { _, viewOnly in
-            if isConnected && !viewOnly {
+            if isConnected && !viewOnly && appLock?.isLocked != true {
                 isKeyboardActive = true
             }
         }
@@ -330,8 +396,13 @@ struct VNCViewerView: View {
                     .foregroundStyle(theme.foregroundColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .layoutPriority(1)
 
-                if let resolution = connectedResolutionText {
+                if let resolution = connectedResolutionText,
+                   Self.shouldShowTopBarResolutionPill(
+                       containerWidth: containerWidth,
+                       resolutionText: resolution
+                   ) {
                     Text(resolution)
                         .font(.caption2.monospacedDigit().weight(.medium))
                         .lineLimit(1)
@@ -348,7 +419,9 @@ struct VNCViewerView: View {
             HStack(spacing: 2) {
                 if isConnected {
                     Menu {
-                        Section("Display Scaling") {
+                        Section(
+                            connectedResolutionText.map { "Display Scaling (\($0))" } ?? "Display Scaling"
+                        ) {
                             ForEach(VNCDisplayScaleMode.allCases, id: \.self) { mode in
                                 Button {
                                     AppHaptics.impact(.light)
@@ -502,13 +575,14 @@ struct VNCViewerView: View {
     // MARK: - Pre-Connect / Status View
 
     private var preConnectView: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                VStack(spacing: 10) {
+        let isCompactLandscape = verticalSizeClass == .compact
+        return ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: isCompactLandscape ? 12 : 18) {
+                VStack(spacing: isCompactLandscape ? 6 : 10) {
                     ProSquircleIcon(
                         symbolName: "display",
                         tint: palette.proBrandAmber,
-                        size: .hero,
+                        size: isCompactLandscape ? .row : .hero,
                         emphasis: .hero,
                         theme: theme
                     )
@@ -642,9 +716,10 @@ struct VNCViewerView: View {
             }
             .frame(maxWidth: ProDesign.Layout.readableHeroWidth)
             .padding(.horizontal, 20)
-            .padding(.vertical, 28)
+            .padding(.vertical, isCompactLandscape ? 12 : 28)
             .frame(maxWidth: .infinity)
         }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     @ViewBuilder
@@ -835,6 +910,39 @@ struct VNCViewerView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
         }
+        .onScrollGeometryChange(for: [CGFloat].self) { geo in
+            [geo.contentSize.width, geo.containerSize.width, geo.contentOffset.x]
+        } action: { _, metrics in
+            guard metrics.count == 3 else { return }
+            toolbarContentWidth = metrics[0]
+            toolbarViewportWidth = metrics[1]
+            toolbarScrollOffsetX = metrics[2]
+        }
+        .overlay(alignment: .trailing) {
+            if Self.shouldShowBottomToolbarTrailingFade(
+                contentWidth: toolbarContentWidth,
+                viewportWidth: toolbarViewportWidth,
+                contentOffsetX: toolbarScrollOffsetX
+            ) {
+                LinearGradient(
+                    colors: [p3.machinedGraphite.opacity(0), p3.machinedGraphite.opacity(0.95)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 26)
+                .clipShape(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 0,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 16,
+                        topTrailingRadius: 16,
+                        style: .continuous
+                    )
+                )
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
         .background(
             p3.machinedGraphite,
             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -871,7 +979,8 @@ struct VNCViewerView: View {
 
     private var passwordPromptSheet: some View {
         NavigationStack {
-            VStack(spacing: 18) {
+            ScrollView {
+                VStack(spacing: 18) {
                 VStack(spacing: 8) {
                     ProSquircleIcon(
                         symbolName: "key.fill",
@@ -951,9 +1060,10 @@ struct VNCViewerView: View {
                         || (session.authRequiresUsername && usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 )
 
-                Spacer()
+                Spacer(minLength: 0)
+                }
+                .padding(20)
             }
-            .padding(20)
             .background(theme.backgroundColor.ignoresSafeArea())
             .navigationTitle(session.authRequiresUsername ? "Sign In" : "VNC Password")
             .navigationBarTitleDisplayMode(.inline)
@@ -1272,9 +1382,9 @@ struct VNCViewerView: View {
     }
 
     private func detectPorts() async {
-        guard let connection else { return }
+        guard let conn = activeConnection else { return }
         isDetectingPorts = true
-        let ports = await VNCPortDetector.detectListeningVNCPorts(on: connection)
+        let ports = await VNCPortDetector.detectListeningVNCPorts(on: conn)
         detectedPorts = ports
         isDetectingPorts = false
 
@@ -1313,12 +1423,13 @@ struct VNCViewerView: View {
         let host = remoteHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { return }
 
+        hasInitiatedConnection = true
         let initialUsername = resolvedInitialUsername()
         if usernameInput.isEmpty && !initialUsername.isEmpty {
             usernameInput = initialUsername
         }
 
-        if let connection {
+        if let conn = activeConnection {
             let existing = VNCPreferencesStore.load(for: hostID)
             let config = VNCHostConfig(
                 remoteHost: host,
@@ -1331,7 +1442,7 @@ struct VNCViewerView: View {
                 VNCPreferencesStore.save(config, for: hostID)
             }
             session.connect(
-                connection: connection,
+                connection: conn,
                 hostID: hostID,
                 hostLabel: hostTitle,
                 config: config,

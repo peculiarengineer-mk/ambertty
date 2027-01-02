@@ -9,6 +9,7 @@ final class ProStore {
     nonisolated static let lifetimeProductID = "com.peculiarengineer.termapp.pro"
     nonisolated static let proProductID = lifetimeProductID
     nonisolated static let allProductIDs = [annualProductID, lifetimeProductID]
+    nonisolated static let lastKnownProUnlockedKey = "com.peculiarengineer.termapp.pro.lastKnownUnlocked"
 
     enum ActivePlan: Equatable, Sendable {
         case none
@@ -22,11 +23,14 @@ final class ProStore {
         let expirationDate: Date?
     }
 
+    private let defaults: UserDefaults
     private(set) var annualProduct: Product?
     private(set) var lifetimeProduct: Product?
     private(set) var isAnnualTrialEligible = false
     private(set) var activePlan: ActivePlan = .none
     private(set) var isTestFlight = false
+    private(set) var lastKnownProUnlocked: Bool
+    private(set) var hasLoadedInitialEntitlements = false
     private(set) var isLoadingProducts = false
     private(set) var isPurchasing = false
     private(set) var isRestoring = false
@@ -47,19 +51,45 @@ final class ProStore {
     @ObservationIgnored
     nonisolated(unsafe) private var updatesTask: Task<Void, Never>?
 
-    var isProUnlocked: Bool {
+    nonisolated static func resolveIsProUnlocked(
+        isPurchased: Bool,
+        isTestFlight: Bool,
+        hasLoadedInitialEntitlements: Bool,
+        lastKnownProUnlocked: Bool,
+        isDebugBuild: Bool
+    ) -> Bool {
         if isPurchased { return true }
-        #if DEBUG
-        return true
-        #else
-        return isTestFlight
-        #endif
+        if isDebugBuild { return true }
+        if isTestFlight { return true }
+        if !hasLoadedInitialEntitlements {
+            return lastKnownProUnlocked
+        }
+        return false
     }
 
-    init() {
-        updatesTask = observeTransactionUpdates()
-        Task { [weak self] in
-            await self?.loadInitialState()
+    var isProUnlocked: Bool {
+        #if DEBUG
+        let debugBuild = true
+        #else
+        let debugBuild = false
+        #endif
+        return Self.resolveIsProUnlocked(
+            isPurchased: isPurchased,
+            isTestFlight: isTestFlight,
+            hasLoadedInitialEntitlements: hasLoadedInitialEntitlements,
+            lastKnownProUnlocked: lastKnownProUnlocked,
+            isDebugBuild: debugBuild
+        )
+    }
+
+    init(defaults: UserDefaults = .standard, autoLoad: Bool = true) {
+        self.defaults = defaults
+        self.lastKnownProUnlocked = defaults.bool(forKey: Self.lastKnownProUnlockedKey)
+        if autoLoad {
+            updatesTask = observeTransactionUpdates()
+            Task { [weak self] in
+                await self?.loadInitialState()
+            }
         }
     }
 
@@ -94,17 +124,21 @@ final class ProStore {
     }
 
     func refreshAppEnvironment() async {
+        var resolvedTestFlight = false
         if let verification = try? await AppTransaction.shared {
             switch verification {
             case .verified(let appTransaction):
-                isTestFlight = Self.isSandboxEnvironment(appTransaction.environment)
-                return
+                resolvedTestFlight = Self.isSandboxEnvironment(appTransaction.environment)
             case .unverified(let appTransaction, _):
-                isTestFlight = Self.isSandboxEnvironment(appTransaction.environment)
-                return
+                resolvedTestFlight = Self.isSandboxEnvironment(appTransaction.environment)
             }
         }
-        isTestFlight = false
+        isTestFlight = resolvedTestFlight
+        if resolvedTestFlight {
+            persistLastKnownProUnlocked(true)
+        } else if hasLoadedInitialEntitlements {
+            persistLastKnownProUnlocked(isPurchased || isTestFlight)
+        }
     }
 
     func refreshEntitlements() async {
@@ -120,8 +154,26 @@ final class ProStore {
                 )
             )
         }
-        activePlan = Self.resolveActivePlan(from: candidates)
+        applyResolvedEntitlements(candidates: candidates, isTestFlight: isTestFlight)
         await refreshTrialEligibility()
+    }
+
+    /// Applies resolved StoreKit 2 entitlements and environment, updating `hasLoadedInitialEntitlements`
+    /// and persisting `lastKnownProUnlocked` for cold-launch deep-link gating.
+    func applyResolvedEntitlements(
+        candidates: [EntitlementCandidate],
+        isTestFlight: Bool,
+        now: Date = Date()
+    ) {
+        self.isTestFlight = isTestFlight
+        self.activePlan = Self.resolveActivePlan(from: candidates, now: now)
+        self.hasLoadedInitialEntitlements = true
+        persistLastKnownProUnlocked(isPurchased || isTestFlight)
+    }
+
+    private func persistLastKnownProUnlocked(_ unlocked: Bool) {
+        lastKnownProUnlocked = unlocked
+        defaults.set(unlocked, forKey: Self.lastKnownProUnlockedKey)
     }
 
     nonisolated static func resolveActivePlan(

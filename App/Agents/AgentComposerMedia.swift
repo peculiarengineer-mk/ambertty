@@ -1,7 +1,31 @@
 import Foundation
 import PhotosUI
+import SSHKit
 import SwiftUI
 import UIKit
+
+/// Single-connection transport seam for uploading composer screenshots over SFTP with single-session exec fallback.
+protocol AgentMediaUploadTransport: Sendable {
+    func uploadViaSFTP(data: Data, remotePath: String, permissions: Int) async throws
+    func execCommand(_ command: String, timeout: Duration) async throws -> SSHExecResult
+}
+
+struct SSHConnectionMediaUploadTransport: AgentMediaUploadTransport {
+    let connection: SSHConnection
+
+    func uploadViaSFTP(data: Data, remotePath: String, permissions: Int) async throws {
+        try await connection.sftpUploadFile(
+            data: data,
+            remotePath: remotePath,
+            permissions: permissions,
+            exclusive: true
+        )
+    }
+
+    func execCommand(_ command: String, timeout: Duration) async throws -> SSHExecResult {
+        try await connection.exec(command, timeout: timeout)
+    }
+}
 
 /// Errors raised when preparing or uploading an image attachment from the agent chat composer.
 enum AgentComposerMediaError: LocalizedError, Equatable, Sendable {
@@ -203,7 +227,94 @@ enum AgentComposerMedia {
         )
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Single-Connection Upload & Temp Cleanup
+
+    /// Builds a POSIX command that removes both the `.b64` staging file and any partial target file on failure/cancel.
+    static func cleanupCommand(remotePath: String) -> String {
+        let stagingPath = "\(remotePath).b64"
+        return "rm -f \(shellQuote(stagingPath)) \(shellQuote(remotePath))"
+    }
+
+    /// Returns `true` when an SFTP failure indicates the SFTP subsystem itself is unavailable on the server
+    /// (so falling back to chunked `exec` over the same open SSH connection can still succeed).
+    static func shouldFallbackFromSFTPToSingleSessionExec(on error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+        if AgentAuthHelper.shouldFallbackFromActiveSession(on: error) {
+            return false
+        }
+        if let sftpError = error as? SFTPError {
+            switch sftpError {
+            case .notConnected, .fileTooLarge:
+                return false
+            case .initFailed, .ioFailed, .notFound, .permissionDenied:
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Uploads pre-encoded image bytes over a single `AgentMediaUploadTransport` (1 SSH session),
+    /// preferring binary SFTP and falling back to single-session chunked base64 with guaranteed `.b64` cleanup on error.
+    static func uploadEncoded(
+        data: Data,
+        fileExtension: String,
+        remotePath: String? = nil,
+        chunkSize: Int = defaultChunkSize,
+        using transport: any AgentMediaUploadTransport
+    ) async throws -> AgentRemoteImageAttachment {
+        try Task.checkCancellation()
+        let resolvedPath = remotePath ?? makeRemotePath(fileExtension: fileExtension)
+
+        do {
+            try await transport.uploadViaSFTP(
+                data: data,
+                remotePath: resolvedPath,
+                permissions: 0o600
+            )
+            return AgentRemoteImageAttachment(
+                remotePath: resolvedPath,
+                byteCount: data.count,
+                fileExtension: fileExtension
+            )
+        } catch where shouldFallbackFromSFTPToSingleSessionExec(on: error) {
+            // SFTP subsystem disabled/unavailable on remote host; stream chunks over the SAME SSH connection.
+        }
+
+        let base64 = data.base64EncodedString()
+        let commands = uploadCommands(
+            base64Payload: base64,
+            remotePath: resolvedPath,
+            chunkSize: chunkSize
+        )
+        let needsStagingCleanup = commands.count > 1
+
+        do {
+            for command in commands {
+                try Task.checkCancellation()
+                let result = try await transport.execCommand(command, timeout: .seconds(15))
+                guard result.exitCode == 0 else {
+                    let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw AgentComposerMediaError.uploadFailed(
+                        stderr.isEmpty ? "Image upload failed (exit \(result.exitCode))." : stderr
+                    )
+                }
+            }
+        } catch {
+            if needsStagingCleanup {
+                let cleanup = cleanupCommand(remotePath: resolvedPath)
+                _ = try? await transport.execCommand(cleanup, timeout: .seconds(5))
+            }
+            throw error
+        }
+
+        return AgentRemoteImageAttachment(
+            remotePath: resolvedPath,
+            byteCount: data.count,
+            fileExtension: fileExtension
+        )
+    }
 
     private static func uploadEncoded(
         data: Data,
@@ -211,24 +322,18 @@ enum AgentComposerMedia {
         target: AgentHostTarget
     ) async throws -> AgentRemoteImageAttachment {
         let remotePath = makeRemotePath(fileExtension: fileExtension)
-        let base64 = data.base64EncodedString()
-        let commands = uploadCommands(base64Payload: base64, remotePath: remotePath)
-
-        for command in commands {
-            let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(15))
-            guard result.exitCode == 0 else {
-                let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw AgentComposerMediaError.uploadFailed(
-                    stderr.isEmpty ? "Image upload failed (exit \(result.exitCode))." : stderr
-                )
-            }
+        return try await AgentAuthHelper.withSingleConnection(
+            on: target,
+            timeout: .seconds(45)
+        ) { connection in
+            let transport = SSHConnectionMediaUploadTransport(connection: connection)
+            return try await uploadEncoded(
+                data: data,
+                fileExtension: fileExtension,
+                remotePath: remotePath,
+                using: transport
+            )
         }
-
-        return AgentRemoteImageAttachment(
-            remotePath: remotePath,
-            byteCount: data.count,
-            fileExtension: fileExtension
-        )
     }
 
     private static func sanitizeToken(_ raw: String) -> String {

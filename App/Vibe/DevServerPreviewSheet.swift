@@ -218,7 +218,7 @@ struct DevServerPreviewSheet: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
 
-                        Text(":\(port.port)")
+                        Text(":\(String(port.port))")
                             .font(.system(.caption, design: .monospaced).weight(.bold))
                             .foregroundStyle(accent)
                             .padding(.horizontal, 7)
@@ -227,13 +227,13 @@ struct DevServerPreviewSheet: View {
                     }
 
                     HStack(spacing: 6) {
-                        Text("\(port.address):\(port.port)")
+                        Text("\(port.address):\(String(port.port))")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
 
                         if let existingForward {
-                            Text("· Tunneled :\(existingForward.boundLocalPort)")
+                            Text("· Tunneled :\(String(existingForward.boundLocalPort))")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(palette.healthy)
                         }
@@ -357,7 +357,7 @@ struct DevServerPreviewSheet: View {
                 boundLocalPort = existing.boundLocalPort
             } else {
                 let trimmedName = processName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let ruleName = trimmedName.isEmpty ? "Preview :\(port)" : "\(trimmedName) (:\(port))"
+                let ruleName = trimmedName.isEmpty ? "Preview :\(String(port))" : "\(trimmedName) (:\(String(port)))"
                 let started = try await connection.startLocalForward(
                     PortForwardRule(
                         name: ruleName,
@@ -376,8 +376,8 @@ struct DevServerPreviewSheet: View {
             }
 
             try Task.checkCancellation()
-            guard let url = URL(string: "http://127.0.0.1:\(boundLocalPort)") else {
-                actionError = "Could not build local preview URL for port \(boundLocalPort)."
+            guard let url = URL(string: "http://127.0.0.1:\(String(boundLocalPort))") else {
+                actionError = "Could not build local preview URL for port \(String(boundLocalPort))."
                 return
             }
 
@@ -387,7 +387,7 @@ struct DevServerPreviewSheet: View {
             return
         } catch {
             AppHaptics.notify(.error)
-            actionError = "Could not forward port \(port): \(error.localizedDescription)"
+            actionError = "Could not forward port \(String(port)): \(error.localizedDescription)"
         }
     }
 

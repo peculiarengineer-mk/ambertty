@@ -24,6 +24,9 @@ public struct ListeningPort: Identifiable, Sendable, Equatable, Hashable {
 
 /// Portable command builder and multi-tool output parser (`ss`, `lsof`, `netstat`) for listening TCP ports.
 public enum ListeningPortsHelper {
+    /// IANA dynamic/ephemeral TCP port boundary (`49152...65535`); ephemeral sockets are never treated as web dev servers.
+    public static let ephemeralPortStart: UInt16 = 49_152
+
     /// Well-known local/remote development server ports prioritized in port-forwarding suggestions.
     public static let commonDevPorts: Set<UInt16> = [
         3000, 3001, 3002,
@@ -33,6 +36,9 @@ public enum ListeningPortsHelper {
         9000, 1313,
     ]
 
+    /// Additional standard web preview ports (e.g. Vite preview `:4173`) accepted for Electron/IDE helper listeners.
+    private static let extraStandardWebDevPorts: Set<UInt16> = [4173]
+
     private static let exactDevProcessTokens: Set<String> = [
         "bun", "deno", "go", "cargo", "hugo", "rails", "vite", "next", "nextjs",
     ]
@@ -41,9 +47,60 @@ public enum ListeningPortsHelper {
         "node", "python", "uvicorn", "gunicorn", "ruby", "php", "webpack",
     ]
 
+    /// Non-HTTP system, macOS Continuity/AirPlay, desktop utility, VPN, and database daemons
+    /// that must never be surfaced as web dev servers (even when bound to `:5000` or `:7000`).
+    private static let deniedExactProcessTokens: Set<String> = [
+        "controlcenter", "controlce",
+        "rapportd", "sharingd",
+        "airplayxpchelper", "airplayxp", "airplayd",
+        "mdnsresponder", "mdnsrespo",
+        "steelseries", "steelseri", "gg", "sonar",
+        "raycast", "figma", "spotify", "dropbox", "syncthing",
+        "postgres", "postgresd", "postmaster",
+        "mysqld", "mysql", "mariadbd", "mariadb",
+        "redis", "memcached", "mongod", "mongos",
+        "sshd", "cupsd", "tailscaled", "tailscale", "ipnextension",
+        "ollama",
+        "bluetoothd", "bluetooth",
+        "wifiagent",
+        "launchd", "systemd", "avahi",
+        "agy",
+    ]
+
+    private static let deniedPrefixProcessTokens: [String] = [
+        "controlce",
+        "steelseri",
+        "airplay",
+        "mdnsrespo",
+        "raycast",
+        "figma",
+        "spotify",
+        "dropbox",
+        "syncthing",
+        "postgres",
+        "mysql",
+        "mariadb",
+        "redis",
+        "mongo",
+        "tailscale",
+        "bluetooth",
+        "wifiagent",
+    ]
+
+    /// Formats a TCP port number as plain ASCII digits without locale thousands grouping (never `5,000` or `49,174`).
+    public static func formatPort(_ port: UInt16) -> String {
+        String(port)
+    }
+
+    /// Formats a `:port` badge string without locale thousands grouping (never `:5,000` or `:49,174`).
+    public static func formatPortBadge(_ port: UInt16) -> String {
+        ":\(String(port))"
+    }
+
     /// Builds a portable Linux + macOS POSIX command that lists listening TCP sockets.
+    /// Uses `lsof +c 0` first on macOS so process names aren't truncated to 9 characters (`ControlCe`, `SteelSeri`).
     public static func listListeningPortsCommand() -> String {
-        "PATH=\"$PATH:/usr/sbin:/sbin\"; if command -v ss >/dev/null 2>&1; then ss -tlnp 2>/dev/null || ss -tln 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; elif command -v netstat >/dev/null 2>&1; then netstat -tln 2>/dev/null; fi || true"
+        "PATH=\"$PATH:/usr/sbin:/sbin\"; if command -v ss >/dev/null 2>&1; then ss -tlnp 2>/dev/null || ss -tln 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then lsof +c 0 -nP -iTCP -sTCP:LISTEN 2>/dev/null || lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; elif command -v netstat >/dev/null 2>&1; then netstat -tln 2>/dev/null; fi || true"
     }
 
     /// Parses listening TCP ports from `ss`, `lsof`, or `netstat` output, deduplicating by port and sorting dev servers first.
@@ -76,16 +133,61 @@ public enum ListeningPortsHelper {
         }
     }
 
-    /// Returns `true` if `port` is a known dev-server port or `processName` matches a common dev runtime/framework.
-    static func isLikelyDevServer(port: UInt16, processName: String?) -> Bool {
+    /// Returns `true` when `processName` matches a known non-HTTP system, desktop, or database daemon.
+    public static func isDeniedDaemonProcess(_ processName: String?) -> Bool {
+        guard let basename = normalizedProcessBasename(processName) else { return false }
+        if deniedExactProcessTokens.contains(basename) {
+            return true
+        }
+        if deniedPrefixProcessTokens.contains(where: { basename.hasPrefix($0) }) {
+            return true
+        }
+        let tokens = basename.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        for token in tokens {
+            if deniedExactProcessTokens.contains(token) {
+                return true
+            }
+            if deniedPrefixProcessTokens.contains(where: { token.hasPrefix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` when `processName` is an Electron or desktop IDE helper binary (`stable`, `Code Helper`, `Cursor Helper`),
+    /// which should only be treated as a dev server when bound to a standard web development port.
+    public static func isElectronOrIDEHelperProcess(_ processName: String?) -> Bool {
+        guard let basename = normalizedProcessBasename(processName) else { return false }
+        if basename == "stable"
+            || basename == "electron"
+            || basename == "code"
+            || basename == "cursor"
+            || basename.hasPrefix("code helper")
+            || basename.hasPrefix("cursor helper")
+            || basename.hasPrefix("windsurf helper")
+            || basename.hasPrefix("electron helper")
+        {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` if `port` is a non-ephemeral known dev-server port or `processName` matches a common dev runtime/framework,
+    /// excluding known system/desktop/DB daemons before checking `commonDevPorts`.
+    public static func isLikelyDevServer(port: UInt16, processName: String?) -> Bool {
+        guard port < ephemeralPortStart else {
+            return false
+        }
+        if isDeniedDaemonProcess(processName) {
+            return false
+        }
+        if isElectronOrIDEHelperProcess(processName) {
+            return commonDevPorts.contains(port) || extraStandardWebDevPorts.contains(port)
+        }
         if commonDevPorts.contains(port) {
             return true
         }
-        guard let processName else { return false }
-        let normalized = processName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalized.isEmpty else { return false }
-
-        let basename = normalized.split(separator: "/").last.map(String.init) ?? normalized
+        guard let basename = normalizedProcessBasename(processName) else { return false }
         let tokens = basename.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
 
         for token in tokens {
@@ -97,6 +199,13 @@ public enum ListeningPortsHelper {
             }
         }
         return false
+    }
+
+    private static func normalizedProcessBasename(_ processName: String?) -> String? {
+        guard let processName else { return nil }
+        let normalized = processName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        return normalized.split(separator: "/").last.map(String.init) ?? normalized
     }
 
     // MARK: - Private Line Parsers
@@ -142,12 +251,41 @@ public enum ListeningPortsHelper {
             return nil
         }
 
-        let rawCommand = columns[0]
-            .replacingOccurrences(of: "\\x20", with: " ")
+        let pidSearchEnd = min(listenIdx, 6)
+        let pidIdx = (1..<pidSearchEnd).first(where: { Int(columns[$0]) != nil }) ?? 1
+        let joinedCommand = columns[0..<pidIdx].joined(separator: " ")
+        let rawCommand = unescapeLsofCommand(joinedCommand)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let processName = rawCommand.isEmpty ? nil : rawCommand
 
         return ListeningPort(port: port, address: address, processName: processName)
+    }
+
+    private static func unescapeLsofCommand(_ raw: String) -> String {
+        guard raw.contains("\\x") else { return raw }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(raw.utf8.count)
+        var index = raw.startIndex
+        while index < raw.endIndex {
+            if raw[index] == "\\",
+               let xIdx = raw.index(index, offsetBy: 1, limitedBy: raw.endIndex),
+               xIdx < raw.endIndex,
+               raw[xIdx] == "x",
+               let h1Idx = raw.index(index, offsetBy: 2, limitedBy: raw.endIndex),
+               let h2Idx = raw.index(index, offsetBy: 3, limitedBy: raw.endIndex),
+               h2Idx < raw.endIndex,
+               let byte = UInt8(String(raw[h1Idx...h2Idx]), radix: 16)
+            {
+                bytes.append(byte)
+                index = raw.index(after: h2Idx)
+            } else {
+                for b in String(raw[index]).utf8 {
+                    bytes.append(b)
+                }
+                index = raw.index(after: index)
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private static func parseNetstatLine(columns: [String]) -> ListeningPort? {

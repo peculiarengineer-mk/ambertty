@@ -1,6 +1,91 @@
 import Foundation
 import Store
 
+/// Validated deep-link payload posted via `Notification.Name("termapp.openAgentControl")`
+/// when a Widget, Live Activity, or Notification tap targets a specific AI agent session.
+struct AgentDeepLinkOpenRequest: Equatable, Sendable {
+    let hostID: UUID
+    let sessionName: String
+    let agentSlug: String?
+
+    init(hostID: UUID, sessionName: String, agentSlug: String? = nil) {
+        self.hostID = hostID
+        self.sessionName = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSlug = agentSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.agentSlug = (trimmedSlug?.isEmpty == false) ? trimmedSlug : nil
+    }
+
+    static func parse(userInfo: [AnyHashable: Any]?) -> AgentDeepLinkOpenRequest? {
+        guard let userInfo else { return nil }
+
+        let resolvedHostID: UUID?
+        if let uuid = userInfo["hostID"] as? UUID {
+            resolvedHostID = uuid
+        } else if let rawHostID = userInfo["hostID"] as? String {
+            resolvedHostID = UUID(uuidString: rawHostID.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else {
+            resolvedHostID = nil
+        }
+
+        guard let hostID = resolvedHostID,
+              let rawSession = userInfo["sessionName"] as? String else {
+            return nil
+        }
+
+        let trimmedSession = rawSession.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSession.isEmpty else { return nil }
+
+        let rawSlug = userInfo["agentSlug"] as? String
+        return AgentDeepLinkOpenRequest(
+            hostID: hostID,
+            sessionName: trimmedSession,
+            agentSlug: rawSlug
+        )
+    }
+}
+
+/// Buffers `termapp.openAgentControl` notifications posted while `AgentsDashboardView` is mounting
+/// (e.g. cold launch or tab switch from Hosts/Settings) so deep-link taps are never dropped.
+@MainActor
+final class AgentControlDeepLinkRelay {
+    static let shared = AgentControlDeepLinkRelay()
+
+    private(set) var pendingRequest: AgentDeepLinkOpenRequest?
+
+    init(notificationCenter: NotificationCenter = .default) {
+        notificationCenter.addObserver(
+            self,
+            selector: #selector(handleOpenAgentControlNotification(_:)),
+            name: .termOpenAgentControl,
+            object: nil
+        )
+    }
+
+    @objc
+    nonisolated private func handleOpenAgentControlNotification(_ notification: Notification) {
+        let parsed = AgentDeepLinkOpenRequest.parse(userInfo: notification.userInfo)
+        guard let parsed else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.pendingRequest = parsed
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.pendingRequest = parsed
+            }
+        }
+    }
+
+    func store(_ request: AgentDeepLinkOpenRequest) {
+        pendingRequest = request
+    }
+
+    func consumePendingRequest() -> AgentDeepLinkOpenRequest? {
+        defer { pendingRequest = nil }
+        return pendingRequest
+    }
+}
+
 /// Grouping mode for the Agent Inbox list.
 enum AgentInboxGroupingMode: String, CaseIterable, Identifiable, Sendable {
     case byPriority
@@ -229,6 +314,62 @@ enum AgentInboxReducer {
         case .completed: .done
         case .idle: .idle
         }
+    }
+
+    /// Reconciles a `tmux`-backed `LiveSession`'s `AgentActivityState` against a fresh, non-cached
+    /// `tmux capture-pane` classification so answering an approval prompt from chat (or another SSH client)
+    /// clears stale `.waitingForApproval` / `.running` states immediately.
+    static func reconciledActivityState(
+        liveState: AgentActivityState,
+        isTmuxBacked: Bool,
+        remoteRawStatus: AgentInboxStatus?,
+        remoteBlockedPrompt: String? = nil,
+        isRemoteCached: Bool = false
+    ) -> AgentActivityState {
+        guard isTmuxBacked, !isRemoteCached, let remoteRawStatus else {
+            return liveState
+        }
+
+        switch remoteRawStatus {
+        case .blocked:
+            let existingPrompt: String? = {
+                if case .waitingForApproval(let prompt) = liveState {
+                    return prompt
+                }
+                return nil
+            }()
+            let trimmedRemote = remoteBlockedPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prompt = (trimmedRemote?.isEmpty == false ? trimmedRemote : nil)
+                ?? existingPrompt
+                ?? "Waiting for user input"
+            return .waitingForApproval(prompt: prompt)
+        case .working:
+            return .running
+        case .done:
+            return .completed
+        case .idle:
+            if case .completed = liveState {
+                return .completed
+            }
+            return .idle
+        }
+    }
+
+    /// Resolves the raw `AgentInboxStatus` for an open `LiveSession`, preferring fresh non-cached
+    /// `tmux capture-pane` classifications when `isTmuxBacked` is `true`.
+    static func reconciledInboxStatus(
+        liveState: AgentActivityState,
+        isTmuxBacked: Bool,
+        remoteRawStatus: AgentInboxStatus?,
+        isRemoteCached: Bool = false
+    ) -> AgentInboxStatus {
+        let reconciled = reconciledActivityState(
+            liveState: liveState,
+            isTmuxBacked: isTmuxBacked,
+            remoteRawStatus: remoteRawStatus,
+            isRemoteCached: isRemoteCached
+        )
+        return inboxStatus(for: reconciled)
     }
 
     /// Maps an optional `herdr` workspace's `HerdrSessionState` to the unified `AgentInboxStatus`.

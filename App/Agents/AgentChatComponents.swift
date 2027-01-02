@@ -2633,11 +2633,46 @@ enum AgentRemoteNavigationKey: String, Equatable, Sendable, CaseIterable {
 
 /// Inline floating dark Question & Approval Card rendered above the composer when blocked or prompted.
 struct AgentDecisionCard: View {
+    struct LayoutMetrics: Equatable, Sendable {
+        static let regularViewportFraction: CGFloat = 0.45
+        static let compactViewportFraction: CGFloat = 0.43
+
+        let maxCardHeight: CGFloat
+        let maxOptionsScrollHeight: CGFloat
+        let cardVerticalPadding: CGFloat
+        let outerVerticalPadding: CGFloat
+        let sectionSpacing: CGFloat
+        let optionVerticalPadding: CGFloat
+
+        static func resolve(
+            availableViewportHeight: CGFloat?,
+            isCompactVertical: Bool
+        ) -> LayoutMetrics {
+            let fallbackViewport: CGFloat = isCompactVertical ? 346 : 760
+            let viewportHeight = (availableViewportHeight ?? 0) >= 160
+                ? (availableViewportHeight ?? fallbackViewport)
+                : fallbackViewport
+            let fraction = isCompactVertical ? compactViewportFraction : regularViewportFraction
+            let maxCard = max(isCompactVertical ? 120 : 168, floor(viewportHeight * fraction))
+            let chromeOverhead: CGFloat = isCompactVertical ? 88 : 122
+            let maxOptions = max(isCompactVertical ? 48 : 80, maxCard - chromeOverhead)
+            return LayoutMetrics(
+                maxCardHeight: maxCard,
+                maxOptionsScrollHeight: maxOptions,
+                cardVerticalPadding: isCompactVertical ? 8 : 12,
+                outerVerticalPadding: isCompactVertical ? 3 : 6,
+                sectionSpacing: isCompactVertical ? 8 : 12,
+                optionVerticalPadding: isCompactVertical ? 8 : 10
+            )
+        }
+    }
+
     let question: AgentInteractiveQuestion?
     let fallbackPrompt: String?
     let isDisabled: Bool
     let palette: ProDesign.Palette
     let isTUIPickerFallback: Bool
+    var availableViewportHeight: CGFloat? = nil
     let onSelectOption: (AgentChoiceOption) -> Void
     let onApprove: () -> Void
     let onDeny: () -> Void
@@ -2645,6 +2680,12 @@ struct AgentDecisionCard: View {
     var onSubmitCustomReply: ((String) -> Void)? = nil
     var onSelectMultipleOptions: (([AgentChoiceOption], String) -> Void)? = nil
     var onSendNavigationKey: ((AgentRemoteNavigationKey) -> Void)? = nil
+
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ScaledMetric(relativeTo: .footnote) private var badgeSize: CGFloat = 22
+    @ScaledMetric(relativeTo: .footnote) private var controlButtonSize: CGFloat = 26
+    @ScaledMetric(relativeTo: .footnote) private var tuiNavButtonHeight: CGFloat = 30
+    @ScaledMetric(relativeTo: .footnote) private var tuiNavButtonWidth: CGFloat = 32
 
     @State private var isCollapsed = false
     @State private var selectedOptionNumber: Int?
@@ -2657,6 +2698,7 @@ struct AgentDecisionCard: View {
         isDisabled: Bool,
         palette: ProDesign.Palette,
         isTUIPickerFallback: Bool = false,
+        availableViewportHeight: CGFloat? = nil,
         onSelectOption: @escaping (AgentChoiceOption) -> Void,
         onApprove: @escaping () -> Void,
         onDeny: @escaping () -> Void,
@@ -2670,6 +2712,7 @@ struct AgentDecisionCard: View {
         self.isDisabled = isDisabled
         self.palette = palette
         self.isTUIPickerFallback = isTUIPickerFallback
+        self.availableViewportHeight = availableViewportHeight
         self.onSelectOption = onSelectOption
         self.onApprove = onApprove
         self.onDeny = onDeny
@@ -2807,8 +2850,20 @@ struct AgentDecisionCard: View {
         isApprovalMode ? "Decline" : "Skip"
     }
 
+    private var isCompactVertical: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var layoutMetrics: LayoutMetrics {
+        LayoutMetrics.resolve(
+            availableViewportHeight: availableViewportHeight,
+            isCompactVertical: isCompactVertical
+        )
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: isCollapsed ? 0 : 12) {
+        let metrics = layoutMetrics
+        VStack(alignment: .leading, spacing: isCollapsed ? 0 : metrics.sectionSpacing) {
             headerRow
 
             if !isCollapsed {
@@ -2825,20 +2880,21 @@ struct AgentDecisionCard: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, isCompactVertical ? 12 : 14)
+        .padding(.vertical, metrics.cardVerticalPadding)
+        .frame(maxHeight: isCollapsed ? nil : metrics.maxCardHeight, alignment: .top)
         .background(cardBackground, in: cardShape)
         .overlay(
             cardShape.strokeBorder(p3.graphiteEdge, lineWidth: 1)
         )
         .shadow(
             color: Color.black.opacity(palette.isDark ? 0.34 : 0.08),
-            radius: 10,
+            radius: isCompactVertical ? 6 : 10,
             x: 0,
-            y: 4
+            y: isCompactVertical ? 2 : 4
         )
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, metrics.outerVerticalPadding)
         .onChange(of: question) { _, newQuestion in
             selectedOptionNumber = newQuestion?.options.first(where: { $0.isSelected })?.number
                 ?? newQuestion?.options.first?.number
@@ -2861,7 +2917,7 @@ struct AgentDecisionCard: View {
         HStack(alignment: .top, spacing: 10) {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: headerSymbolName)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(accentColor)
                 Circle()
                     .fill(accentColor)
@@ -2872,15 +2928,14 @@ struct AgentDecisionCard: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(headerTitle)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(palette.isDark ? .white : p3.leadInIvory)
-                    .lineLimit(isCollapsed ? 1 : 4)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(isCollapsed ? 1 : (isCompactVertical ? 2 : 3))
                     .multilineTextAlignment(.leading)
 
                 if isMultiSelectMode && !isCollapsed {
                     Text("Select multiple")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(p3.mutedSlate)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -2900,9 +2955,9 @@ struct AgentDecisionCard: View {
                     }
                 } label: {
                     Image(systemName: isCollapsed ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(p3.mutedSlate)
-                        .frame(width: 26, height: 26)
+                        .frame(width: controlButtonSize, height: controlButtonSize)
                         .background(
                             palette.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.05),
                             in: Circle()
@@ -2918,9 +2973,9 @@ struct AgentDecisionCard: View {
                         onDismiss()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(p3.mutedSlate)
-                            .frame(width: 26, height: 26)
+                            .frame(width: controlButtonSize, height: controlButtonSize)
                             .background(
                                 palette.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.05),
                                 in: Circle()
@@ -2931,6 +2986,7 @@ struct AgentDecisionCard: View {
                     .accessibilityLabel("Dismiss options")
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -2951,13 +3007,13 @@ struct AgentDecisionCard: View {
                                     .frame(width: 6, height: 6)
                             }
                             Text(option.label)
-                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                .font(.footnote.weight(isSelected ? .semibold : .medium))
                                 .foregroundStyle(isSelected ? (palette.isDark ? .white : p3.leadInIvory) : p3.warmIvory.opacity(0.85))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, isCompactVertical ? 6 : 8)
                         .background(
                             isSelected
                                 ? accentColor.opacity(palette.isDark ? 0.20 : 0.14)
@@ -2985,7 +3041,20 @@ struct AgentDecisionCard: View {
     }
 
     private var optionsSection: some View {
-        VStack(spacing: 6) {
+        let maxHeight = layoutMetrics.maxOptionsScrollHeight
+        return ViewThatFits(in: .vertical) {
+            optionsListContent
+            ScrollView(.vertical, showsIndicators: true) {
+                optionsListContent
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxHeight: maxHeight)
+    }
+
+    private var optionsListContent: some View {
+        let rowVerticalPad = layoutMetrics.optionVerticalPadding
+        return VStack(spacing: 6) {
             ForEach(options) { option in
                 let isSelected = isMultiSelectMode
                     ? selectedOptionNumbers.contains(option.number)
@@ -3016,16 +3085,14 @@ struct AgentDecisionCard: View {
                         }
 
                         Text(option.label)
-                            .font(.system(size: 14, weight: isSelected ? .medium : .regular))
+                            .font(.subheadline.weight(isSelected ? .medium : .regular))
                             .foregroundStyle(p3.warmIvory)
                             .lineLimit(nil)
-                            .fixedSize(horizontal: false, vertical: true)
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 38, alignment: .leading)
+                    .padding(.vertical, rowVerticalPad)
                     .background(
                         isSelected ? accentColor.opacity(0.12) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -3050,7 +3117,7 @@ struct AgentDecisionCard: View {
                     optionBadge(number: options.count + 1, isHighlighted: isCustomAnswerActive)
 
                     TextField("Other (write your answer)", text: $customAnswerText)
-                        .font(.system(size: 14))
+                        .font(.subheadline)
                         .foregroundStyle(p3.warmIvory)
                         .submitLabel(.send)
                         .onSubmit {
@@ -3059,8 +3126,7 @@ struct AgentDecisionCard: View {
                         .disabled(isDisabled)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .frame(minHeight: 38)
+                .padding(.vertical, rowVerticalPad)
                 .background(
                     isCustomAnswerActive ? accentColor.opacity(0.12) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -3080,7 +3146,7 @@ struct AgentDecisionCard: View {
         ZStack {
             if isChecked {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .foregroundStyle(
                         palette.isDark
                             ? Color(red: 0x09 / 255.0, green: 0x0C / 255.0, blue: 0x10 / 255.0)
@@ -3088,11 +3154,11 @@ struct AgentDecisionCard: View {
                     )
             } else {
                 Text("\(number)")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .foregroundStyle(p3.mutedSlate)
             }
         }
-        .frame(width: 22, height: 22)
+        .frame(minWidth: badgeSize, minHeight: badgeSize)
         .background(
             isChecked
                 ? p3.schematicBlue
@@ -3110,9 +3176,10 @@ struct AgentDecisionCard: View {
 
     private func tuiCursorBadge(isHighlighted: Bool) -> some View {
         Image(systemName: isHighlighted ? "arrowtriangle.right.fill" : "circle")
-            .font(.system(size: isHighlighted ? 9 : 7, weight: .bold))
+            .font(.caption2.weight(.bold))
+            .scaleEffect(isHighlighted ? 0.85 : 0.68)
             .foregroundStyle(isHighlighted ? accentInk : p3.mutedSlate)
-            .frame(width: 22, height: 22)
+            .frame(minWidth: badgeSize, minHeight: badgeSize)
             .background(
                 isHighlighted
                     ? accentColor
@@ -3123,9 +3190,9 @@ struct AgentDecisionCard: View {
 
     private func optionBadge(number: Int, isHighlighted: Bool) -> some View {
         Text("\(number)")
-            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .font(.system(.caption, design: .monospaced).weight(.semibold))
             .foregroundStyle(isHighlighted ? accentInk : p3.mutedSlate)
-            .frame(width: 22, height: 22)
+            .frame(minWidth: badgeSize, minHeight: badgeSize)
             .background(
                 isHighlighted
                     ? accentColor
@@ -3170,18 +3237,20 @@ struct AgentDecisionCard: View {
             } label: {
                 HStack(spacing: 5) {
                     Text("Select")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
                     Image(systemName: "return")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                 }
                 .foregroundStyle(accentInk)
                 .padding(.horizontal, 13)
-                .padding(.vertical, 8)
+                .padding(.vertical, isCompactVertical ? 6 : 8)
                 .background(accentColor, in: Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isDisabled)
             .opacity(isDisabled ? 0.5 : 1)
+            .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel("Select highlighted menu option")
         }
     }
@@ -3196,9 +3265,9 @@ struct AgentDecisionCard: View {
             action()
         } label: {
             Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(p3.warmIvory.opacity(0.9))
-                .frame(width: 32, height: 30)
+                .frame(minWidth: tuiNavButtonWidth, minHeight: tuiNavButtonHeight)
                 .background(
                     palette.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.05),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -3225,10 +3294,10 @@ struct AgentDecisionCard: View {
             action()
         } label: {
             Text(title)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .foregroundStyle(p3.mutedSlate)
                 .padding(.horizontal, 9)
-                .frame(height: 30)
+                .frame(minHeight: tuiNavButtonHeight)
                 .background(
                     palette.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.05),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -3254,15 +3323,17 @@ struct AgentDecisionCard: View {
                 onDeny()
             } label: {
                 Text(secondaryButtonTitle)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
                     .foregroundStyle(isApprovalMode ? p3.avionicsVermilion : p3.mutedSlate)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, isCompactVertical ? 6 : 8)
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isDisabled)
             .opacity(isDisabled ? 0.5 : 1)
+            .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(secondaryButtonTitle)
 
             Button {
@@ -3270,18 +3341,20 @@ struct AgentDecisionCard: View {
             } label: {
                 HStack(spacing: 5) {
                     Text(primaryButtonTitle)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
                     Image(systemName: "return")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                 }
                 .foregroundStyle(accentInk)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.vertical, isCompactVertical ? 6 : 8)
                 .background(accentColor, in: Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isPrimaryActionDisabled)
             .opacity(isPrimaryActionDisabled ? 0.5 : 1)
+            .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(primaryButtonTitle)
         }
     }
@@ -3912,5 +3985,357 @@ struct AgentFileMentionPickerStrip: View {
             return "paintbrush"
         }
         return "doc.text"
+    }
+}
+
+// MARK: - Resilience Banners, Failed Bubble Recovery & Exited Session Cards
+
+/// Action footer rendered directly underneath an `OptimisticUserMessage` whose delivery failed,
+/// guaranteeing zero prompt vaporization with 1-tap Retry, Restore to Composer, and Copy.
+struct AgentFailedOptimisticBubbleFooter: View {
+    let errorMessage: String
+    let isDisabled: Bool
+    let palette: ProDesign.Palette
+    let onRetry: () -> Void
+    let onRestoreToComposer: () -> Void
+    let onCopy: () -> Void
+
+    @State private var copied = false
+
+    private var p3: P3PhosphorPalette {
+        P3PhosphorPalette(isDark: palette.isDark)
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(p3.avionicsVermilion)
+                Text(errorMessage.isEmpty ? "Not delivered" : errorMessage)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(p3.avionicsVermilion)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    AppHaptics.impact(.medium)
+                    onRetry()
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.proBrandAmberButtonInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(p3.p3Phosphor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isDisabled)
+                .opacity(isDisabled ? 0.5 : 1)
+                .accessibilityLabel("Retry sending message")
+
+                Button {
+                    AppHaptics.impact(.light)
+                    onRestoreToComposer()
+                } label: {
+                    Label("Restore to Composer", systemImage: "arrow.uturn.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(p3.warmIvory)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(p3.machinedGraphite, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(p3.hairlineBorder, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Restore message to composer")
+
+                Button {
+                    AppHaptics.impact(.light)
+                    onCopy()
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.4))
+                        copied = false
+                    }
+                } label: {
+                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(copied ? p3.p31Mint : p3.mutedSlate)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(p3.machinedGraphite, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(p3.hairlineBorder, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Copy failed message")
+            }
+        }
+        .padding(.trailing, 4)
+    }
+}
+
+/// Compact top status bar pinned outside `ScrollView` when transcript polling encounters a connection/auth error.
+struct AgentPinnedPollErrorBar: View {
+    let message: String
+    let needsInteractiveAuth: Bool
+    let isReconnecting: Bool
+    let palette: ProDesign.Palette
+    let onReconnect: () -> Void
+
+    private var p3: P3PhosphorPalette {
+        P3PhosphorPalette(isDark: palette.isDark)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: needsInteractiveAuth ? "lock.shield.fill" : "wifi.exclamationmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(p3.p3Phosphor)
+
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(p3.warmIvory.opacity(0.92))
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    AppHaptics.impact(.medium)
+                    onReconnect()
+                } label: {
+                    HStack(spacing: 5) {
+                        if isReconnecting {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.proBrandAmberButtonInk)
+                        }
+                        Text("Reconnect")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.proBrandAmberButtonInk)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(p3.p3Phosphor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isReconnecting)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("Reconnect to host")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(p3.machinedGraphite)
+
+            Rectangle()
+                .fill(p3.p3Phosphor.opacity(0.32))
+                .frame(height: 0.75)
+        }
+    }
+}
+
+/// Dismissible transient action error banner pinned directly above the composer (never cleared by background polling).
+struct AgentPinnedActionErrorBanner: View {
+    let message: String
+    let palette: ProDesign.Palette
+    let onDismiss: () -> Void
+
+    private var p3: P3PhosphorPalette {
+        P3PhosphorPalette(isDark: palette.isDark)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(p3.avionicsVermilion.opacity(0.38))
+                .frame(height: 0.75)
+
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(p3.avionicsVermilion)
+
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(p3.warmIvory)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    AppHaptics.impact(.light)
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(p3.mutedSlate)
+                        .frame(width: 24, height: 24)
+                        .background(palette.cardFill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss action error")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(p3.avionicsVermilion.opacity(palette.isDark ? 0.14 : 0.10))
+        }
+    }
+}
+
+/// Banner shown above the composer when a managed AI CLI has exited back to an interactive login shell.
+struct AgentExitedToShellBanner: View {
+    let agentName: String
+    let isDisabled: Bool
+    let palette: ProDesign.Palette
+    let onRelaunch: () -> Void
+
+    private var p3: P3PhosphorPalette {
+        P3PhosphorPalette(isDark: palette.isDark)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(p3.p3Phosphor.opacity(0.32))
+                .frame(height: 0.75)
+
+            HStack(spacing: 8) {
+                Image(systemName: "terminal.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(p3.p3Phosphor)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("Agent exited to shell")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(p3.warmIvory)
+                        .lineLimit(1)
+                    Text("Pane is running a login shell.")
+                        .font(.caption2)
+                        .foregroundStyle(p3.mutedSlate)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                Button {
+                    AppHaptics.impact(.medium)
+                    onRelaunch()
+                } label: {
+                    Label("Relaunch \(agentName)", systemImage: "arrow.clockwise")
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(palette.proBrandAmberButtonInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(p3.p3Phosphor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isDisabled)
+                .opacity(isDisabled ? 0.5 : 1)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("Relaunch \(agentName)")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(p3.machinedGraphite)
+        }
+    }
+}
+
+/// Clean recovery card shown when the underlying `tmux` session has ended or been killed externally.
+struct AgentSessionEndedCard: View {
+    let sessionName: String
+    let hostLabel: String
+    let agentName: String
+    let isRelaunching: Bool
+    let canRelaunch: Bool
+    let palette: ProDesign.Palette
+    let onRelaunchAgent: () -> Void
+    let onBackToAgents: () -> Void
+
+    private var p3: P3PhosphorPalette {
+        P3PhosphorPalette(isDark: palette.isDark)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "bolt.slash.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(p3.p3Phosphor)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Session Ended")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(p3.warmIvory)
+                    Text("“\(sessionName)” is no longer running on \(hostLabel).")
+                        .font(.caption)
+                        .foregroundStyle(p3.mutedSlate)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    AppHaptics.impact(.light)
+                    onBackToAgents()
+                } label: {
+                    Text("Back to Agents")
+                        .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                        .foregroundStyle(p3.warmIvory)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(p3.recessedWell, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(p3.hairlineBorder, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back to Agents")
+
+                Spacer(minLength: 4)
+
+                Button {
+                    AppHaptics.impact(.medium)
+                    onRelaunchAgent()
+                } label: {
+                    HStack(spacing: 5) {
+                        if isRelaunching {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(palette.proBrandAmberButtonInk)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.bold))
+                        }
+                        Text("Relaunch Agent")
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.proBrandAmberButtonInk)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .background(p3.p3Phosphor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canRelaunch || isRelaunching)
+                .opacity((!canRelaunch || isRelaunching) ? 0.5 : 1)
+                .accessibilityLabel("Relaunch \(agentName)")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(p3.machinedGraphite, in: shape)
+        .overlay(shape.strokeBorder(p3.graphiteEdge, lineWidth: 1))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 }

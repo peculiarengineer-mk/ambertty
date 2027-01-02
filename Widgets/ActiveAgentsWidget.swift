@@ -128,6 +128,7 @@ private struct ActiveAgentsWidgetView: View {
                         .font(.caption2)
                         .foregroundStyle(hasPromptSnippet(topAgent) ? WidgetPalette.amber : WidgetPalette.secondary)
                         .lineLimit(1)
+                        .privacySensitive(hasPromptSnippet(topAgent))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -240,12 +241,14 @@ private struct ActiveAgentsWidgetView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .privacySensitive(topAgent.hostLabel.contains("@"))
 
                 if let snippet = topAgent.promptSnippet {
                     Text(snippet)
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .privacySensitive()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -287,6 +290,7 @@ private struct ActiveAgentsWidgetView: View {
                     .font(.caption2)
                     .foregroundStyle(hasPromptSnippet(agent) ? WidgetPalette.amber : WidgetPalette.secondary)
                     .lineLimit(1)
+                    .privacySensitive(hasPromptSnippet(agent) || agent.hostLabel.contains("@"))
             }
 
             Spacer(minLength: 4)
@@ -337,7 +341,12 @@ private struct ActiveAgentsWidgetView: View {
 
     private func deepLink(for agent: WidgetAgentSnapshot) -> URL {
         if let sessionID = agent.sessionID {
-            return TermAppDeepLink.focusSession(sessionID: sessionID).url
+            return TermAppDeepLink.liveActivityURL(
+                sessionID: sessionID,
+                hostID: agent.hostID,
+                agentSlug: agent.agentSlug,
+                sessionName: agent.sessionName
+            )
         }
         return TermAppDeepLink.launchAgent(
             hostID: agent.hostID,

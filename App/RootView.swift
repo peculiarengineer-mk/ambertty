@@ -93,10 +93,20 @@ struct RootView: View {
         let savedVNC: VNCSavedConnection
     }
 
+    private struct PendingSnippetExecutionConfirmation: Identifiable {
+        let id = UUID()
+        let snippet: CommandSnippet
+        let sessionID: UUID
+        let sessionTitle: String
+        let payloadBytes: [UInt8]
+    }
+
     @Environment(AppLockManager.self) private var appLock
     @Environment(SessionManager.self) private var sessions
     @Environment(ProStore.self) private var proStore
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \Host.label) private var hosts: [Host]
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @AppStorage(AppearanceSettings.keepScreenAwakeKey) private var keepScreenAwake = AppearanceSettings.defaultKeepScreenAwake
@@ -111,6 +121,9 @@ struct RootView: View {
     @State private var pendingQuickSwitcherVNCTunnel: PendingQuickSwitcherVNCTunnel?
     @State private var queuedQuickSwitcherVNC: QuickSwitcherVNCLaunch?
     @State private var showingQuickSwitcherPaywall = false
+    @State private var pendingSnippetConfirmation: PendingSnippetExecutionConfirmation?
+    @State private var toastMessage: String?
+    @State private var toastDismissTask: Task<Void, Never>?
     @State private var sessionActions = WorkspaceSessionActions()
     @State private var screenAwake = ScreenAwakeController()
 
@@ -125,15 +138,68 @@ struct RootView: View {
         hasPill && !isPresentingAgentControl
     }
 
+    static func quickSwitcherTopSpacerMaxHeight(verticalSizeClass: UserInterfaceSizeClass?) -> CGFloat {
+        verticalSizeClass == .compact ? 12 : 84
+    }
+
+    static func shouldConfirmQuickSwitcherSnippetExecution(
+        snippet: CommandSnippet,
+        anyTerminalVisible: Bool
+    ) -> Bool {
+        snippet.command.contains("\n") || snippet.command.contains("\r") || !anyTerminalVisible
+    }
+
+    static func effectiveBlockedAgentsCount(
+        isProUnlocked: Bool,
+        liveSessions: [LiveSession],
+        cachedSessions: [CachedAISession]
+    ) -> Int {
+        guard isProUnlocked else { return 0 }
+        return AgentInboxReducer.blockedCount(
+            liveSessions: liveSessions,
+            cachedSessions: cachedSessions
+        )
+    }
+
+    static func hasActiveScreenAwakeWork(
+        sessionStatuses: [LiveSession.ConnectionStatus],
+        hasActiveVNC: Bool,
+        hasPendingVNCTunnel: Bool = false,
+        isPresentingAgentControl: Bool
+    ) -> Bool {
+        if hasActiveVNC || hasPendingVNCTunnel || isPresentingAgentControl {
+            return true
+        }
+        return sessionStatuses.contains { status in
+            switch status {
+            case .connected, .reconnecting:
+                true
+            case .disconnected:
+                false
+            }
+        }
+    }
+
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
 
     private var blockedAgentsCount: Int {
         _ = sessions.cacheRevision
+        guard proStore.isProUnlocked else { return 0 }
         let cached = AISessionCacheStore.load(defaults: sessions.cacheDefaults)
-        return AgentInboxReducer.blockedCount(
+        return Self.effectiveBlockedAgentsCount(
+            isProUnlocked: proStore.isProUnlocked,
             liveSessions: sessions.sessions,
             cachedSessions: cached
+        )
+    }
+
+    private var hasActiveWorkForScreenAwake: Bool {
+        Self.hasActiveScreenAwakeWork(
+            sessionStatuses: sessions.sessions.map(\.connectionStatus),
+            hasActiveVNC: activeQuickSwitcherVNC != nil,
+            hasPendingVNCTunnel: pendingQuickSwitcherVNCTunnel != nil,
+            isPresentingAgentControl: sessions.isPresentingAgentControl
         )
     }
 
@@ -225,15 +291,29 @@ struct RootView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.97)))
                     .zIndex(100)
             }
+
+            if let toastMessage {
+                clipboardToastBanner(message: toastMessage)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(101)
+            }
         }
         .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
         .tint(palette.accent)
         .modifier(PrivacyBlurModifier())
         .onAppear {
-            if !onboardingCompleted {
+            AgentNotificationManager.shared.isAppLockedProvider = { [weak appLock] in
+                appLock?.isLocked ?? false
+            }
+            DeepLinkRouter.shared.liveSessionExists = { [weak sessions] sessionID in
+                sessions?.session(id: sessionID) != nil
+            }
+            if !onboardingCompleted && DeepLinkRouter.shared.pendingRootLink == nil {
                 showingWelcome = true
             }
             syncScreenAwake()
+            processPendingRootDeepLinkIfUnlocked()
+            drainPendingAgentNotificationActionsIfUnlocked()
         }
         .onChange(of: keepScreenAwake) { _, _ in
             syncScreenAwake()
@@ -241,11 +321,20 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, _ in
             syncScreenAwake()
         }
+        .onChange(of: hasActiveWorkForScreenAwake) { _, _ in
+            syncScreenAwake()
+        }
         .onChange(of: appLock.isLocked) { _, isLocked in
             if isLocked {
                 dismissQuickSwitcher()
+            } else {
+                processPendingRootDeepLinkIfUnlocked()
+                drainPendingAgentNotificationActionsIfUnlocked()
             }
             syncScreenAwake()
+        }
+        .onChange(of: DeepLinkRouter.shared.enqueueSequence) { _, _ in
+            processPendingRootDeepLinkIfUnlocked()
         }
         .onChange(of: showingWelcome) { _, isShowingWelcome in
             if isShowingWelcome {
@@ -258,6 +347,8 @@ struct RootView: View {
             }
         }
         .onDisappear {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
             screenAwake.disable()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("TermAppReplayOnboarding"))) { _ in
@@ -269,10 +360,19 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("termapp.openQuickSwitcher"))) { _ in
             presentQuickSwitcherIfAllowed()
         }
-        .onOpenURL { url in
-            if let link = TermAppDeepLink.parse(url) {
-                DeepLinkRouter.shared.enqueue(link)
+        .onReceive(NotificationCenter.default.publisher(for: .termAgentNotificationAction)) { _ in
+            guard !appLock.isLocked else { return }
+            Task { @MainActor in
+                drainPendingAgentNotificationActionsIfUnlocked()
             }
+        }
+        .onOpenURL { url in
+            DeepLinkRouter.shared.enqueue(
+                url: url,
+                hasLiveSession: { [weak sessions] sessionID in
+                    sessions?.session(id: sessionID) != nil
+                }
+            )
         }
         .sheet(isPresented: $showingWelcome, onDismiss: {
             onboardingCompleted = true
@@ -325,18 +425,61 @@ struct RootView: View {
                 .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
                 .tint(palette.accent)
         }
+        .alert(
+            "Run Snippet?",
+            isPresented: Binding(
+                get: { pendingSnippetConfirmation != nil },
+                set: { if !$0 { pendingSnippetConfirmation = nil } }
+            ),
+            presenting: pendingSnippetConfirmation
+        ) { confirmation in
+            Button("Run in \(confirmation.sessionTitle)") {
+                executeConfirmedSnippet(confirmation)
+            }
+            Button("Copy Command") {
+                copySnippetToClipboardWithToast(confirmation.snippet.command)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { confirmation in
+            Text("Send \"\(confirmation.snippet.name)\" to \(confirmation.sessionTitle)?\n\n\(confirmation.snippet.command)")
+        }
+    }
+
+    private func clipboardToastBanner(message: String) -> some View {
+        VStack {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.on.doc.fill")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(palette.healthy)
+                Text(message)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(theme.foregroundColor)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(palette.cardFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 1))
+            .shadow(color: .black.opacity(palette.isDark ? 0.42 : 0.14), radius: 10, x: 0, y: 4)
+            .padding(.top, 12)
+
+            Spacer()
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
     }
 
     private var quickSwitcherSpotlightOverlay: some View {
         let switcherStyle = GlobalQuickSwitcherStyle(theme: theme)
+        let topSpacerMaxHeight = Self.quickSwitcherTopSpacerMaxHeight(verticalSizeClass: verticalSizeClass)
         return VStack(spacing: 0) {
-            Spacer(minLength: 12)
-                .frame(maxHeight: 84)
+            Spacer(minLength: verticalSizeClass == .compact ? 4 : 12)
+                .frame(maxHeight: topSpacerMaxHeight)
 
             GlobalQuickSwitcherView(
                 inputs: quickSwitcherInputs,
                 lastFocusedSessionID: lastFocusedSessionID,
                 theme: theme,
+                isProUnlocked: proStore.isProUnlocked,
                 onDismiss: {
                     dismissQuickSwitcher()
                 }
@@ -452,6 +595,10 @@ struct RootView: View {
 
         case .agentSession(let agent):
             AppHaptics.impact(.light)
+            guard proStore.isProUnlocked else {
+                showingQuickSwitcherPaywall = true
+                return
+            }
             if let liveID = agent.liveSessionID, sessions.session(id: liveID) != nil {
                 focusSessionTab(liveID)
             } else {
@@ -508,21 +655,31 @@ struct RootView: View {
                 lastFocusedSessionID: lastFocusedSessionID
             )
             switch disposition {
-            case .runInSession(let sessionID, _, let payloadBytes):
-                if let live = sessions.session(id: sessionID) {
+            case .runInSession(let sessionID, let sessionTitle, let payloadBytes):
+                let anyTerminalVisible = sessions.sessions.contains(where: \.isTerminalVisible)
+                if Self.shouldConfirmQuickSwitcherSnippetExecution(
+                    snippet: snippet,
+                    anyTerminalVisible: anyTerminalVisible
+                ) {
+                    AppHaptics.impact(.light)
+                    pendingSnippetConfirmation = PendingSnippetExecutionConfirmation(
+                        snippet: snippet,
+                        sessionID: sessionID,
+                        sessionTitle: sessionTitle,
+                        payloadBytes: payloadBytes
+                    )
+                } else if let live = sessions.session(id: sessionID) {
                     if !payloadBytes.isEmpty {
                         live.bridge.send(payloadBytes)
                     }
                     AppHaptics.impact(.light)
                     focusSessionTab(live.id)
                 } else {
-                    UIPasteboard.general.string = snippet.command
-                    AppHaptics.notify(.success)
+                    copySnippetToClipboardWithToast(snippet.command)
                 }
 
             case .copyToClipboard(let command):
-                UIPasteboard.general.string = command
-                AppHaptics.notify(.success)
+                copySnippetToClipboardWithToast(command)
             }
 
         case .section(let section):
@@ -566,8 +723,218 @@ struct RootView: View {
         screenAwake.update(
             isEnabled: keepScreenAwake,
             isSceneActive: scenePhase == .active,
-            isAppLocked: appLock.isLocked
+            isAppLocked: appLock.isLocked,
+            hasActiveWork: hasActiveWorkForScreenAwake
         )
+    }
+
+    private func executeConfirmedSnippet(_ confirmation: PendingSnippetExecutionConfirmation) {
+        if let live = sessions.session(id: confirmation.sessionID),
+           live.connectionStatus == .connected {
+            if !confirmation.payloadBytes.isEmpty {
+                live.bridge.send(confirmation.payloadBytes)
+            }
+            AppHaptics.impact(.light)
+            focusSessionTab(live.id)
+        } else {
+            copySnippetToClipboardWithToast(confirmation.snippet.command)
+        }
+    }
+
+    private func copySnippetToClipboardWithToast(_ command: String) {
+        UIPasteboard.general.string = command
+        AppHaptics.notify(.success)
+        showToast("Copied snippet to clipboard")
+    }
+
+    private func showToast(_ message: String) {
+        toastDismissTask?.cancel()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            toastMessage = message
+        }
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2200))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.18)) {
+                toastMessage = nil
+            }
+        }
+    }
+
+    private func dismissTransientModalsForDeepLink() {
+        if showingWelcome {
+            onboardingCompleted = true
+            showingWelcome = false
+        }
+        pendingVNCAfterDismiss = nil
+        if showingQuickSwitcher {
+            showingQuickSwitcher = false
+        }
+        queuedQuickSwitcherVNC = nil
+        pendingQuickSwitcherVNCTunnel = nil
+        activeQuickSwitcherVNC = nil
+        showingQuickSwitcherPaywall = false
+        pendingSnippetConfirmation = nil
+        NotificationCenter.default.post(name: .termDismissModalsForDeepLink, object: nil)
+    }
+
+    private func processPendingRootDeepLinkIfUnlocked() {
+        guard !appLock.isLocked else { return }
+        DeepLinkRouter.shared.promoteEvictedSessionFallbackIfNeeded { sessionID in
+            sessions.session(id: sessionID) != nil
+        }
+        guard let link = DeepLinkRouter.shared.consumePendingRootLink(isAppLocked: appLock.isLocked) else {
+            return
+        }
+
+        dismissTransientModalsForDeepLink()
+
+        if link == .openHostsTab {
+            selectedTab = .hosts
+            return
+        }
+        if link == .openAgentsTab {
+            selectedTab = .agents
+            return
+        }
+
+        let agentUserInfo = DeepLinkRouter.shared.openAgentControlUserInfo(
+            for: link,
+            resolveLiveAgent: { sessionID in
+                guard let live = sessions.session(id: sessionID),
+                      let ctx = live.aiAgentContext else {
+                    return nil
+                }
+                return (hostID: live.hostID, sessionName: ctx.sessionName, agentSlug: ctx.agent.slug)
+            },
+            widgetAgents: WidgetSnapshotStore.loadAgents()
+        )
+
+        if let agentUserInfo {
+            let wasOnAgentsTab = selectedTab == .agents
+            selectedTab = .agents
+            guard proStore.isProUnlocked else { return }
+            NotificationCenter.default.post(
+                name: .termOpenAgentControl,
+                object: nil,
+                userInfo: agentUserInfo
+            )
+            if !wasOnAgentsTab {
+                Task { @MainActor in
+                    await Task.yield()
+                    guard !appLock.isLocked, proStore.isProUnlocked else { return }
+                    NotificationCenter.default.post(
+                        name: .termOpenAgentControl,
+                        object: nil,
+                        userInfo: agentUserInfo
+                    )
+                }
+            }
+        }
+    }
+
+    private func drainPendingAgentNotificationActionsIfUnlocked() {
+        guard !appLock.isLocked else { return }
+        guard proStore.isProUnlocked else { return }
+        let queued = AgentNotificationManager.shared.drainPendingActions()
+        guard !queued.isEmpty else { return }
+        for action in queued {
+            Task { @MainActor in
+                await executeAgentNotificationAction(action)
+            }
+        }
+    }
+
+    private func executeAgentNotificationAction(_ action: AgentNotificationAction) async {
+        guard !appLock.isLocked, proStore.isProUnlocked else { return }
+        let textToSend: String
+        switch action.kind {
+        case .approve:
+            textToSend = "y"
+        case .reply(let replyText):
+            let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            textToSend = trimmed
+        }
+
+        if action.hasHostSessionTarget {
+            if let host = hosts.first(where: { $0.id == action.hostID })
+                ?? sessions.sessions.first(where: { $0.hostID == action.hostID })?.ephemeralHost {
+                await sendTmuxNotificationInput(
+                    text: textToSend,
+                    sessionName: action.sessionName,
+                    host: host
+                )
+            }
+            return
+        }
+
+        guard let sessionID = action.sessionID else { return }
+
+        if let live = sessions.session(id: sessionID) {
+            if live.isTmuxBacked,
+               let ctx = live.aiAgentContext,
+               !ctx.sessionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let host = hosts.first(where: { $0.id == live.hostID }) ?? live.ephemeralHost {
+                let sentViaExec = await sendTmuxNotificationInput(
+                    text: textToSend,
+                    sessionName: ctx.sessionName,
+                    host: host,
+                    emitErrorHapticOnFailure: live.connectionStatus != .connected
+                )
+                if !sentViaExec && live.connectionStatus == .connected {
+                    live.bridge.send(Array((textToSend + "\r").utf8))
+                    AppHaptics.notify(.success)
+                }
+                return
+            }
+
+            if live.connectionStatus == .connected {
+                live.bridge.send(Array((textToSend + "\r").utf8))
+                AppHaptics.notify(.success)
+            }
+            return
+        }
+
+        if let snapshot = WidgetSnapshotStore.loadAgents().first(where: { $0.sessionID == sessionID }),
+           let host = hosts.first(where: { $0.id == snapshot.hostID }) {
+            await sendTmuxNotificationInput(
+                text: textToSend,
+                sessionName: snapshot.sessionName,
+                host: host
+            )
+        }
+    }
+
+    @discardableResult
+    private func sendTmuxNotificationInput(
+        text: String,
+        sessionName: String,
+        host: Host,
+        emitErrorHapticOnFailure: Bool = true
+    ) async -> Bool {
+        let command = TMuxSessionHelper.sendKeysCommand(
+            sessionName: sessionName,
+            text: text,
+            pressEnter: true
+        )
+        let target = AgentHostTarget(host: host, sessionManager: sessions, allHosts: hosts)
+        do {
+            let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
+            guard result.exitCode == 0 else {
+                if emitErrorHapticOnFailure {
+                    AppHaptics.notify(.error)
+                }
+                return false
+            }
+            AppHaptics.notify(.success)
+            return true
+        } catch {
+            if emitErrorHapticOnFailure {
+                AppHaptics.notify(.error)
+            }
+            return false
+        }
     }
 
     private func tabContent<Content: View>(

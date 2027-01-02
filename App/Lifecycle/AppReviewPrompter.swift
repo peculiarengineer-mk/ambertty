@@ -13,7 +13,7 @@ enum AppReviewPrompter {
     static let cooldownInterval: TimeInterval = 90 * 24 * 60 * 60
 
     /// Returns the app's marketing version (`CFBundleShortVersionString`).
-    static func currentAppVersion(bundle: Bundle = .main) -> String {
+    nonisolated static func currentAppVersion(bundle: Bundle = .main) -> String {
         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
 

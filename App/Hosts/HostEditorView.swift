@@ -35,6 +35,12 @@ struct HostEditorView: View {
         case label, hostname, port, user, password, tmux, tag
     }
 
+    struct SplitHostnameResult: Equatable, Sendable {
+        let user: String?
+        let hostname: String
+        let port: Int?
+    }
+
     let host: Host?
     var onSaved: (() -> Void)? = nil
     @Environment(\.modelContext) private var context
@@ -82,23 +88,38 @@ struct HostEditorView: View {
     private var trimmedUser: String { user.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedTagInput: String { tagInput.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Effective `(user, hostname, port)` taking into account an unsplit `[ssh ]user@host[:port]` currently in `hostname`.
+    private var effectiveEndpoint: (user: String, hostname: String, port: Int?) {
+        if let split = Self.parsePastedHostnameEndpoint(trimmedHost) {
+            let resolvedUser = split.user ?? trimmedUser
+            let resolvedPort = split.port ?? portValue
+            return (resolvedUser, split.hostname, resolvedPort)
+        }
+        return (trimmedUser, trimmedHost, portValue)
+    }
+
     private var hostValidationMessage: String? {
-        if trimmedHost.isEmpty && trimmedUser.isEmpty {
-            return "Enter a hostname and username to save."
+        let ep = effectiveEndpoint
+        return Self.validateHostFields(hostname: ep.hostname, user: ep.user, port: ep.port)
+    }
+
+    private var duplicateHostNotice: String? {
+        let ep = effectiveEndpoint
+        guard hostValidationMessage == nil,
+              let resolvedPort = ep.port,
+              let duplicate = Self.findDuplicateHost(
+                username: ep.user,
+                hostname: ep.hostname,
+                port: resolvedPort,
+                excludingID: editingHostID,
+                in: allHosts
+              ) else {
+            return nil
         }
-        if trimmedHost.isEmpty {
-            return "Enter a hostname to save."
-        }
-        if trimmedHost.contains(where: \.isWhitespace) {
-            return "Hostname cannot contain spaces."
-        }
-        if trimmedUser.isEmpty {
-            return "Enter a username to save."
-        }
-        if portValue == nil {
-            return "Port must be between 1 and 65535."
-        }
-        return nil
+        let dupName = duplicate.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = dupName.isEmpty ? duplicate.hostname : dupName
+        let portSuffix = resolvedPort == 22 ? "" : ":\(String(resolvedPort))"
+        return "Matches existing saved host \"\(displayTitle)\" (\(ep.user)@\(ep.hostname)\(portSuffix))."
     }
 
     private var authValidationMessage: String? {
@@ -165,7 +186,10 @@ struct HostEditorView: View {
                     .keyboardType(.URL)
                     .focused($focusedField, equals: .hostname)
                     .submitLabel(.next)
-                    .onSubmit { focusedField = .port }
+                    .onSubmit {
+                        applyHostnameAutoSplitIfNeeded()
+                        focusedField = .port
+                    }
                 LabeledContent("Port") {
                     TextField("22", text: $port)
                         .keyboardType(.numberPad)
@@ -181,6 +205,13 @@ struct HostEditorView: View {
                     .focused($focusedField, equals: .user)
                     .submitLabel(auth == "key" ? .done : .next)
                     .onSubmit { focusedField = auth == "key" ? nil : .password }
+
+                if let duplicateHostNotice {
+                    Label(duplicateHostNotice, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } header: {
                 Text("Host")
             } footer: {
@@ -369,7 +400,26 @@ struct HostEditorView: View {
             ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(!valid) }
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
-                Button("Done") { focusedField = nil }
+                Button("Done") {
+                    applyHostnameAutoSplitIfNeeded()
+                    focusedField = nil
+                }
+            }
+        }
+        .onChange(of: hostname) { oldValue, newValue in
+            // Auto-split multi-character pastes (`[ssh ]user@host[:port]` or `ssh://...`) immediately
+            // without ripping `:port` mid-keystroke while typing manually.
+            let delta = abs(newValue.count - oldValue.count)
+            let trimmedNew = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if delta > 1
+                || trimmedNew.lowercased().hasPrefix("ssh ")
+                || trimmedNew.lowercased().hasPrefix("ssh://") {
+                applyHostnameAutoSplitIfNeeded()
+            }
+        }
+        .onChange(of: focusedField) { oldFocus, newFocus in
+            if oldFocus == .hostname && newFocus != .hostname {
+                applyHostnameAutoSplitIfNeeded()
             }
         }
         .sheet(isPresented: $showGenerateKey) {
@@ -513,6 +563,8 @@ struct HostEditorView: View {
         }
     }
 
+    // MARK: - Testable Parsing, Validation & Persistence Helpers
+
     nonisolated static func prefilledFields(
         from discovered: DiscoveredLANHost
     ) -> (label: String, hostname: String, port: String) {
@@ -521,6 +573,195 @@ struct HostEditorView: View {
             hostname: discovered.suggestedHostname,
             port: String(discovered.port)
         )
+    }
+
+    /// Parses pasted `[ssh ]user@host[:port]`, `ssh://[user@]host[:port][/]`, or `host:port` text in the Hostname field.
+    /// Returns `nil` when `raw` is already a plain hostname/IP or is malformed (e.g. stray `@` or URL path `/foo`).
+    nonisolated static func parsePastedHostnameEndpoint(_ raw: String) -> SplitHostnameResult? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        let hasSSHPrefix = lower.hasPrefix("ssh ") || lower.hasPrefix("ssh\t") || lower.hasPrefix("ssh://")
+        if hasSSHPrefix || trimmed.contains(where: \.isWhitespace) {
+            guard let target = QuickConnectTarget.parse(trimmed) else { return nil }
+            let explicitUser = QuickConnectTarget.extractExplicitUser(from: trimmed)
+            let explicitPort = QuickConnectTarget.extractExplicitPort(from: trimmed)
+            return SplitHostnameResult(
+                user: explicitUser,
+                hostname: target.host,
+                port: explicitPort
+            )
+        }
+
+        var working = trimmed
+        var strippedTrailingSlash = false
+        if working.hasSuffix("/"), !working.dropLast().contains("/") {
+            working = String(working.dropLast())
+            strippedTrailingSlash = true
+        }
+        guard !working.isEmpty, !working.contains("/") else { return nil }
+
+        var parsedUser: String?
+        if working.contains("@") {
+            let atParts = working.split(separator: "@", omittingEmptySubsequences: false)
+            guard atParts.count == 2, !atParts[0].isEmpty, !atParts[1].isEmpty else {
+                return nil
+            }
+            parsedUser = String(atParts[0])
+            working = String(atParts[1])
+        }
+
+        var parsedHost = working
+        var parsedPort: Int?
+        var strippedBrackets = false
+
+        if working.hasPrefix("[") {
+            guard let closeIdx = working.firstIndex(of: "]") else { return nil }
+            let inner = String(working[working.index(after: working.startIndex)..<closeIdx])
+            guard !inner.isEmpty else { return nil }
+            let remainder = working[working.index(after: closeIdx)...]
+            if remainder.isEmpty {
+                parsedHost = inner
+                strippedBrackets = true
+            } else if remainder.hasPrefix(":"),
+                      remainder.dropFirst().allSatisfy(\.isNumber),
+                      let portNum = Int(remainder.dropFirst()),
+                      (1...65535).contains(portNum) {
+                parsedHost = inner
+                parsedPort = portNum
+                strippedBrackets = true
+            } else {
+                return nil
+            }
+        } else {
+            let colonParts = working.split(separator: ":", omittingEmptySubsequences: false)
+            if colonParts.count == 2,
+               !colonParts[0].isEmpty,
+               !colonParts[1].isEmpty,
+               colonParts[1].allSatisfy(\.isNumber),
+               let portNum = Int(colonParts[1]),
+               (1...65535).contains(portNum) {
+                parsedHost = String(colonParts[0])
+                parsedPort = portNum
+            } else if colonParts.count == 2 {
+                // Single colon with invalid port suffix -> do not split.
+                return nil
+            }
+        }
+
+        guard !parsedHost.isEmpty,
+              !parsedHost.contains("@"),
+              !parsedHost.contains("/"),
+              !parsedHost.contains(where: \.isWhitespace) else {
+            return nil
+        }
+
+        let didSplit = parsedUser != nil || parsedPort != nil || strippedTrailingSlash || strippedBrackets
+        guard didSplit else { return nil }
+        return SplitHostnameResult(user: parsedUser, hostname: parsedHost, port: parsedPort)
+    }
+
+    nonisolated static func validateHostFields(hostname: String, user: String, port: Int?) -> String? {
+        if hostname.isEmpty && user.isEmpty {
+            return "Enter a hostname and username to save."
+        }
+        if hostname.isEmpty {
+            return "Enter a hostname to save."
+        }
+        if hostname.contains(where: \.isWhitespace) {
+            return "Hostname cannot contain spaces."
+        }
+        if hostname.contains("@") {
+            return "Hostname cannot contain '@'. Put the username in the User field."
+        }
+        if hostname.contains("/") {
+            return "Hostname cannot contain '/' or URL paths."
+        }
+        if user.isEmpty {
+            return "Enter a username to save."
+        }
+        if port == nil {
+            return "Port must be between 1 and 65535."
+        }
+        return nil
+    }
+
+    static func findDuplicateHost(
+        username: String,
+        hostname: String,
+        port: Int,
+        excludingID: UUID?,
+        in hosts: [Host]
+    ) -> Host? {
+        let cleanHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanUser.isEmpty else { return nil }
+        return hosts.first { existing in
+            existing.id != excludingID
+                && existing.hostname.caseInsensitiveCompare(cleanHost) == .orderedSame
+                && existing.port == port
+                && existing.username == cleanUser
+        }
+    }
+
+    nonisolated static func tagsCommittingPendingInput(tags: [String], pendingInput: String) -> [String] {
+        let trimmedPending = pendingInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPending.isEmpty {
+            return normalizedTags(from: tags)
+        }
+        return normalizedTags(from: tags + [trimmedPending])
+    }
+
+    @MainActor
+    @discardableResult
+    static func persistHostRecord(
+        existingHost: Host?,
+        previouslyCreated: Host?,
+        label: String,
+        hostname: String,
+        port: Int,
+        username: String,
+        authMethod: String,
+        keyID: UUID?,
+        tags: [String],
+        pendingTagInput: String,
+        tmuxOn: Bool,
+        tmux: String,
+        proxyJumpHostID: UUID?,
+        forwardAgent: Bool,
+        in context: ModelContext
+    ) throws -> (savedHost: Host, insertedNewRecord: Bool) {
+        let target = existingHost ?? previouslyCreated ?? Host()
+        let isNew = (target.modelContext == nil) && previouslyCreated == nil
+        target.label = label
+        target.hostname = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        target.port = port
+        target.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        target.authMethod = authMethod
+        target.keyID = authMethod == "key" ? keyID : nil
+        target.tags = tagsCommittingPendingInput(tags: tags, pendingInput: pendingTagInput)
+        let cleanTmux = tmux.trimmingCharacters(in: .whitespacesAndNewlines)
+        target.tmuxCommand = tmuxOn ? cleanTmux : nil
+        target.proxyJumpHostID = proxyJumpHostID
+        target.forwardAgent = forwardAgent
+        target.touch()
+        if isNew {
+            context.insert(target)
+        }
+        try context.save()
+        return (target, isNew)
+    }
+
+    private func applyHostnameAutoSplitIfNeeded() {
+        guard let split = Self.parsePastedHostnameEndpoint(hostname) else { return }
+        hostname = split.hostname
+        if let splitUser = split.user, !splitUser.isEmpty {
+            user = splitUser
+        }
+        if let splitPort = split.port {
+            port = String(splitPort)
+        }
     }
 
     private func applyDiscoveredHost(_ discovered: DiscoveredLANHost) {
@@ -534,7 +775,7 @@ struct HostEditorView: View {
         }
     }
 
-    private static func normalizedTags(from rawTags: [String]) -> [String] {
+    nonisolated static func normalizedTags(from rawTags: [String]) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
         for raw in rawTags {
@@ -563,12 +804,12 @@ struct HostEditorView: View {
 
     private func jumpHostOptionLabel(for candidate: Host) -> String {
         let trimmedLabel = candidate.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let endpoint = candidate.port == 22 ? candidate.hostname : "\(candidate.hostname):\(candidate.port)"
+        let endpoint = candidate.port == 22 ? candidate.hostname : "\(candidate.hostname):\(String(candidate.port))"
         if trimmedLabel.isEmpty {
             return endpoint
         }
         if trimmedLabel.caseInsensitiveCompare(candidate.hostname) == .orderedSame {
-            return candidate.port == 22 ? trimmedLabel : "\(trimmedLabel):\(candidate.port)"
+            return candidate.port == 22 ? trimmedLabel : "\(trimmedLabel):\(String(candidate.port))"
         }
         return "\(trimmedLabel) (\(endpoint))"
     }
@@ -618,26 +859,35 @@ struct HostEditorView: View {
     }
 
     private func save() {
-        guard let portValue else { return }
-        let isNew = host == nil && created == nil
-        let target = host ?? created ?? Host()
-        target.label = label
-        target.hostname = trimmedHost
-        target.port = portValue
-        target.username = trimmedUser
-        target.authMethod = auth
-        target.keyID = auth == "key" ? keyID : nil
-        target.tags = Self.normalizedTags(from: tags)
-        let t = tmux.trimmingCharacters(in: .whitespacesAndNewlines)
-        // nil = off, empty = the default command
-        target.tmuxCommand = tmuxOn ? t : nil
-        target.proxyJumpHostID = proxyJumpHostID
-        target.forwardAgent = forwardAgent
-        target.touch()
+        applyHostnameAutoSplitIfNeeded()
+        guard hostValidationMessage == nil, authValidationMessage == nil, let portValue else { return }
+        let committedTags = Self.tagsCommittingPendingInput(tags: tags, pendingInput: tagInput)
+        tags = committedTags
+        tagInput = ""
+
+        let target: Host
         do {
-            if isNew { context.insert(target) }
-            try context.save()
-            if isNew { created = target }
+            let persisted = try Self.persistHostRecord(
+                existingHost: host,
+                previouslyCreated: created,
+                label: label,
+                hostname: trimmedHost,
+                port: portValue,
+                username: trimmedUser,
+                authMethod: auth,
+                keyID: keyID,
+                tags: committedTags,
+                pendingTagInput: "",
+                tmuxOn: tmuxOn,
+                tmux: tmux,
+                proxyJumpHostID: proxyJumpHostID,
+                forwardAgent: forwardAgent,
+                in: context
+            )
+            target = persisted.savedHost
+            if persisted.insertedNewRecord {
+                created = target
+            }
         } catch {
             context.rollback()
             self.error = "Could not save: \(error.localizedDescription)"

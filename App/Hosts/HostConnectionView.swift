@@ -10,6 +10,7 @@ struct HostConnectionView: View {
     private let onCancel: (() -> Void)?
 
     @State private var ownedModel: HostConnectionModel?
+    @State private var availableKeys: [StoredKey] = []
     @State private var didStart = false
     @State private var showEditor = false
     @State private var pendingRetryAfterEdit = false
@@ -19,6 +20,7 @@ struct HostConnectionView: View {
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
 
     private var activeModel: HostConnectionModel? {
         externalModel ?? ownedModel
@@ -34,7 +36,7 @@ struct HostConnectionView: View {
         let port = activeModel?.port ?? host.port
         let hostname = activeModel?.hostname ?? host.hostname
         let userPart = username.isEmpty ? "" : "\(username)@"
-        let portPart = port == 22 ? "" : ":\(port)"
+        let portPart = port == 22 ? "" : ":\(String(port))"
         return "\(userPart)\(hostname)\(portPart)"
     }
 
@@ -59,6 +61,15 @@ struct HostConnectionView: View {
                     AuthPromptView(
                         request: request,
                         subtitle: addressSubtitle,
+                        authErrorMessage: model.authErrorMessage,
+                        initialUsername: model.username,
+                        onUsernameChanged: request.purpose == .password
+                            ? { model.updateUsername($0) }
+                            : nil,
+                        availableKeys: request.purpose == .password ? availableKeys : [],
+                        onSelectKey: request.purpose == .password
+                            ? { model.switchToKey($0) }
+                            : nil,
                         onSubmit: { model.submitInput(request, answers: $0, savePassphrase: $1) },
                         onCancel: { model.cancelInput(request) }
                     )
@@ -108,6 +119,7 @@ struct HostConnectionView: View {
                         host: host,
                         keyName: keyName,
                         onRetry: {
+                            reloadAvailableKeys()
                             model.refresh(from: host)
                             model.start()
                         },
@@ -134,6 +146,7 @@ struct HostConnectionView: View {
                             .font(.subheadline)
                             .foregroundStyle(.red)
                             .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         VStack(spacing: 10) {
                             Button {
@@ -141,9 +154,12 @@ struct HostConnectionView: View {
                                 model.retry()
                             } label: {
                                 Text("Retry")
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(palette.proBrandAmberButtonInk)
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
+                            .tint(palette.proBrandAmber)
                             .controlSize(.large)
 
                             Button {
@@ -188,6 +204,7 @@ struct HostConnectionView: View {
             }
         }
         .onAppear {
+            reloadAvailableKeys()
             startOwnedModelIfNeeded()
         }
         .onChange(of: externalModel != nil) { _, hasExternalModel in
@@ -218,7 +235,14 @@ struct HostConnectionView: View {
         }
     }
 
+    private func reloadAvailableKeys() {
+        let store = KeyStore()
+        let listed = (try? store.list()) ?? []
+        availableKeys = listed.filter { ((try? store.privateKey(for: $0)) ?? nil) != nil }
+    }
+
     private func retryAfterEditIfNeeded() {
+        reloadAvailableKeys()
         guard pendingRetryAfterEdit else { return }
         pendingRetryAfterEdit = false
         guard let model = activeModel else { return }
@@ -296,20 +320,24 @@ struct HostConnectionView: View {
     }
 
     private func statusCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(spacing: 18) {
-            content()
+        ScrollView {
+            VStack(spacing: 18) {
+                content()
+            }
+            .frame(maxWidth: 380)
+            .padding(24)
+            .background(
+                theme.isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.03),
+                in: RoundedRectangle(cornerRadius: 16)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(theme.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08), lineWidth: 1)
+            )
+            .padding(24)
+            .frame(maxWidth: .infinity)
         }
-        .frame(maxWidth: 380)
-        .padding(24)
-        .background(
-            theme.isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.03),
-            in: RoundedRectangle(cornerRadius: 16)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .strokeBorder(theme.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08), lineWidth: 1)
-        )
-        .padding(24)
+        .scrollBounceBehavior(.basedOnSize)
     }
 }
 

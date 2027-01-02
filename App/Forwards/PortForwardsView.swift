@@ -27,10 +27,17 @@ struct PortForwardsView: View {
 
     let connection: SSHConnection
     let hostID: UUID
+    let liveSession: LiveSession?
 
-    init(connection: SSHConnection, hostID: UUID, hostTitle _: String = "") {
+    init(
+        connection: SSHConnection,
+        hostID: UUID,
+        hostTitle _: String = "",
+        liveSession: LiveSession? = nil
+    ) {
         self.connection = connection
         self.hostID = hostID
+        self.liveSession = liveSession
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -46,6 +53,12 @@ struct PortForwardsView: View {
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+    private var activeConnection: SSHConnection {
+        (liveSession?.session as? SSHConnection) ?? connection
+    }
+    private var bridgeIdentity: ObjectIdentifier? {
+        liveSession.map { ObjectIdentifier($0.bridge) }
+    }
     private var listRowFill: Color {
         palette.isDark ? palette.cardFill : Color(uiColor: .secondarySystemGroupedBackground)
     }
@@ -73,6 +86,33 @@ struct PortForwardsView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let restoreError = liveSession?.portForwardRestoreError, !restoreError.isEmpty {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(palette.critical)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Tunnel Restore Warning")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(restoreError)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Button {
+                                liveSession?.portForwardRestoreError = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Dismiss tunnel warning")
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .listRowBackground(listRowFill)
+                }
+
                 if !sortedAdHocActiveForwards.isEmpty {
                     Section("Active Tunnels") {
                         ForEach(sortedAdHocActiveForwards) { active in
@@ -137,6 +177,15 @@ struct PortForwardsView: View {
             }
             .task {
                 await reload()
+            }
+            .onChange(of: bridgeIdentity) { oldBridge, newBridge in
+                guard oldBridge != newBridge else { return }
+                Task {
+                    await reload()
+                    try? await Task.sleep(for: .milliseconds(300))
+                    guard !Task.isCancelled else { return }
+                    await reload()
+                }
             }
             .sheet(item: $editorTarget) { target in
                 PortForwardEditorView(hostID: hostID, existing: target.existingRule) { saved in
@@ -361,7 +410,8 @@ struct PortForwardsView: View {
 
     private func reload() async {
         savedRules = PortForwardStore.list(for: hostID)
-        activeForwards = await connection.activePortForwards()
+        activeForwards = await activeConnection.activePortForwards()
+        liveSession?.updateSnapshottedPortForwards(activeForwards.map(\.rule))
         isLoading = false
     }
 
@@ -370,7 +420,7 @@ struct PortForwardsView: View {
         defer { busyRuleIDs.remove(rule.id) }
 
         do {
-            _ = try await connection.startLocalForward(
+            _ = try await activeConnection.startLocalForward(
                 PortForwardRule(
                     id: rule.id,
                     name: rule.name,
@@ -391,7 +441,7 @@ struct PortForwardsView: View {
         busyRuleIDs.insert(id)
         defer { busyRuleIDs.remove(id) }
 
-        await connection.stopLocalForward(id: id)
+        await activeConnection.stopLocalForward(id: id)
         await reload()
     }
 
@@ -400,7 +450,7 @@ struct PortForwardsView: View {
         defer { busyRuleIDs.remove(rule.id) }
 
         if activeByID[rule.id] != nil {
-            await connection.stopLocalForward(id: rule.id)
+            await activeConnection.stopLocalForward(id: rule.id)
         }
         PortForwardStore.delete(id: rule.id)
         AppHaptics.notify(.warning)
@@ -414,7 +464,7 @@ struct PortForwardsView: View {
             || previous.remoteHost != saved.remoteHost
             || previous.remotePort != saved.remotePort
             || previous.name != saved.name) {
-            await connection.stopLocalForward(id: saved.id)
+            await activeConnection.stopLocalForward(id: saved.id)
         }
         await reload()
     }

@@ -15,12 +15,13 @@ final class AgentPowerBundleTests: XCTestCase {
 
         let approve = try XCTUnwrap(category.actions.first { $0.identifier == "AGENT_APPROVE_ACTION" })
         XCTAssertEqual(approve.title, "Approve")
-        XCTAssertEqual(approve.options, [])
+        XCTAssertEqual(approve.options, [.authenticationRequired])
 
         let reply = try XCTUnwrap(
             category.actions.first { $0.identifier == "AGENT_QUICK_REPLY_ACTION" } as? UNTextInputNotificationAction
         )
         XCTAssertEqual(reply.title, "Reply")
+        XCTAssertEqual(reply.options, [.authenticationRequired])
         XCTAssertEqual(reply.textInputButtonTitle, "Send")
         XCTAssertEqual(reply.textInputPlaceholder, "Message agent…")
     }

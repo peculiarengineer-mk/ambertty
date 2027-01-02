@@ -717,6 +717,16 @@ struct DNSRecordEditorSheet: View {
                 if supportsProxy {
                     Section {
                         Toggle("Proxy through Cloudflare", isOn: $proxied)
+
+                        if proxied {
+                            Label(
+                                CloudflareDNSFormatter.proxySSHWarningMessage,
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(palette.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
                     } footer: {
                         Text("Disable proxy (DNS-only) for direct SSH connections to your server IP.")
                     }
@@ -794,11 +804,12 @@ struct DNSRecordEditorSheet: View {
 
         let resolvedName = CloudflareDNSFormatter.resolvedRecordName(input: name, zoneName: zone.name)
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveProxied = supportsProxy ? proxied : false
         let input = CFDNSRecordInput(
             type: type,
             name: resolvedName,
             content: trimmedContent,
-            proxied: supportsProxy ? proxied : false
+            proxied: effectiveProxied
         )
 
         let client = CloudflareClient(token: token)
@@ -806,6 +817,14 @@ struct DNSRecordEditorSheet: View {
             let saved: CFDNSRecord
             if let existing {
                 saved = try await client.updateDNSRecord(zoneID: zone.id, recordID: existing.id, record: input)
+            } else if type == "A" {
+                saved = try await CloudflareDNSFormatter.upsertARecord(
+                    client: client,
+                    zoneID: zone.id,
+                    fqdn: resolvedName,
+                    ipv4: trimmedContent,
+                    proxied: effectiveProxied
+                ).record
             } else {
                 saved = try await client.createDNSRecord(zoneID: zone.id, record: input)
             }
@@ -1029,6 +1048,16 @@ struct QuickCloudflareDNSSheet: View {
                         }
 
                         Toggle("Proxy through Cloudflare", isOn: $proxied)
+
+                        if proxied {
+                            Label(
+                                CloudflareDNSFormatter.proxySSHWarningMessage,
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(palette.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .listRowBackground(listRowFill)
                 }
@@ -1059,7 +1088,7 @@ struct QuickCloudflareDNSSheet: View {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Text("Create")
+                            Text("Save")
                         }
                     }
                     .disabled(isLoading || isSaving || selectedZone == nil)
@@ -1106,12 +1135,18 @@ struct QuickCloudflareDNSSheet: View {
         defer { isSaving = false }
 
         let fqdn = CloudflareDNSFormatter.resolvedRecordName(input: subdomain, zoneName: zone.name)
-        let input = CFDNSRecordInput(type: "A", name: fqdn, content: initialIP, proxied: proxied)
+        let client = CloudflareClient(token: token)
 
         do {
-            let created = try await CloudflareClient(token: token).createDNSRecord(zoneID: zone.id, record: input)
+            let result = try await CloudflareDNSFormatter.upsertARecord(
+                client: client,
+                zoneID: zone.id,
+                fqdn: fqdn,
+                ipv4: initialIP,
+                proxied: proxied
+            )
             AppHaptics.notify(.success)
-            onCreated(created)
+            onCreated(result.record)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -1315,6 +1350,8 @@ struct CloudflareTunnelDetailView: View {
 }
 
 enum CloudflareDNSFormatter {
+    static let proxySSHWarningMessage = "Disable Cloudflare proxy (DNS-only) for direct SSH connections."
+
     static func resolvedRecordName(input: String, zoneName: String) -> String {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanZone = zoneName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1325,6 +1362,65 @@ enum CloudflareDNSFormatter {
             return trimmed
         }
         return "\(trimmed).\(cleanZone)"
+    }
+
+    /// Creates an `A` record or updates an existing `A` record matching `fqdn` in `zoneID` on duplicate/conflict.
+    static func upsertARecord(
+        client: CloudflareClient,
+        zoneID: String,
+        fqdn: String,
+        ipv4: String,
+        proxied: Bool
+    ) async throws -> (record: CFDNSRecord, wasUpdated: Bool) {
+        let cleanIP = ipv4.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = CFDNSRecordInput(type: "A", name: fqdn, content: cleanIP, proxied: proxied)
+
+        if let existingRecords = try? await client.listDNSRecords(zoneID: zoneID),
+           let matching = existingRecords.first(where: {
+               $0.type.uppercased() == "A" && $0.name.caseInsensitiveCompare(fqdn) == .orderedSame
+           }) {
+            let updated = try await client.updateDNSRecord(
+                zoneID: zoneID,
+                recordID: matching.id,
+                record: input
+            )
+            return (updated, true)
+        }
+
+        do {
+            let created = try await client.createDNSRecord(zoneID: zoneID, record: input)
+            return (created, false)
+        } catch let cfError as CloudflareError where isDuplicateOrConflictError(cfError) {
+            let existingRecords = try await client.listDNSRecords(zoneID: zoneID)
+            if let matching = existingRecords.first(where: {
+                $0.type.uppercased() == "A" && $0.name.caseInsensitiveCompare(fqdn) == .orderedSame
+            }) {
+                let updated = try await client.updateDNSRecord(
+                    zoneID: zoneID,
+                    recordID: matching.id,
+                    record: input
+                )
+                return (updated, true)
+            }
+            throw cfError
+        }
+    }
+
+    static func isDuplicateOrConflictError(_ error: CloudflareError) -> Bool {
+        switch error {
+        case .apiError(let message):
+            let lower = message.lowercased()
+            return lower.contains("already exists")
+                || lower.contains("duplicate")
+                || lower.contains("81057")
+                || lower.contains("81058")
+        case .httpError(let status, let message):
+            if status == 409 { return true }
+            let lower = message.lowercased()
+            return lower.contains("already exists") || lower.contains("duplicate")
+        default:
+            return false
+        }
     }
 
     static func tunnelWebURL(hostname: String, path: String?) -> URL? {

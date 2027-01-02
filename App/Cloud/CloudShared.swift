@@ -281,19 +281,28 @@ enum CloudHostSync {
         }
     }
 
+    /// Returns `("key", matched.id)` ONLY when a local key's public key actually matches one of `accountKeys`.
+    /// Never binds an unrelated local key (such as a home LAN key) when no account key matches.
     @MainActor
-    static func preferredSSHAuth(matchingAccountKeys accountKeys: [DOSSHKey] = []) -> (authMethod: String, keyID: UUID?) {
-        let localKeys = (try? KeyStore().list()) ?? []
-        guard !localKeys.isEmpty else {
+    static func preferredSSHAuth(
+        matchingAccountKeys accountKeys: [DOSSHKey] = [],
+        localKeys: [StoredKey]? = nil
+    ) -> (authMethod: String, keyID: UUID?) {
+        let resolvedLocalKeys = localKeys ?? ((try? KeyStore().list()) ?? [])
+        guard !resolvedLocalKeys.isEmpty, !accountKeys.isEmpty else {
             return ("password", nil)
         }
-        if !accountKeys.isEmpty {
-            let accountKeyValues = Set(accountKeys.map { normalizePublicKey($0.publicKey) }.filter { !$0.isEmpty })
-            if let matched = localKeys.first(where: { accountKeyValues.contains(normalizePublicKey($0.publicKey)) }) {
-                return ("key", matched.id)
-            }
+        let accountKeyValues = Set(accountKeys.map { normalizePublicKey($0.publicKey) }.filter { !$0.isEmpty })
+        guard !accountKeyValues.isEmpty else {
+            return ("password", nil)
         }
-        return ("key", localKeys.first?.id)
+        if let matched = resolvedLocalKeys.first(where: { key in
+            let normalized = normalizePublicKey(key.publicKey)
+            return !normalized.isEmpty && accountKeyValues.contains(normalized)
+        }) {
+            return ("key", matched.id)
+        }
+        return ("password", nil)
     }
 
     static func normalizePublicKey(_ key: String) -> String {
@@ -304,17 +313,43 @@ enum CloudHostSync {
         return "\(parts[0]) \(parts[1])"
     }
 
+    static func mergedDropletTags(existingTags: [String], regionSlug: String) -> [String] {
+        var seen = Set<String>()
+        var merged: [String] = []
+        for raw in existingTags {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                merged.append(trimmed)
+            }
+        }
+        for dropletTag in normalizedDropletTags(regionSlug: regionSlug) {
+            if !merged.contains(where: { $0.caseInsensitiveCompare(dropletTag) == .orderedSame }) {
+                merged.append(dropletTag)
+                seen.insert(dropletTag)
+            }
+        }
+        return merged
+    }
+
+    static func isIPv4Address(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var addr = in_addr()
+        return trimmed.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
     @MainActor
     static func sync(
         droplets: [DODroplet],
         accountKeys: [DOSSHKey] = [],
+        localKeys: [StoredKey]? = nil,
         in context: ModelContext
     ) throws -> Result {
         let existingAll = try context.fetch(FetchDescriptor<Host>())
         var dropletHosts = existingAll.filter { $0.source == "droplet" }
         var matchedIDs = Set<UUID>()
         var upserted = 0
-        let defaultAuth = preferredSSHAuth(matchingAccountKeys: accountKeys)
+        let defaultAuth = preferredSSHAuth(matchingAccountKeys: accountKeys, localKeys: localKeys)
 
         for droplet in droplets {
             guard droplet.isActive,
@@ -323,32 +358,48 @@ enum CloudHostSync {
                 continue
             }
 
-            let targetTags = normalizedDropletTags(regionSlug: droplet.regionSlug)
             if let matchIndex = dropletHosts.firstIndex(where: { !matchedIDs.contains($0.id) && $0.hostname == rawIP })
-                ?? dropletHosts.firstIndex(where: { !matchedIDs.contains($0.id) && $0.label == droplet.name }) {
+                ?? dropletHosts.firstIndex(where: {
+                    !matchedIDs.contains($0.id)
+                        && $0.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                            .caseInsensitiveCompare(droplet.name) == .orderedSame
+                }) {
                 let host = dropletHosts[matchIndex]
                 matchedIDs.insert(host.id)
                 var changed = false
-                if host.hostname != rawIP {
-                    host.hostname = rawIP
-                    changed = true
+
+                // Preserve user-customized domain hostnames (e.g. `api.example.com`), while updating raw IPv4s.
+                let trimmedExistingHost = host.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedExistingHost.isEmpty || isIPv4Address(trimmedExistingHost) {
+                    if host.hostname != rawIP {
+                        host.hostname = rawIP
+                        changed = true
+                    }
                 }
-                if host.label != droplet.name {
+
+                // Preserve user-customized labels; only backfill when blank.
+                if host.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   host.label != droplet.name {
                     host.label = droplet.name
                     changed = true
                 }
+
                 if host.username.isEmpty {
                     host.username = "root"
                     changed = true
                 }
-                if host.tags != targetTags {
-                    host.tags = targetTags
+
+                let additiveTags = mergedDropletTags(existingTags: host.tags, regionSlug: droplet.regionSlug)
+                if host.tags != additiveTags {
+                    host.tags = additiveTags
                     changed = true
                 }
+
                 if host.authMethod == "key", host.keyID == nil, let defaultKeyID = defaultAuth.keyID {
                     host.keyID = defaultKeyID
                     changed = true
                 }
+
                 if changed {
                     host.touch()
                 }
@@ -360,7 +411,7 @@ enum CloudHostSync {
                     username: "root",
                     authMethod: defaultAuth.authMethod,
                     keyID: defaultAuth.keyID,
-                    tags: targetTags,
+                    tags: normalizedDropletTags(regionSlug: droplet.regionSlug),
                     source: "droplet"
                 )
                 context.insert(newHost)
@@ -370,7 +421,8 @@ enum CloudHostSync {
             upserted += 1
         }
 
-        // Keep hosts pointing at existing non-active droplets that still hold their IPv4; prune everything else.
+        // Keep hosts pointing at existing non-active droplets that still hold their IPv4,
+        // and never prune hosts whose hostname the user customized to a domain name.
         let existingNonActiveIPs = Set(
             droplets
                 .filter { !$0.isActive }
@@ -380,7 +432,11 @@ enum CloudHostSync {
 
         var removed = 0
         for host in dropletHosts where !matchedIDs.contains(host.id) {
-            if existingNonActiveIPs.contains(host.hostname) {
+            let cleanHost = host.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+            if existingNonActiveIPs.contains(cleanHost) {
+                continue
+            }
+            if !cleanHost.isEmpty && !isIPv4Address(cleanHost) {
                 continue
             }
             let hostID = host.id

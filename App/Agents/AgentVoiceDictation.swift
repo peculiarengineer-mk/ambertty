@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import Observation
 import Speech
+import UIKit
 
 /// On-device voice-to-prompt dictation controller for `AgentRemoteControlView`.
 /// Uses `SFSpeechRecognizer` + `AVAudioEngine` and safely guards `AVAudioSession` on Mac Catalyst.
@@ -10,19 +11,43 @@ import Speech
 final class AgentVoiceDictationController {
     private(set) var isRecording = false
     private(set) var isRequestingPermission = false
-    var errorMessage: String?
+    private(set) var isPermissionDenied = false
+    var errorMessage: String? {
+        didSet {
+            if errorMessage == nil {
+                isPermissionDenied = false
+            }
+        }
+    }
 
     @ObservationIgnored private var audioEngine = AVAudioEngine()
     @ObservationIgnored private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
     @ObservationIgnored private let speechRecognizer: SFSpeechRecognizer?
-    @ObservationIgnored private var basePrefix: String = ""
+    @ObservationIgnored private(set) var basePrefix: String = ""
+    @ObservationIgnored private(set) var latestSpokenText: String = ""
+    @ObservationIgnored private(set) var lastEmittedTranscript: String?
+    @ObservationIgnored private var consumedSpokenPrefix: String = ""
     @ObservationIgnored private var hasInstalledTap = false
     @ObservationIgnored private(set) var recordingGeneration: UInt64 = 0
 
     init(locale: Locale = .current) {
         self.speechRecognizer = SFSpeechRecognizer(locale: locale)
             ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    }
+
+    static var systemSettingsURL: URL? {
+        URL(string: UIApplication.openSettingsURLString)
+    }
+
+    func openSystemSettings() {
+        guard let url = Self.systemSettingsURL else { return }
+        UIApplication.shared.open(url)
+    }
+
+    func clearError() {
+        errorMessage = nil
+        isPermissionDenied = false
     }
 
     /// Evaluates whether a queued speech-recognition callback still belongs to the active recording session.
@@ -45,6 +70,79 @@ final class AgentVoiceDictationController {
         return existingPrefix + " " + spoken
     }
 
+    /// Strips any spoken prefix that was superseded when the user replaced or cleared the draft mid-recording.
+    static func effectiveSpokenRemainder(fullSpoken: String, consumedPrefix: String) -> String {
+        let trimmedFull = fullSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedConsumed = consumedPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedConsumed.isEmpty, !trimmedFull.isEmpty else { return trimmedFull }
+        if trimmedFull.lowercased().hasPrefix(trimmedConsumed.lowercased()) {
+            let index = trimmedFull.index(trimmedFull.startIndex, offsetBy: trimmedConsumed.count)
+            return String(trimmedFull[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmedFull
+    }
+
+    /// Synchronizes `basePrefix` whenever attachments, macros, or manual edits mutate `draftPrompt` during active recording.
+    func syncExternalDraftChange(_ currentDraft: String) {
+        guard isRecording else { return }
+        guard currentDraft != lastEmittedTranscript else { return }
+
+        let activeSpoken = Self.effectiveSpokenRemainder(
+            fullSpoken: latestSpokenText,
+            consumedPrefix: consumedSpokenPrefix
+        )
+
+        if !activeSpoken.isEmpty, currentDraft.hasSuffix(activeSpoken) {
+            let prefixEnd = currentDraft.index(currentDraft.endIndex, offsetBy: -activeSpoken.count)
+            var extracted = String(currentDraft[..<prefixEnd])
+            while extracted.last == " " {
+                extracted.removeLast()
+            }
+            basePrefix = extracted
+            lastEmittedTranscript = currentDraft
+            return
+        }
+
+        if let lastEmitted = lastEmittedTranscript,
+           !lastEmitted.isEmpty,
+           currentDraft.hasPrefix(lastEmitted)
+        {
+            let suffix = String(currentDraft.dropFirst(lastEmitted.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !suffix.isEmpty {
+                basePrefix = Self.mergeTranscript(existingPrefix: basePrefix, spokenText: suffix)
+            }
+            lastEmittedTranscript = currentDraft
+            return
+        }
+
+        basePrefix = currentDraft
+        consumedSpokenPrefix = latestSpokenText
+        lastEmittedTranscript = currentDraft
+    }
+
+    /// Simulates or applies a live recognition update against `basePrefix` (unit-testable without hardware mic).
+    func applyRecognizedSpokenText(_ rawSpoken: String) -> String {
+        latestSpokenText = rawSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSpoken = Self.effectiveSpokenRemainder(
+            fullSpoken: latestSpokenText,
+            consumedPrefix: consumedSpokenPrefix
+        )
+        let merged = Self.mergeTranscript(existingPrefix: basePrefix, spokenText: effectiveSpoken)
+        lastEmittedTranscript = merged
+        return merged
+    }
+
+    /// Testing helper to enter a simulated recording state without opening hardware audio input.
+    func beginSimulatedRecordingForTesting(initialDraft: String) {
+        recordingGeneration &+= 1
+        isRecording = true
+        basePrefix = initialDraft
+        latestSpokenText = ""
+        consumedSpokenPrefix = ""
+        lastEmittedTranscript = initialDraft
+    }
+
     func toggleRecording(
         existingText: String,
         onTranscript: @escaping @MainActor (String) -> Void
@@ -62,6 +160,7 @@ final class AgentVoiceDictationController {
     ) async {
         guard !isRecording, !isRequestingPermission else { return }
         errorMessage = nil
+        isPermissionDenied = false
         isRequestingPermission = true
         defer { isRequestingPermission = false }
 
@@ -74,10 +173,13 @@ final class AgentVoiceDictationController {
         guard speechStatus == .authorized else {
             switch speechStatus {
             case .denied:
+                isPermissionDenied = true
                 errorMessage = "Speech recognition permission was denied. Enable it in Settings to dictate prompts."
             case .restricted:
+                isPermissionDenied = false
                 errorMessage = "Speech recognition is restricted on this device."
             default:
+                isPermissionDenied = false
                 errorMessage = "Speech recognition permission is required to dictate prompts."
             }
             return
@@ -85,6 +187,7 @@ final class AgentVoiceDictationController {
 
         let micGranted = await requestMicrophonePermission()
         guard micGranted else {
+            isPermissionDenied = true
             errorMessage = "Microphone access was denied. Enable it in Settings to dictate prompts."
             return
         }
@@ -96,6 +199,9 @@ final class AgentVoiceDictationController {
 
         stopRecording()
         basePrefix = existingText
+        latestSpokenText = ""
+        consumedSpokenPrefix = ""
+        lastEmittedTranscript = existingText
 
         do {
             try configureAudioSessionIfNeeded()
@@ -137,8 +243,7 @@ final class AgentVoiceDictationController {
                     ) else { return }
 
                     if let result {
-                        let spoken = result.bestTranscription.formattedString
-                        let merged = Self.mergeTranscript(existingPrefix: self.basePrefix, spokenText: spoken)
+                        let merged = self.applyRecognizedSpokenText(result.bestTranscription.formattedString)
                         onTranscript(merged)
                         if result.isFinal {
                             self.stopRecording()
@@ -169,6 +274,9 @@ final class AgentVoiceDictationController {
         recordingGeneration &+= 1
         isRecording = false
         basePrefix = ""
+        latestSpokenText = ""
+        consumedSpokenPrefix = ""
+        lastEmittedTranscript = nil
 
         if audioEngine.isRunning {
             audioEngine.stop()

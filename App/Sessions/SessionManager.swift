@@ -97,6 +97,16 @@ private final class OutputChunkCoalescer: Sendable {
     }
 }
 
+/// Capability seam for sessions that manage local SSH `-L` port forwards (implemented by `SSHConnection` and unit-test doubles).
+protocol PortForwardCapableSession: Session {
+    func startLocalForward(_ rule: PortForwardRule) async throws -> ActivePortForward
+    func stopLocalForward(id: UUID) async
+    func activePortForwards() async -> [ActivePortForward]
+    func activeOrSnapshottedPortForwardRules() async -> [PortForwardRule]
+}
+
+extension SSHConnection: PortForwardCapableSession {}
+
 /// One live SSH session: the connection, its terminal bridge and the host it belongs to.
 @MainActor @Observable
 final class LiveSession: Identifiable {
@@ -106,7 +116,7 @@ final class LiveSession: Identifiable {
 
     let id: UUID
     let hostID: UUID
-    let title: String
+    private(set) var title: String
     private(set) var session: any Session
     private(set) var bridge: SessionBridge
     /// The window currently showing this session (nil while it is being moved). Exactly one at a time.
@@ -115,10 +125,23 @@ final class LiveSession: Identifiable {
     /// (The bar holds its controller weakly; this object keeps both alive.)
     let controller: TerminalController
     let bar: ExtraKeysBar
+    /// True once this session has reached `.connected` at least once.
+    private(set) var wasEverConnected: Bool
+    /// True when the most recent disconnect/reconnect attempt ended in an error failure card.
+    var lastDisconnectWasError: Bool = false
+    /// Remembered non-AI `tmux` attach command (e.g. from `"OTHER TMUX SESSIONS"`) so reconnects reattach cleanly.
+    var attachedTmuxCommand: String?
+    /// Snapshot of active `PortForwardRule`s on this session so manual tunnels are restored on reconnect.
+    var snapshottedPortForwards: [PortForwardRule] = []
+    /// Most recent port-forward restoration error (e.g. `EADDRINUSE`), or `nil` when all forwards restored cleanly.
+    var portForwardRestoreError: String?
     /// Live connection status driven by `ReconnectCoordinator` (single consumer of `session.state`).
     var connectionStatus: ConnectionStatus = .connected {
         didSet {
-            if connectionStatus != .connected {
+            if connectionStatus == .connected {
+                wasEverConnected = true
+                lastDisconnectWasError = false
+            } else {
                 completionDebounceTask?.cancel()
                 completionDebounceTask = nil
                 if case .running = agentActivityState {
@@ -242,6 +265,7 @@ final class LiveSession: Identifiable {
         aiAgentContext: AIAgentLaunchContext? = nil,
         pendingLaunchCommand: String? = nil,
         isTmuxBacked: Bool? = nil,
+        initialConnectionStatus: ConnectionStatus = .connected,
         completionDebounceDuration: Duration = LiveSession.completionDebounceDuration,
         outputCoalesceInterval: Duration = .milliseconds(150),
         approvalCooldownDuration: Duration = .seconds(15),
@@ -253,6 +277,12 @@ final class LiveSession: Identifiable {
         self.aiAgentContext = aiAgentContext
         self.isTmuxBacked = isTmuxBacked ?? aiAgentContext?.isTmuxBacked ?? true
         self.pendingLaunchCommand = pendingLaunchCommand
+        self.attachedTmuxCommand = Self.reattachableTmuxCommand(
+            from: pendingLaunchCommand,
+            aiAgentContext: aiAgentContext
+        )
+        self.wasEverConnected = (initialConnectionStatus == .connected)
+        self.connectionStatus = initialConnectionStatus
         self.showAIAgentControls = aiAgentContext != nil
         self.completionDebounceDuration = completionDebounceDuration
         self.outputCoalesceInterval = outputCoalesceInterval
@@ -319,12 +349,57 @@ final class LiveSession: Identifiable {
 
     /// Sends a programmatic `tmux` attach command without arming a user-turn completion notification.
     func sendProgrammaticTmuxAttach(_ command: String?) {
-        guard TmuxAttach.line(for: command) != nil else { return }
-        if bridge.onUserInput != nil {
-            suppressedDirectInputCount += 1
-            suppressedTurnArmCount += 1
+        guard let line = TmuxAttach.line(for: command) else { return }
+        if line.utf8.count <= 128 {
+            if bridge.onUserInput != nil {
+                suppressedDirectInputCount += 1
+                suppressedTurnArmCount += 1
+            }
+            TmuxAttach.send(line, via: bridge)
+        } else {
+            let chunks = Self.chunkedLaunchPayloads(for: line)
+            for chunk in chunks {
+                if bridge.onUserInput != nil {
+                    suppressedDirectInputCount += 1
+                    suppressedTurnArmCount += 1
+                }
+                bridge.send(chunk)
+            }
         }
-        TmuxAttach.send(command, via: bridge)
+    }
+
+    /// Extracts a general non-AI `tmux` attach command (such as from `"OTHER TMUX SESSIONS"`) so reconnects
+    /// reattach to the same `tmux` session without re-running non-tmux one-shot commands (like package installs).
+    nonisolated static func reattachableTmuxCommand(
+        from pendingLaunchCommand: String?,
+        aiAgentContext: AIAgentLaunchContext?
+    ) -> String? {
+        guard aiAgentContext == nil, let raw = pendingLaunchCommand else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let isTmuxAttach = trimmed.contains("tmux attach")
+            || trimmed.contains("tmux new")
+            || trimmed.contains("tmux -S")
+        let isPackageInstall = trimmed.contains("apt-get ")
+            || trimmed.contains("apt ")
+            || trimmed.contains("brew install")
+            || trimmed.contains("dnf install")
+            || trimmed.contains("yum install")
+            || trimmed.contains("pacman ")
+            || trimmed.contains("apk add")
+        guard isTmuxAttach, !isPackageInstall else { return nil }
+        return trimmed
+    }
+
+    /// Records the currently active `PortForwardRule`s on this session for reconnect tunnel restoration.
+    func updateSnapshottedPortForwards(_ rules: [PortForwardRule]) {
+        snapshottedPortForwards = rules
+    }
+
+    fileprivate func updateSavedTitle(_ newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, aiAgentContext == nil else { return }
+        title = trimmed
     }
 
     /// Splits `command + "\r"` into UTF-8 byte chunks of at most `chunkSize` bytes without splitting
@@ -479,7 +554,9 @@ final class LiveSession: Identifiable {
                     agentName: activityAgentName,
                     state: nextState,
                     isActiveVisibleTab: isTerminalVisible,
-                    sessionID: id
+                    sessionID: id,
+                    hostID: hostID,
+                    sessionName: aiAgentContext?.sessionName
                 )
             }
             return
@@ -552,7 +629,9 @@ final class LiveSession: Identifiable {
                 agentName: self.activityAgentName,
                 state: .completed,
                 isActiveVisibleTab: self.isTerminalVisible,
-                sessionID: self.id
+                sessionID: self.id,
+                hostID: self.hostID,
+                sessionName: self.aiAgentContext?.sessionName
             )
         }
     }
@@ -617,6 +696,7 @@ final class SessionManager {
     private(set) var pendingNewTabRequestID: UUID?
     private(set) var cacheRevision: Int = 0
     private(set) var agentControlPresentationCount: Int = 0
+    private(set) var pendingConnectionCount: Int = 0
     let cacheDefaults: UserDefaults
     let widgetDefaults: UserDefaults?
     var onSessionsChanged: (() -> Void)?
@@ -631,6 +711,14 @@ final class SessionManager {
 
     func endAgentControlPresentation() {
         agentControlPresentationCount = max(0, agentControlPresentationCount - 1)
+    }
+
+    func beginPendingConnection() {
+        pendingConnectionCount += 1
+    }
+
+    func endPendingConnection() {
+        pendingConnectionCount = max(0, pendingConnectionCount - 1)
     }
 
     init(cacheDefaults: UserDefaults = .standard, widgetDefaults: UserDefaults? = nil) {
@@ -699,37 +787,159 @@ final class SessionManager {
             syncAgentWidgets()
         }
         if algorithms == nil { loadAlgorithms(for: live, from: session) }
-        startAutoPortForwards(for: live, on: session)
+        startPortForwards(
+            for: live,
+            on: session,
+            previouslyActive: [],
+            closingOldSessionFirst: nil
+        )
         onSessionsChanged?()
         return live
     }
 
-    private func startAutoPortForwards(for live: LiveSession, on session: any Session) {
-        live.autoPortForwardsTask?.cancel()
-        live.autoPortForwardsTask = nil
-        guard let conn = session as? SSHConnection else { return }
-        let rules = PortForwardStore.list(for: live.hostID).filter(\.autoStart)
-        guard !rules.isEmpty else { return }
-        live.autoPortForwardsTask = Task.detached {
-            for rule in rules {
-                guard !Task.isCancelled else { return }
-                _ = try? await conn.startLocalForward(
+    /// Merges saved `autoStart` rules with previously active manual/ad-hoc rules on reconnect,
+    /// deduplicating by ID and skipping internal ephemeral VNC forwards managed by `VNCTunnelSession`.
+    nonisolated static func mergePortForwardRulesToRestore(
+        savedRules: [SavedPortForward],
+        previouslyActive: [PortForwardRule]
+    ) -> [PortForwardRule] {
+        let savedByID = Dictionary(savedRules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var merged: [PortForwardRule] = []
+        var seen = Set<UUID>()
+
+        for rule in savedRules where rule.autoStart {
+            guard seen.insert(rule.id).inserted else { continue }
+            merged.append(
+                PortForwardRule(
+                    id: rule.id,
+                    name: rule.name,
+                    localPort: rule.localPort,
+                    remoteHost: rule.remoteHost,
+                    remotePort: rule.remotePort
+                )
+            )
+        }
+
+        for active in previouslyActive {
+            guard !seen.contains(active.id) else { continue }
+            if let saved = savedByID[active.id] {
+                seen.insert(saved.id)
+                merged.append(
                     PortForwardRule(
-                        id: rule.id,
-                        name: rule.name,
-                        localPort: rule.localPort,
-                        remoteHost: rule.remoteHost,
-                        remotePort: rule.remotePort
+                        id: saved.id,
+                        name: saved.name,
+                        localPort: saved.localPort,
+                        remoteHost: saved.remoteHost,
+                        remotePort: saved.remotePort
                     )
                 )
+            } else {
+                // Skip internal VNC viewer ephemeral tunnels (`VNC (...)` on auto port 0) managed by VNCTunnelSession.
+                if active.localPort == 0 && active.name.hasPrefix("VNC (") {
+                    continue
+                }
+                seen.insert(active.id)
+                merged.append(active)
             }
+        }
+
+        return merged
+    }
+
+    /// Formats a human-readable port-forward start/restore failure message (highlighting `EADDRINUSE` conflicts).
+    nonisolated static func formatPortForwardRestoreFailure(
+        rule: PortForwardRule,
+        error: any Error
+    ) -> String {
+        let trimmedName = rule.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmedName.isEmpty ? "\(rule.remoteHost):\(rule.remotePort)" : trimmedName
+        let rawMessage = error.localizedDescription
+        let nsError = error as NSError
+        let isAddrInUse = rawMessage.localizedCaseInsensitiveContains("address already in use")
+            || rawMessage.localizedCaseInsensitiveContains("EADDRINUSE")
+            || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(EADDRINUSE))
+        if isAddrInUse {
+            return "Could not restore tunnel \"\(title)\" on 127.0.0.1:\(rule.localPort) — local port \(rule.localPort) is already in use (EADDRINUSE)."
+        }
+        return "Could not restore tunnel \"\(title)\": \(rawMessage)"
+    }
+
+    private func startPortForwards(
+        for live: LiveSession,
+        on session: any Session,
+        previouslyActive: [PortForwardRule],
+        closingOldSessionFirst oldSession: (any Session)?
+    ) {
+        live.autoPortForwardsTask?.cancel()
+        live.autoPortForwardsTask = nil
+        let hostID = live.hostID
+        let targetSession = session
+        let forwardSession = session as? any PortForwardCapableSession
+
+        live.autoPortForwardsTask = Task { @MainActor [weak live] in
+            var activeFromOld: [PortForwardRule] = []
+            if let oldForwardSession = oldSession as? any PortForwardCapableSession {
+                activeFromOld = await oldForwardSession.activeOrSnapshottedPortForwardRules()
+            }
+            if let oldSession {
+                await oldSession.close()
+            }
+            guard !Task.isCancelled,
+                  let live,
+                  (live.session as AnyObject) === (targetSession as AnyObject),
+                  let forwardSession else {
+                return
+            }
+
+            let savedRules = PortForwardStore.list(for: hostID)
+            let snapshotToRestore = !activeFromOld.isEmpty ? activeFromOld : previouslyActive
+            let rulesToStart = Self.mergePortForwardRulesToRestore(
+                savedRules: savedRules,
+                previouslyActive: snapshotToRestore
+            )
+            guard !rulesToStart.isEmpty else {
+                live.portForwardRestoreError = nil
+                live.snapshottedPortForwards = []
+                return
+            }
+
+            var startedRules: [PortForwardRule] = []
+            var failures: [String] = []
+
+            for rule in rulesToStart {
+                guard !Task.isCancelled else { return }
+                do {
+                    let active = try await forwardSession.startLocalForward(rule)
+                    startedRules.append(active.rule)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    failures.append(Self.formatPortForwardRestoreFailure(rule: rule, error: error))
+                }
+            }
+
+            guard !Task.isCancelled,
+                  (live.session as AnyObject) === (targetSession as AnyObject) else {
+                return
+            }
+            live.snapshottedPortForwards = startedRules
+            live.portForwardRestoreError = failures.isEmpty ? nil : failures.joined(separator: "\n")
         }
     }
 
     /// Inserts an ephemeral Quick-Connect host into SwiftData and marks the session saved.
     @discardableResult
-    func saveEphemeralHost(for liveID: UUID, in modelContext: ModelContext) -> Bool {
+    func saveEphemeralHost(
+        for liveID: UUID,
+        customLabel: String? = nil,
+        in modelContext: ModelContext
+    ) -> Bool {
         guard let live = session(id: liveID), let host = live.ephemeralHost else { return false }
+        if let trimmedLabel = customLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedLabel.isEmpty {
+            host.label = trimmedLabel
+            host.touch()
+        }
         if host.modelContext == nil {
             modelContext.insert(host)
         }
@@ -739,6 +949,7 @@ final class SessionManager {
             modelContext.rollback()
             return false
         }
+        live.updateSavedTitle(host.label.isEmpty ? host.hostname : host.label)
         live.ephemeralHost = nil
         if let widgetDefaults {
             WidgetSyncCoordinator.recordHostConnected(hostID: host.id, defaults: widgetDefaults)
@@ -788,16 +999,22 @@ final class SessionManager {
     }
 
     /// Swaps the connection and bridge in place (same id); views keyed by the bridge follow.
-    /// The previous connection is closed.
+    /// Active port forwards on the previous connection are snapshotted, the old connection is closed
+    /// to release its local sockets, and both `autoStart` and previously active forwards are restored.
     func replace(_ id: UUID, session: any Session, bridge: SessionBridge,
                  algorithms: NegotiatedAlgorithms? = nil) {
         guard let live = self.session(id: id) else { return }
         let old = live.session
+        let priorSnapshot = live.snapshottedPortForwards
         live.replace(session: session, bridge: bridge, algorithms: algorithms)
         if algorithms == nil { loadAlgorithms(for: live, from: session) }
-        startAutoPortForwards(for: live, on: session)
+        startPortForwards(
+            for: live,
+            on: session,
+            previouslyActive: priorSnapshot,
+            closingOldSessionFirst: old
+        )
         onSessionsChanged?()
-        Task { await old.close() }
     }
 
     func close(_ id: UUID) {

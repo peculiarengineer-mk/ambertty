@@ -6,9 +6,10 @@ enum ScreenAwakePolicy: Sendable {
     static func shouldKeepAwake(
         isEnabled: Bool,
         isSceneActive: Bool,
-        isAppLocked: Bool
+        isAppLocked: Bool,
+        hasActiveWork: Bool = true
     ) -> Bool {
-        isEnabled && isSceneActive && !isAppLocked
+        isEnabled && isSceneActive && !isAppLocked && hasActiveWork
     }
 }
 
@@ -35,11 +36,17 @@ final class ScreenAwakeController {
         }
     }
 
-    func update(isEnabled: Bool, isSceneActive: Bool, isAppLocked: Bool) {
+    func update(
+        isEnabled: Bool,
+        isSceneActive: Bool,
+        isAppLocked: Bool,
+        hasActiveWork: Bool = true
+    ) {
         let active = ScreenAwakePolicy.shouldKeepAwake(
             isEnabled: isEnabled,
             isSceneActive: isSceneActive,
-            isAppLocked: isAppLocked
+            isAppLocked: isAppLocked,
+            hasActiveWork: hasActiveWork
         )
         UIApplication.shared.isIdleTimerDisabled = active
 
@@ -60,6 +67,6 @@ final class ScreenAwakeController {
     }
 
     func disable() {
-        update(isEnabled: false, isSceneActive: false, isAppLocked: false)
+        update(isEnabled: false, isSceneActive: false, isAppLocked: false, hasActiveWork: false)
     }
 }

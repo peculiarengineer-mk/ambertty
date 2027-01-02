@@ -142,18 +142,45 @@ struct FingerprintCard: View {
 
 /// Unified authentication prompt used by both inline/modal host connections and reconnect overlays.
 struct AuthPromptView: View {
+    private enum FocusedTarget: Hashable {
+        case username
+        case item(Int)
+    }
+
     let request: HostConnectionModel.InputRequest
     var subtitle: String? = nil
+    var authErrorMessage: String? = nil
+    var initialUsername: String? = nil
+    var onUsernameChanged: ((String) -> Void)? = nil
+    var availableKeys: [StoredKey] = []
+    var onSelectKey: ((StoredKey) -> Void)? = nil
     let onSubmit: ([String], Bool) -> Void
     let onCancel: () -> Void
 
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @State private var answers: [String]
+    @State private var editableUsername: String
     @State private var savePassphrase = false
     @State private var savePassword = false
-    @FocusState private var focusedIndex: Int?
+    @FocusState private var focusedTarget: FocusedTarget?
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
+
+    private var showsUsernameField: Bool {
+        onUsernameChanged != nil && request.purpose == .password
+    }
+
+    private var trimmedUsername: String {
+        editableUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var effectiveErrorMessage: String? {
+        let candidate = (authErrorMessage ?? request.errorMessage)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let candidate, !candidate.isEmpty else { return nil }
+        return candidate
+    }
 
     private var shouldSaveSecret: Bool {
         switch request.purpose {
@@ -164,7 +191,10 @@ struct AuthPromptView: View {
     }
 
     private var canSubmit: Bool {
-        request.purpose == .keyboardInteractive || !(answers.first ?? "").isEmpty
+        if showsUsernameField && trimmedUsername.isEmpty {
+            return false
+        }
+        return request.purpose == .keyboardInteractive || !(answers.first ?? "").isEmpty
     }
 
     private var iconName: String {
@@ -178,23 +208,37 @@ struct AuthPromptView: View {
     init(
         request: HostConnectionModel.InputRequest,
         subtitle: String? = nil,
+        authErrorMessage: String? = nil,
+        initialUsername: String? = nil,
+        onUsernameChanged: ((String) -> Void)? = nil,
+        availableKeys: [StoredKey] = [],
+        onSelectKey: ((StoredKey) -> Void)? = nil,
         onSubmit: @escaping ([String], Bool) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.request = request
         self.subtitle = subtitle
+        self.authErrorMessage = authErrorMessage
+        self.initialUsername = initialUsername
+        self.onUsernameChanged = onUsernameChanged
+        self.availableKeys = availableKeys
+        self.onSelectKey = onSelectKey
         self.onSubmit = onSubmit
         self.onCancel = onCancel
         let paddingCount = max(0, request.items.count - request.prefill.count)
         let paddedAnswers = Array(request.prefill.prefix(request.items.count))
             + Array(repeating: "", count: paddingCount)
         _answers = State(initialValue: paddedAnswers)
+        _editableUsername = State(initialValue: initialUsername ?? "")
     }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
                 headerSection
+                if let effectiveErrorMessage {
+                    errorBanner(message: effectiveErrorMessage)
+                }
                 fieldsSection
                 actionsSection
             }
@@ -205,7 +249,9 @@ struct AuthPromptView: View {
         .scrollDismissesKeyboard(.interactively)
         .onAppear {
             if !request.items.isEmpty {
-                focusedIndex = 0
+                focusedTarget = .item(0)
+            } else if showsUsernameField {
+                focusedTarget = .username
             }
         }
     }
@@ -214,7 +260,7 @@ struct AuthPromptView: View {
         VStack(spacing: 8) {
             Image(systemName: iconName)
                 .font(.system(size: 32, weight: .semibold))
-                .foregroundStyle(theme.accentColor)
+                .foregroundStyle(palette.proBrandAmber)
                 .padding(.bottom, 2)
                 .accessibilityHidden(true)
 
@@ -237,8 +283,38 @@ struct AuthPromptView: View {
         }
     }
 
+    private func errorBanner(message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(palette.critical)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(palette.critical)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            palette.badgeFill(for: palette.critical),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(palette.critical.opacity(0.45), lineWidth: 1)
+        )
+    }
+
     private var fieldsSection: some View {
         VStack(spacing: 12) {
+            if showsUsernameField {
+                usernameRow
+            }
+
             ForEach(request.items.indices, id: \.self) { index in
                 fieldRow(at: index)
             }
@@ -253,13 +329,46 @@ struct AuthPromptView: View {
         }
     }
 
+    private var usernameRow: some View {
+        let isFocused = focusedTarget == .username
+        let fieldFill = theme.isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.05)
+        let unfocusedBorder = theme.isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12)
+        let borderColor = isFocused ? palette.proBrandAmber.opacity(0.75) : unfocusedBorder
+
+        return HStack(spacing: 8) {
+            Text("User")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            TextField("Username", text: $editableUsername)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(.body, design: .monospaced))
+                .focused($focusedTarget, equals: .username)
+                .submitLabel(request.items.isEmpty ? .continue : .next)
+                .onSubmit {
+                    if !request.items.isEmpty {
+                        focusedTarget = .item(0)
+                    } else if canSubmit {
+                        submitForm()
+                    }
+                }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+        .background(fieldFill, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+    }
+
     private func fieldRow(at index: Int) -> some View {
         let item = request.items[index]
-        let isFocused = focusedIndex == index
+        let isFocused = focusedTarget == .item(index)
         let isLast = index == request.items.count - 1
         let fieldFill = theme.isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.05)
         let unfocusedBorder = theme.isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12)
-        let borderColor = isFocused ? theme.accentColor.opacity(0.75) : unfocusedBorder
+        let borderColor = isFocused ? palette.proBrandAmber.opacity(0.75) : unfocusedBorder
         let binding = Binding<String>(
             get: { index < answers.count ? answers[index] : "" },
             set: { newValue in
@@ -278,13 +387,13 @@ struct AuthPromptView: View {
                 SecureField(item.text, text: binding)
             }
         }
-        .focused($focusedIndex, equals: index)
+        .focused($focusedTarget, equals: .item(index))
         .submitLabel(isLast ? .continue : .next)
         .onSubmit {
             if index + 1 < request.items.count {
-                focusedIndex = index + 1
+                focusedTarget = .item(index + 1)
             } else if canSubmit {
-                onSubmit(answers, shouldSaveSecret)
+                submitForm()
             }
         }
         .padding(.horizontal, 12)
@@ -300,14 +409,53 @@ struct AuthPromptView: View {
         VStack(spacing: 10) {
             Button {
                 AppHaptics.impact(.light)
-                onSubmit(answers, shouldSaveSecret)
+                submitForm()
             } label: {
                 Text("Continue")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(canSubmit ? palette.proBrandAmberButtonInk : .secondary)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
+            .tint(palette.proBrandAmber)
             .controlSize(.large)
             .disabled(!canSubmit)
+
+            if request.purpose == .password, !availableKeys.isEmpty, let onSelectKey {
+                if availableKeys.count == 1, let onlyKey = availableKeys.first {
+                    Button {
+                        AppHaptics.impact(.light)
+                        if showsUsernameField && !trimmedUsername.isEmpty {
+                            onUsernameChanged?(trimmedUsername)
+                        }
+                        onSelectKey(onlyKey)
+                    } label: {
+                        Label("Use SSH Key \"\(onlyKey.name)\"", systemImage: "key.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                } else {
+                    Menu {
+                        ForEach(availableKeys) { key in
+                            Button {
+                                AppHaptics.impact(.light)
+                                if showsUsernameField && !trimmedUsername.isEmpty {
+                                    onUsernameChanged?(trimmedUsername)
+                                }
+                                onSelectKey(key)
+                            } label: {
+                                Label("Use \"\(key.name)\"", systemImage: "key.fill")
+                            }
+                        }
+                    } label: {
+                        Label("Use SSH Key…", systemImage: "key.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
+            }
 
             Button(role: .cancel) {
                 AppHaptics.impact(.light)
@@ -319,6 +467,13 @@ struct AuthPromptView: View {
             .buttonStyle(.bordered)
             .controlSize(.large)
         }
+    }
+
+    private func submitForm() {
+        if showsUsernameField && !trimmedUsername.isEmpty {
+            onUsernameChanged?(trimmedUsername)
+        }
+        onSubmit(answers, shouldSaveSecret)
     }
 }
 

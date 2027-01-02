@@ -45,6 +45,19 @@ struct ArtifactNewDocOption: Identifiable, Sendable, Equatable, Hashable {
     let filename: String
     let title: String
     let symbolName: String
+    let existsInWorkspace: Bool
+
+    init(
+        filename: String,
+        title: String,
+        symbolName: String,
+        existsInWorkspace: Bool = false
+    ) {
+        self.filename = filename
+        self.title = title
+        self.symbolName = symbolName
+        self.existsInWorkspace = existsInWorkspace
+    }
 }
 
 /// A discovered Markdown plan, external agent artifact, or documentation file.
@@ -183,8 +196,24 @@ struct DetectedDevServer: Identifiable, Sendable, Equatable, Hashable {
         self.port = port
         self.processName = processName
         self.address = address
-        self.urlString = urlString ?? "http://127.0.0.1:\(port)"
+        self.urlString = urlString ?? "http://127.0.0.1:\(String(port))"
         self.isLikelyDevServer = isLikelyDevServer
+    }
+}
+
+/// Lightweight pre-flight status for the `"Create PR…"` workflow (`gh` presence/auth, branch, uncommitted count).
+struct ArtifactPRPreflightStatus: Sendable, Equatable {
+    let isGhInstalled: Bool
+    let isGhAuthenticated: Bool
+    let branchName: String
+    let uncommittedFileCount: Int
+
+    var canCreatePRDirectly: Bool {
+        isGhInstalled && isGhAuthenticated
+    }
+
+    var needsAgentFallback: Bool {
+        !isGhInstalled || !isGhAuthenticated
     }
 }
 
@@ -274,6 +303,12 @@ enum AgentArtifactsHelper {
         "DerivedData",
         "Caches",
     ]
+
+    /// Byte cap (`131_072` = 128 KB) applied to one-shot `head -c` file previews in Plans and Files.
+    static let maxPreviewBytes: Int = 131_072
+
+    /// Non-zero exit code returned by `createFileIfMissingBase64Command` when the target path already exists on disk.
+    static let fileAlreadyExistsExitCode: Int32 = 42
 
     /// Dev server ports prioritized in Preview (extends `ListeningPortsHelper.commonDevPorts` with Vite preview 4173).
     static let extraDevPorts: Set<Int> = [4173, 3000, 5173, 8080, 8000]
@@ -705,27 +740,117 @@ enum AgentArtifactsHelper {
         return "AGENTS.md"
     }
 
-    /// Ordered options for the `+ New Plan / Doc` menu, surfacing the active agent's native rules file first after `PLAN.md`.
-    static func newDocumentOptions(for agentSlug: String?) -> [ArtifactNewDocOption] {
-        let planOption = ArtifactNewDocOption(
+    /// Finds an already-discovered workspace plan matching `relativePath` (case-insensitive) so `+ New Plan / Doc`
+    /// opens the existing file instead of clobbering it.
+    static func existingWorkspacePlan(
+        forRelativePath relativePath: String,
+        in plans: [ArtifactPlanDocument]
+    ) -> ArtifactPlanDocument? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var normalized = trimmed
+        while normalized.hasPrefix("./") {
+            normalized.removeFirst(2)
+        }
+        return plans.first { plan in
+            plan.source == .workspace
+                && plan.relativePath.caseInsensitiveCompare(normalized) == .orderedSame
+        }
+    }
+
+    /// Normalizes and validates a user-entered relative Markdown path for `"Custom Markdown File…"`
+    /// (e.g. `docs/architecture` -> `docs/architecture.md`), rejecting traversal, excluded segments, and unsafe chars.
+    static func normalizeNewMarkdownPath(_ rawInput: String) -> String? {
+        var trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasPrefix("./") {
+            trimmed.removeFirst(2)
+        }
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("~"),
+              !trimmed.hasPrefix("$")
+        else {
+            return nil
+        }
+
+        let fileName = (trimmed as NSString).lastPathComponent
+        guard !fileName.isEmpty else { return nil }
+        let lowerName = fileName.lowercased()
+        if !lowerName.hasSuffix(".md")
+            && !lowerName.hasSuffix(".markdown")
+            && !isAgentRulesFileName(fileName)
+        {
+            trimmed += ".md"
+        }
+
+        guard isSafeWriteRelativePath(trimmed),
+              !containsExcludedSegment(trimmed)
+        else {
+            return nil
+        }
+
+        let components = trimmed.split(separator: "/")
+        for (idx, component) in components.enumerated() {
+            if component.hasPrefix(".") {
+                let isAllowedLeafRules = (idx == components.count - 1) && isAgentRulesFileName(String(component))
+                if !isAllowedLeafRules {
+                    return nil
+                }
+            }
+        }
+        return trimmed
+    }
+
+    /// Returns `true` when `content` (or `reportedSizeBytes`) hit or exceeded the 128 KB (`131_072`-byte) preview cap,
+    /// indicating the preview was truncated and editing must be disabled to prevent file corruption.
+    static func isPreviewTruncated(
+        content: String?,
+        reportedSizeBytes: Int = 0,
+        maxBytes: Int = maxPreviewBytes
+    ) -> Bool {
+        if reportedSizeBytes > maxBytes {
+            return true
+        }
+        guard let content else { return false }
+        return content.utf8.count >= maxBytes
+    }
+
+    /// Ordered options for the `+ New Plan / Doc` menu, surfacing the active agent's native rules file first after `PLAN.md`
+    /// and labeling existing files `"Open …"` vs `"Create …"` based on `existingPlans`.
+    static func newDocumentOptions(
+        for agentSlug: String?,
+        existingPlans: [ArtifactPlanDocument] = []
+    ) -> [ArtifactNewDocOption] {
+        func makeOption(filename: String, baseLabel: String, symbol: String) -> ArtifactNewDocOption {
+            let exists = existingWorkspacePlan(forRelativePath: filename, in: existingPlans) != nil
+            let actionVerb = exists ? "Open" : "Create"
+            return ArtifactNewDocOption(
+                filename: filename,
+                title: "\(actionVerb) \(baseLabel) (\(filename))",
+                symbolName: symbol,
+                existsInWorkspace: exists
+            )
+        }
+
+        let planOption = makeOption(
             filename: "PLAN.md",
-            title: "New Plan (PLAN.md)",
-            symbolName: "doc.richtext"
+            baseLabel: "Plan",
+            symbol: "doc.richtext"
         )
-        let agentsOption = ArtifactNewDocOption(
+        let agentsOption = makeOption(
             filename: "AGENTS.md",
-            title: "Agent Rules (AGENTS.md)",
-            symbolName: "doc.badge.gearshape"
+            baseLabel: "Agent Rules",
+            symbol: "doc.badge.gearshape"
         )
-        let geminiOption = ArtifactNewDocOption(
+        let geminiOption = makeOption(
             filename: "GEMINI.md",
-            title: "Antigravity Rules (GEMINI.md)",
-            symbolName: "sparkles"
+            baseLabel: "Antigravity Rules",
+            symbol: "sparkles"
         )
-        let claudeOption = ArtifactNewDocOption(
+        let claudeOption = makeOption(
             filename: "CLAUDE.md",
-            title: "Claude Rules (CLAUDE.md)",
-            symbolName: "terminal"
+            baseLabel: "Claude Rules",
+            symbol: "terminal"
         )
 
         let normalized = (agentSlug ?? "")
@@ -1023,6 +1148,8 @@ enum AgentArtifactsHelper {
     }
 
     /// Builds a POSIX-safe command to stage ONLY the selected relative `paths` and commit (or `git add -A` when `stageAll` is true).
+    /// When `stageAll == false`, passes `-- <quotedPaths>` to `git commit` as well so pre-staged unchecked files
+    /// in the Git index are never swept into a partial commit.
     static func commitSelectedCommand(
         workingDirectory: String,
         paths: [String],
@@ -1046,26 +1173,28 @@ enum AgentArtifactsHelper {
         let quotedPaths = paths.map { TMuxSessionHelper.shellQuote($0) }.joined(separator: " ")
         let quotedMessage = TMuxSessionHelper.shellQuote(trimmedMessage)
         let pushSuffix = push ? " && git push" : ""
-        return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && git add -- \(quotedPaths) && git commit -m \(quotedMessage)\(pushSuffix)"
+        return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && git add -- \(quotedPaths) && git commit -m \(quotedMessage) -- \(quotedPaths)\(pushSuffix)"
     }
 
-    /// Builds a POSIX-safe command to discard a single file's changes (`rm -f --` for untracked, `git checkout --` for tracked).
+    /// Builds a POSIX-safe command to discard a single file's changes (delegating to `GitDiffHelper.discardFileCommand`
+    /// so staged modifications, staged new files, and untracked files/directories are all discarded cleanly).
     static func discardFileCommand(workingDirectory: String, path: String, isUntracked: Bool) -> String? {
         guard GitDiffHelper.isSafeRelativePath(path) else { return nil }
-        let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
-        let quotedPath = TMuxSessionHelper.shellQuote(path)
-        let action = isUntracked
-            ? "rm -f -- \(quotedPath)"
-            : "git checkout -- \(quotedPath)"
-        return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && \(action)"
+        return GitDiffHelper.discardFileCommand(
+            in: workingDirectory,
+            path: path,
+            isUntracked: isUntracked
+        )
     }
 
-    /// Builds a POSIX-safe `gh pr create` command for creating a GitHub pull request from `workingDirectory`.
+    /// Builds a POSIX-safe `gh pr create` command (optionally preceded by `git push -u origin HEAD`)
+    /// for creating a GitHub pull request from `workingDirectory`.
     static func createPRCommand(
         workingDirectory: String,
         title: String,
         body: String,
-        isDraft: Bool
+        isDraft: Bool,
+        pushBranchFirst: Bool = false
     ) -> String? {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty else { return nil }
@@ -1073,7 +1202,86 @@ enum AgentArtifactsHelper {
         let quotedTitle = TMuxSessionHelper.shellQuote(trimmedTitle)
         let quotedBody = TMuxSessionHelper.shellQuote(body)
         let draftFlag = isDraft ? " --draft" : ""
-        return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && gh pr create --title \(quotedTitle) --body \(quotedBody)\(draftFlag)"
+        let pushPrefix = pushBranchFirst ? "git push -u origin HEAD && " : ""
+        return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && \(pushPrefix)gh pr create --title \(quotedTitle) --body \(quotedBody)\(draftFlag)"
+    }
+
+    /// Builds a lightweight one-shot probe checking `command -v gh`, `gh auth status`, current branch name,
+    /// and uncommitted file count in `workingDirectory`.
+    static func prPreflightCommand(in workingDirectory: String) -> String {
+        let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
+        return [
+            "export PATH=\"\(standardPATH):$PATH\"",
+            "cd -- \(dirExpr) 2>/dev/null || true",
+            "_branch=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || printf 'HEAD')",
+            "_dirty=$(git status --porcelain=v1 2>/dev/null | wc -l | tr -d ' ')",
+            "if command -v gh >/dev/null 2>&1; then _gh=1; if gh auth status >/dev/null 2>&1; then _auth=1; else _auth=0; fi; else _gh=0; _auth=0; fi",
+            "printf 'AMBER_PR_GH:%s\\nAMBER_PR_AUTH:%s\\nAMBER_PR_BRANCH:%s\\nAMBER_PR_DIRTY:%s\\n' \"$_gh\" \"$_auth\" \"$_branch\" \"${_dirty:-0}\"",
+        ].joined(separator: "; ")
+    }
+
+    /// Parses output from `prPreflightCommand(in:)` into an `ArtifactPRPreflightStatus`.
+    static func parsePRPreflight(from output: String) -> ArtifactPRPreflightStatus {
+        var isGhInstalled = false
+        var isGhAuthenticated = false
+        var branchName = "HEAD"
+        var uncommittedCount = 0
+
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("AMBER_PR_GH:") {
+                let value = String(trimmed.dropFirst("AMBER_PR_GH:".count)).trimmingCharacters(in: .whitespaces)
+                isGhInstalled = (value == "1")
+            } else if trimmed.hasPrefix("AMBER_PR_AUTH:") {
+                let value = String(trimmed.dropFirst("AMBER_PR_AUTH:".count)).trimmingCharacters(in: .whitespaces)
+                isGhAuthenticated = (value == "1")
+            } else if trimmed.hasPrefix("AMBER_PR_BRANCH:") {
+                let value = String(trimmed.dropFirst("AMBER_PR_BRANCH:".count)).trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty {
+                    branchName = value
+                }
+            } else if trimmed.hasPrefix("AMBER_PR_DIRTY:") {
+                let value = String(trimmed.dropFirst("AMBER_PR_DIRTY:".count)).trimmingCharacters(in: .whitespaces)
+                uncommittedCount = max(0, Int(value) ?? 0)
+            }
+        }
+
+        return ArtifactPRPreflightStatus(
+            isGhInstalled: isGhInstalled,
+            isGhAuthenticated: isGhAuthenticated,
+            branchName: branchName,
+            uncommittedFileCount: uncommittedCount
+        )
+    }
+
+    /// Formats a clean prompt asking the active AI agent to push the current branch and create a pull request
+    /// when `gh` is missing or unauthenticated on the remote host.
+    static func formatCreatePRFallbackPrompt(
+        branch: String,
+        title: String,
+        body: String,
+        isDraft: Bool,
+        uncommittedFileCount: Int = 0
+    ) -> String {
+        let resolvedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branchClause = resolvedBranch.isEmpty ? "the current branch" : "branch `\(resolvedBranch)`"
+        let prKind = isDraft ? "a draft pull request" : "a pull request"
+
+        var lines: [String] = [
+            "Please push \(branchClause) to `origin` and open \(prKind)."
+        ]
+        if uncommittedFileCount > 0 {
+            lines.append("Note: there \(uncommittedFileCount == 1 ? "is 1 uncommitted file" : "are \(uncommittedFileCount) uncommitted files") in the working tree—review whether they should be committed first.")
+        }
+        if !trimmedTitle.isEmpty {
+            lines.append("PR Title: \(trimmedTitle)")
+        }
+        if !trimmedBody.isEmpty {
+            lines.append("PR Description:\n\(trimmedBody)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Extracts the first GitHub pull request URL (`https://github.com/<owner>/<repo>/pull/<number>`) from command output.
@@ -1389,6 +1597,57 @@ enum AgentArtifactsHelper {
         return 14
     }
 
+    /// Builds a POSIX-safe SSH command to create a new workspace-relative file ONLY if it does not already exist on disk
+    /// (exiting with `fileAlreadyExistsExitCode` = `42` if `[ -e <quotedPath> ]` is true so existing files are never clobbered).
+    static func createFileIfMissingBase64Command(
+        workingDirectory: String,
+        relativePath: String,
+        content: String
+    ) -> String? {
+        guard let normalized = normalizeNewMarkdownPath(relativePath) else { return nil }
+        let encoded = Data(content.utf8).base64EncodedString()
+        let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
+        let quotedPath = TMuxSessionHelper.shellQuote(normalized)
+        let parentDir = (normalized as NSString).deletingLastPathComponent
+        let mkdirClause: String
+        if !parentDir.isEmpty && parentDir != "." {
+            let quotedParent = TMuxSessionHelper.shellQuote(parentDir)
+            mkdirClause = "mkdir -p -- \(quotedParent) && "
+        } else {
+            mkdirClause = ""
+        }
+        return "export PATH=\"\(standardPATH):$PATH\"; cd -- \(dirExpr) && if [ -e \(quotedPath) ]; then exit \(fileAlreadyExistsExitCode); fi && \(mkdirClause)printf %s '\(encoded)' | (base64 -d 2>/dev/null || base64 -D) > \(quotedPath)"
+    }
+
+    /// Filters discovered plan documents by case-insensitive substring match against filename, relative path, or subtitle.
+    static func filterPlans(
+        _ plans: [ArtifactPlanDocument],
+        query: String
+    ) -> [ArtifactPlanDocument] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return plans }
+        return plans.filter { plan in
+            plan.fileName.lowercased().contains(needle)
+                || plan.relativePath.lowercased().contains(needle)
+                || plan.displaySubtitle.lowercased().contains(needle)
+        }
+    }
+
+    /// Filters discovered modified files by case-insensitive substring match against filename, relative path, subtitle, or git badge.
+    static func filterFiles(
+        _ files: [ArtifactModifiedFile],
+        query: String
+    ) -> [ArtifactModifiedFile] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return files }
+        return files.filter { file in
+            file.fileName.lowercased().contains(needle)
+                || file.relativePath.lowercased().contains(needle)
+                || file.displaySubtitle.lowercased().contains(needle)
+                || (file.gitStatusBadge?.lowercased().contains(needle) == true)
+        }
+    }
+
     /// Builds a POSIX-safe SSH command to write UTF-8 `content` to a workspace-relative path
     /// or validated external artifact path (`~/.gemini/.../brain/...` or `~/.claude/plans/...`) via base64 decoding.
     ///
@@ -1522,31 +1781,33 @@ enum AgentArtifactsHelper {
 
     // MARK: - Recently Modified Files
 
-    /// Builds a POSIX-safe command combining `git status --porcelain`, recent non-hidden workspace files
-    /// (pruning macOS home folders and capping depth on `~`), and recent Antigravity brain image artifacts.
+    /// Builds a POSIX-safe command combining `git status --porcelain`, git-modified / recent `HEAD` files,
+    /// mtime-sorted non-hidden workspace files (ranked *before* capping at `limit`, default 80), and recent Antigravity brain image artifacts.
     ///
     /// When `includeAllProjects == false` and `workingDirectory` is a concrete project directory (not `~`/`$HOME`),
     /// brain image discovery is scoped strictly to conversations linked to `workingDirectory`.
     static func listRecentFilesCommand(
         in workingDirectory: String,
-        limit: Int = 30,
+        limit: Int = 80,
         preferredBrainConversationIDs: [String] = [],
         includeAllProjects: Bool = false
     ) -> String {
         let dirExpr = TMuxSessionHelper.shellPathExpression(for: workingDirectory)
-        let cappedLimit = max(1, min(limit, 100))
+        let cappedLimit = max(1, min(limit, 120))
         let isHomeDir = isHomeDirectoryPath(workingDirectory)
         let maxDepth = isHomeDir ? 2 : 4
 
         let gitSection = "printf '\(filesStatusBegin)\\n'; git -c core.quotepath=false status --porcelain=v1 2>/dev/null || true; printf '\(filesStatusEnd)\\n'"
         let basePrunes = [
-            "node_modules", ".git", ".build", "Pods", "dist", "target", "__pycache__", "venv",
+            "node_modules", ".git", ".build", "Pods", ".next", "dist", "target", "__pycache__", "venv",
         ] + macOSHomePruneNames
         let pruneClauses = ["-name '.*' ! -name '.'"] + basePrunes.map { "-name \($0)" }
         let pruneExpr = "\\( \(pruneClauses.joined(separator: " -o ")) \\) -prune"
-        let findExpr = "find . -maxdepth \(maxDepth) \(pruneExpr) -o -type f ! -name '.*' -print 2>/dev/null | head -n \(cappedLimit * 2)"
-        let statLoop = "while IFS= read -r f; do [ -n \"$f\" ] || continue; _meta=$(stat -f '%m|%z' \"$f\" 2>/dev/null || stat -c '%Y|%s' \"$f\" 2>/dev/null || printf '0|0'); printf '%s|%s\\n' \"$_meta\" \"$f\"; done"
-        let findSection = "printf '\(filesFindBegin)\\n'; \(findExpr) | \(statLoop); printf '\(filesFindEnd)\\n'"
+        let statFnDef = "if stat -c '%Y|%s|%n' . >/dev/null 2>&1; then _st() { xargs -0 stat -c '%Y|%s|%n' 2>/dev/null; }; else _st() { xargs -0 stat -f '%m|%z|%N' 2>/dev/null; }; fi"
+        let gitRecentStream = "{ git -c core.quotepath=false diff --name-only HEAD 2>/dev/null; git -c core.quotepath=false ls-files --others --exclude-standard 2>/dev/null; git -c core.quotepath=false log -n 5 --name-only --pretty=format: 2>/dev/null; } | awk 'NF && !seen[$0]++' | head -n 60 | while IFS= read -r f; do [ -f \"$f\" ] && printf '%s\\0' \"$f\"; done | _st"
+        let findMtimeStream = "find . -maxdepth \(maxDepth) \(pruneExpr) -o -type f ! -name '.*' -print 2>/dev/null | head -n 4000 | tr '\\n' '\\0' | _st | sort -t'|' -k1,1nr"
+        let dedupAndCap = "awk -F'|' 'NF>=3 { p=substr($0, length($1)+length($2)+3); sub(/^\\.\\//, \"\", p); if (!seen[p]++) print $1 \"|\" $2 \"|\" p }' | head -n \(cappedLimit)"
+        let findSection = "printf '\(filesFindBegin)\\n'; \(statFnDef); { \(gitRecentStream); \(findMtimeStream); } | \(dedupAndCap); printf '\(filesFindEnd)\\n'"
         let workspaceSection = "( cd -- \(dirExpr) 2>/dev/null || exit 0; \(gitSection); \(findSection); )"
 
         let sanitizedPreferred = sanitizePreferredBrainConversationIDs(preferredBrainConversationIDs)
@@ -1578,7 +1839,7 @@ enum AgentArtifactsHelper {
     /// Parses combined git-status + recent-find + Antigravity brain image output into deduplicated `ArtifactModifiedFile` entries.
     static func parseRecentFiles(
         from output: String,
-        limit: Int = 30,
+        limit: Int = 80,
         preferredBrainConversationIDs: Set<String> = []
     ) -> [ArtifactModifiedFile] {
         let normalizedPreferred = Set(
@@ -1644,8 +1905,10 @@ enum AgentArtifactsHelper {
         }
 
         var byPath: [String: ArtifactModifiedFile] = [:]
+        var discoveryRank: [String: Int] = [:]
+        var nextRank = 0
 
-        // First populate from find output so we have size & mtime.
+        // First populate from find output so we have size, mtime, and HEAD/mtime rank.
         for rawLine in findLines {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
@@ -1653,6 +1916,10 @@ enum AgentArtifactsHelper {
             guard let normalized = normalizeRelativePath(rawPath) else { continue }
             guard !containsExcludedSegment(normalized), !hasHiddenComponent(normalized) else { continue }
             let fileName = (normalized as NSString).lastPathComponent
+            if discoveryRank[normalized] == nil {
+                discoveryRank[normalized] = nextRank
+                nextRank += 1
+            }
             byPath[normalized] = ArtifactModifiedFile(
                 relativePath: normalized,
                 fileName: fileName,
@@ -1718,6 +1985,12 @@ enum AgentArtifactsHelper {
             if lhs.modifiedEpoch != rhs.modifiedEpoch {
                 return lhs.modifiedEpoch > rhs.modifiedEpoch
             }
+            if let lhsRank = discoveryRank[lhs.relativePath],
+               let rhsRank = discoveryRank[rhs.relativePath],
+               lhsRank != rhsRank
+            {
+                return lhsRank < rhsRank
+            }
             return lhs.relativePath.localizedCaseInsensitiveCompare(rhs.relativePath) == .orderedAscending
         }
 
@@ -1725,6 +1998,28 @@ enum AgentArtifactsHelper {
     }
 
     // MARK: - Dev Server Preview
+
+    /// Formats a `:port` badge label without locale thousands grouping (never `:5,000` or `:49,174`).
+    static func formatPortBadge(_ port: Int) -> String {
+        ":\(String(port))"
+    }
+
+    /// Finds an existing active local SSH tunnel forwarding a loopback remote host on `remotePort`
+    /// so repeated `"Open Preview"` taps reuse the existing tunnel instead of creating duplicates.
+    static func matchingActiveLocalForward(
+        forRemotePort remotePort: UInt16,
+        in activeForwards: [ActivePortForward]
+    ) -> ActivePortForward? {
+        activeForwards.first { forward in
+            let normalizedHost = forward.rule.remoteHost
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let isLoopback = normalizedHost == "127.0.0.1"
+                || normalizedHost == "localhost"
+                || normalizedHost == "::1"
+            return forward.rule.remotePort == remotePort && isLoopback
+        }
+    }
 
     /// Builds a portable command (`ss` / `lsof` / `netstat`) to detect listening TCP ports on the remote host.
     static func listListeningPortsCommand() -> String {
@@ -1738,7 +2033,17 @@ enum AgentArtifactsHelper {
 
         for item in listening {
             let port = Int(item.port)
-            let isLikelyDev = item.isLikelyDevServer || extraDevPorts.contains(port)
+            let isLikelyDev: Bool
+            if item.port >= ListeningPortsHelper.ephemeralPortStart
+                || ListeningPortsHelper.isDeniedDaemonProcess(item.processName)
+            {
+                isLikelyDev = false
+            } else if ListeningPortsHelper.isElectronOrIDEHelperProcess(item.processName) {
+                isLikelyDev = item.isLikelyDevServer
+            } else {
+                isLikelyDev = item.isLikelyDevServer || extraDevPorts.contains(port)
+            }
+
             let processName: String
             if let raw = item.processName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
                 processName = raw
@@ -1749,7 +2054,7 @@ enum AgentArtifactsHelper {
             byPort[port] = DetectedDevServer(
                 port: port,
                 processName: processName,
-                urlString: "http://127.0.0.1:\(port)",
+                urlString: "http://127.0.0.1:\(String(port))",
                 address: item.address,
                 isLikelyDevServer: isLikelyDev
             )
@@ -1761,6 +2066,18 @@ enum AgentArtifactsHelper {
             }
             return lhs.port < rhs.port
         }
+    }
+
+    /// Splits parsed listening sockets into primary web dev servers (`isLikelyDevServer == true`)
+    /// and non-dev background/system listening ports (`isLikelyDevServer == false`).
+    static func partitionDevServers(
+        from output: String
+    ) -> (devServers: [DetectedDevServer], otherPorts: [DetectedDevServer]) {
+        let all = parseDevServers(from: output)
+        return (
+            devServers: all.filter(\.isLikelyDevServer),
+            otherPorts: all.filter { !$0.isLikelyDevServer }
+        )
     }
 
     // MARK: - Private Helpers
@@ -2004,6 +2321,8 @@ final class AgentArtifactsModel {
     var isCreatingPR = false
     var createPRError: String?
     var createdPRURL: String?
+    var prPreflight: ArtifactPRPreflightStatus?
+    var isCheckingPRPreflight = false
 
     // Plans state
     var plans: [ArtifactPlanDocument] = []
@@ -2011,11 +2330,13 @@ final class AgentArtifactsModel {
     var plansError: String?
     var selectedPlan: ArtifactPlanDocument?
     var selectedPlanContent: String?
+    var isSelectedPlanTruncated = false
     var isLoadingPlanContent = false
     var planContentError: String?
     var isSavingPlan = false
     var savePlanError: String?
     var isCreatingRulesFile = false
+    var openedExistingPlanNotice: String?
 
     // Files state
     var files: [ArtifactModifiedFile] = []
@@ -2023,6 +2344,7 @@ final class AgentArtifactsModel {
     var filesError: String?
     var selectedFile: ArtifactModifiedFile?
     var selectedFileContent: String?
+    var isSelectedFileTruncated = false
     var selectedFileImageData: Data?
     var selectedFileImage: UIImage?
     var isLoadingFileContent = false
@@ -2030,6 +2352,7 @@ final class AgentArtifactsModel {
 
     // Preview state
     var devServers: [DetectedDevServer] = []
+    var otherListeningPorts: [DetectedDevServer] = []
     var isLoadingPreview = false
     var previewError: String?
 
@@ -2099,8 +2422,16 @@ final class AgentArtifactsModel {
         case .files:
             files.count
         case .preview:
-            devServers.count
+            devServers.filter(\.isLikelyDevServer).count
         }
+    }
+
+    /// Populates `devServers` strictly with `isLikelyDevServer == true` and moves all other listening
+    /// ports into `otherListeningPorts` so background daemons never pollute primary Preview cards or badge counts.
+    func applyListeningPortsOutput(_ output: String) {
+        let partitioned = AgentArtifactsHelper.partitionDevServers(from: output)
+        devServers = partitioned.devServers
+        otherListeningPorts = partitioned.otherPorts
     }
 
     /// Loads all four artifact categories concurrently over SSH exec.
@@ -2242,7 +2573,7 @@ final class AgentArtifactsModel {
         do {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(10))
             guard expectedGen == loadGeneration else { return }
-            devServers = AgentArtifactsHelper.parseDevServers(from: result.stdout)
+            applyListeningPortsOutput(result.stdout)
         } catch {
             guard expectedGen == loadGeneration else { return }
             previewError = error.localizedDescription
@@ -2252,6 +2583,7 @@ final class AgentArtifactsModel {
     func openPlan(_ plan: ArtifactPlanDocument, using target: AgentHostTarget) async {
         selectedPlan = plan
         selectedPlanContent = nil
+        isSelectedPlanTruncated = plan.sizeBytes > AgentArtifactsHelper.maxPreviewBytes
         planContentError = nil
         savePlanError = nil
         isLoadingPlanContent = true
@@ -2273,6 +2605,10 @@ final class AgentArtifactsModel {
                 planContentError = errOutput.isEmpty ? "Could not read file (exit \(result.exitCode))." : errOutput
                 return
             }
+            isSelectedPlanTruncated = AgentArtifactsHelper.isPreviewTruncated(
+                content: result.stdout,
+                reportedSizeBytes: plan.sizeBytes
+            )
             selectedPlanContent = result.stdout
         } catch {
             guard selectedPlan?.id == plan.id else { return }
@@ -2281,11 +2617,19 @@ final class AgentArtifactsModel {
     }
 
     /// Saves updated UTF-8 `content` for a plan, external artifact, or workspace rules file over SSH.
+    /// Refuses to overwrite when the document was truncated at the 128 KB preview cap.
     func savePlan(
         _ document: ArtifactPlanDocument,
         content: String,
         using target: AgentHostTarget
     ) async -> Bool {
+        if (selectedPlan?.id == document.id && isSelectedPlanTruncated)
+            || document.sizeBytes > AgentArtifactsHelper.maxPreviewBytes
+        {
+            savePlanError = "Editing is disabled for files truncated at 128 KB to prevent data loss."
+            return false
+        }
+
         guard let command = AgentArtifactsHelper.writeFileBase64Command(
             workingDirectory: workingDirectory,
             relativePath: document.accessPath,
@@ -2312,6 +2656,7 @@ final class AgentArtifactsModel {
 
             if selectedPlan?.id == document.id {
                 selectedPlanContent = content
+                isSelectedPlanTruncated = false
             }
             await loadPlans(using: target)
             return true
@@ -2321,17 +2666,30 @@ final class AgentArtifactsModel {
         }
     }
 
-    /// Creates a starter plan or agent rules document in `workingDirectory` over SSH and selects it.
-    /// When `filename` is omitted, chooses the active agent's native rules file (`GEMINI.md` for Antigravity,
-    /// `CLAUDE.md` for Claude, `AGENTS.md` for Codex/OpenCode/default).
+    /// Creates a starter plan, custom Markdown file, or agent rules document in `workingDirectory` over SSH
+    /// ONLY if it does not already exist; when the file already exists (in `plans` or on disk via exit `42`),
+    /// opens the existing file safely without clobbering it and sets `openedExistingPlanNotice`.
     func createDefaultRulesFile(
         filename: String? = nil,
         using target: AgentHostTarget
     ) async -> ArtifactPlanDocument? {
-        let resolvedFilename = filename ?? AgentArtifactsHelper.defaultRulesFileName(for: agentSlug)
-        let starterContent = AgentArtifactsHelper.starterContent(for: resolvedFilename)
+        let rawFilename = filename ?? AgentArtifactsHelper.defaultRulesFileName(for: agentSlug)
+        guard let resolvedFilename = AgentArtifactsHelper.normalizeNewMarkdownPath(rawFilename) else {
+            savePlanError = "Invalid document filename."
+            return nil
+        }
 
-        guard let command = AgentArtifactsHelper.writeFileBase64Command(
+        openedExistingPlanNotice = nil
+        savePlanError = nil
+
+        if let existing = AgentArtifactsHelper.existingWorkspacePlan(forRelativePath: resolvedFilename, in: plans) {
+            openedExistingPlanNotice = "Opened existing \(existing.relativePath)"
+            await openPlan(existing, using: target)
+            return selectedPlan ?? existing
+        }
+
+        let starterContent = AgentArtifactsHelper.starterContent(for: resolvedFilename)
+        guard let command = AgentArtifactsHelper.createFileIfMissingBase64Command(
             workingDirectory: workingDirectory,
             relativePath: resolvedFilename,
             content: starterContent
@@ -2341,11 +2699,32 @@ final class AgentArtifactsModel {
         }
 
         isCreatingRulesFile = true
-        savePlanError = nil
         defer { isCreatingRulesFile = false }
 
         do {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(15))
+            if result.exitCode == AgentArtifactsHelper.fileAlreadyExistsExitCode {
+                await loadPlans(using: target)
+                let existingDoc = AgentArtifactsHelper.existingWorkspacePlan(
+                    forRelativePath: resolvedFilename,
+                    in: plans
+                ) ?? ArtifactPlanDocument(
+                    relativePath: resolvedFilename,
+                    fileName: (resolvedFilename as NSString).lastPathComponent,
+                    priorityRank: AgentArtifactsHelper.planPriorityRank(
+                        relativePath: resolvedFilename,
+                        fileName: (resolvedFilename as NSString).lastPathComponent,
+                        source: .workspace,
+                        agentSlug: agentSlug
+                    ),
+                    modifiedEpoch: 0,
+                    sizeBytes: 0
+                )
+                openedExistingPlanNotice = "Opened existing \(existingDoc.relativePath)"
+                await openPlan(existingDoc, using: target)
+                return selectedPlan ?? existingDoc
+            }
+
             if result.exitCode != 0 {
                 let errOutput = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 let stdOutput = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2356,21 +2735,24 @@ final class AgentArtifactsModel {
             }
 
             await loadPlans(using: target)
-            let createdDoc = plans.first(where: { $0.relativePath == resolvedFilename })
-                ?? ArtifactPlanDocument(
+            let createdDoc = AgentArtifactsHelper.existingWorkspacePlan(
+                forRelativePath: resolvedFilename,
+                in: plans
+            ) ?? ArtifactPlanDocument(
+                relativePath: resolvedFilename,
+                fileName: (resolvedFilename as NSString).lastPathComponent,
+                priorityRank: AgentArtifactsHelper.planPriorityRank(
                     relativePath: resolvedFilename,
                     fileName: (resolvedFilename as NSString).lastPathComponent,
-                    priorityRank: AgentArtifactsHelper.planPriorityRank(
-                        relativePath: resolvedFilename,
-                        fileName: resolvedFilename,
-                        source: .workspace,
-                        agentSlug: agentSlug
-                    ),
-                    modifiedEpoch: Int(Date().timeIntervalSince1970),
-                    sizeBytes: starterContent.utf8.count
-                )
+                    source: .workspace,
+                    agentSlug: agentSlug
+                ),
+                modifiedEpoch: Int(Date().timeIntervalSince1970),
+                sizeBytes: starterContent.utf8.count
+            )
             selectedPlan = createdDoc
             selectedPlanContent = starterContent
+            isSelectedPlanTruncated = false
             planContentError = nil
             return createdDoc
         } catch {
@@ -2381,12 +2763,14 @@ final class AgentArtifactsModel {
 
     func openFile(_ file: ArtifactModifiedFile, using target: AgentHostTarget) async {
         if file.isImage {
+            isSelectedFileTruncated = false
             _ = await loadImage(for: file, using: target)
             return
         }
 
         selectedFile = file
         selectedFileContent = nil
+        isSelectedFileTruncated = file.sizeBytes > AgentArtifactsHelper.maxPreviewBytes
         selectedFileImageData = nil
         selectedFileImage = nil
         fileContentError = nil
@@ -2409,6 +2793,10 @@ final class AgentArtifactsModel {
                 fileContentError = errOutput.isEmpty ? "Could not read file (exit \(result.exitCode))." : errOutput
                 return
             }
+            isSelectedFileTruncated = AgentArtifactsHelper.isPreviewTruncated(
+                content: result.stdout,
+                reportedSizeBytes: file.sizeBytes
+            )
             selectedFileContent = result.stdout
         } catch {
             guard selectedFile?.id == file.id else { return }
@@ -2537,10 +2925,25 @@ final class AgentArtifactsModel {
         }
     }
 
+    /// Runs a lightweight pre-flight check for `"Create PR…"` (`gh` availability/auth, branch, dirty file count).
+    func loadPRPreflight(using target: AgentHostTarget) async {
+        isCheckingPRPreflight = true
+        defer { isCheckingPRPreflight = false }
+
+        let command = AgentArtifactsHelper.prPreflightCommand(in: resolvedRepoDirectory)
+        do {
+            let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
+            prPreflight = AgentArtifactsHelper.parsePRPreflight(from: result.stdout)
+        } catch {
+            prPreflight = nil
+        }
+    }
+
     func createPullRequest(
         title: String,
         body: String,
         isDraft: Bool,
+        pushBranchFirst: Bool = true,
         using target: AgentHostTarget
     ) async -> String? {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2553,7 +2956,8 @@ final class AgentArtifactsModel {
             workingDirectory: resolvedRepoDirectory,
             title: trimmedTitle,
             body: body,
-            isDraft: isDraft
+            isDraft: isDraft,
+            pushBranchFirst: pushBranchFirst
         ) else {
             createPRError = "Could not build gh pr create command."
             return nil

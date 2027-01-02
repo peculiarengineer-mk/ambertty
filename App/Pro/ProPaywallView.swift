@@ -115,44 +115,61 @@ struct ProPaywallView: View {
         (proStore.isLoading || proStore.isLoadingProducts) && proStore.annualProduct == nil
     }
 
-    private var shouldPinBottomDock: Bool {
-        !dynamicTypeSize.isAccessibilitySize && verticalSizeClass != .compact
+    nonisolated static let minimumPinnedDockHeight: CGFloat = 560
+
+    nonisolated static func shouldPinBottomDock(
+        dynamicTypeSize: DynamicTypeSize,
+        verticalSizeClass: UserInterfaceSizeClass?,
+        containerHeight: CGFloat
+    ) -> Bool {
+        guard dynamicTypeSize < .xxLarge else { return false }
+        guard verticalSizeClass != .compact else { return false }
+        guard containerHeight >= minimumPinnedDockHeight else { return false }
+        return true
     }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    heroHeader
-                    featuresCard
+            GeometryReader { proxy in
+                let pinBottomDock = Self.shouldPinBottomDock(
+                    dynamicTypeSize: dynamicTypeSize,
+                    verticalSizeClass: verticalSizeClass,
+                    containerHeight: proxy.size.height
+                )
 
-                    if proStore.isPurchased {
-                        purchasedCard
-                    } else {
-                        testFlightBanner
+                ScrollView {
+                    VStack(spacing: 18) {
+                        heroHeader
+                        featuresCard
 
-                        Text(disclosureText)
-                            .font(.caption)
-                            .foregroundStyle(theme.secondaryForegroundColor)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if proStore.isPurchased {
+                            purchasedCard
+                        } else {
+                            testFlightBanner
+
+                            Text(disclosureText)
+                                .font(.caption)
+                                .foregroundStyle(theme.secondaryForegroundColor)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !pinBottomDock {
+                            dockContent
+                                .padding(.top, 4)
+                        }
                     }
-
-                    if !shouldPinBottomDock {
-                        dockContent
-                            .padding(.top, 4)
-                    }
+                    .frame(maxWidth: ProDesign.Layout.readableHeroWidth)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: ProDesign.Layout.readableHeroWidth)
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if shouldPinBottomDock {
-                    frostedBottomDock
+                .scrollBounceBehavior(.basedOnSize)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if pinBottomDock {
+                        frostedBottomDock
+                    }
                 }
             }
             .background(palette.surfaceCanvas.ignoresSafeArea())
@@ -537,7 +554,7 @@ struct ProPaywallView: View {
                     .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    if dynamicTypeSize.isAccessibilitySize {
+                    if dynamicTypeSize >= .xxLarge {
                         VStack(alignment: .leading, spacing: 4) {
                             planTitleAndBadge(title: title, badge: badge, isSelected: isSelected, isBestValue: isBestValue)
                             Text(prominentPrice)
@@ -596,6 +613,8 @@ struct ProPaywallView: View {
                 let highlightBadge = isSelected || isBestValue
                 Text(badge)
                     .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .foregroundStyle(highlightBadge ? palette.proBrandAmber : theme.secondaryForegroundColor)

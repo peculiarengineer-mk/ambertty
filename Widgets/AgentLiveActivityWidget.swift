@@ -9,7 +9,7 @@ struct AgentLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: AgentActivityAttributes.self) { context in
             lockScreenBanner(context: context)
-                .widgetURL(TermAppDeepLink.focusSession(sessionID: context.attributes.sessionID).url)
+                .widgetURL(liveActivityDeepLinkURL(for: context.attributes))
                 .activityBackgroundTint(WidgetPalette.background)
                 .activitySystemActionForegroundColor(WidgetPalette.foreground)
         } dynamicIsland: { context in
@@ -39,6 +39,7 @@ struct AgentLiveActivityWidget: Widget {
                             .font(.caption.monospaced())
                             .foregroundStyle(WidgetPalette.secondary)
                             .lineLimit(1)
+                            .privacySensitive(context.attributes.hostLabel.contains("@"))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -57,9 +58,18 @@ struct AgentLiveActivityWidget: Widget {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(statusColor)
             }
-            .widgetURL(TermAppDeepLink.focusSession(sessionID: context.attributes.sessionID).url)
+            .widgetURL(liveActivityDeepLinkURL(for: context.attributes))
             .keylineTint(agentTint)
         }
+    }
+
+    private func liveActivityDeepLinkURL(for attributes: AgentActivityAttributes) -> URL {
+        TermAppDeepLink.liveActivityURL(
+            sessionID: attributes.sessionID,
+            hostID: attributes.hostID,
+            agentSlug: attributes.agentSlug,
+            sessionName: attributes.sessionName
+        )
     }
 
     @ViewBuilder
@@ -82,6 +92,7 @@ struct AgentLiveActivityWidget: Widget {
                         .font(.caption.monospaced())
                         .foregroundStyle(WidgetPalette.secondary)
                         .lineLimit(1)
+                        .privacySensitive(context.attributes.hostLabel.contains("@"))
                 }
 
                 Spacer(minLength: 6)
@@ -98,6 +109,7 @@ struct AgentLiveActivityWidget: Widget {
                         .font(.caption.monospaced())
                         .foregroundStyle(WidgetPalette.foreground)
                         .lineLimit(2)
+                        .privacySensitive()
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10)
@@ -140,6 +152,7 @@ struct AgentLiveActivityWidget: Widget {
                     .font(.caption.monospaced())
                     .foregroundStyle(WidgetPalette.foreground)
                     .lineLimit(2)
+                    .privacySensitive()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)

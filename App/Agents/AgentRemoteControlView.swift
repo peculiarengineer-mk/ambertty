@@ -521,11 +521,103 @@ struct CachedTranscriptSnapshot: Equatable, Sendable {
     }
 }
 
+/// Pure, unit-testable detector for exited AI CLI shells and killed `tmux` sessions in `AgentRemoteControlView`.
+enum AgentSessionLifecycleDetector {
+    static let loginShellCommands: Set<String> = [
+        "zsh",
+        "bash",
+        "sh",
+        "fish",
+        "-zsh",
+        "-bash",
+    ]
+
+    static let exitedMarkerPrefix = "[agent exited ("
+
+    /// Returns `true` when `rawCommand` resolves to a login/interactive shell (`zsh`, `bash`, `sh`, `fish`, `-zsh`, `-bash`).
+    static func isLoginShellCommand(_ rawCommand: String?) -> Bool {
+        guard let rawCommand else { return false }
+        let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let firstToken = trimmed.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? trimmed
+        let normalized: String
+        if let lastSlash = firstToken.lastIndex(of: "/") {
+            let base = String(firstToken[firstToken.index(after: lastSlash)...])
+            normalized = (firstToken.hasPrefix("-") && !base.hasPrefix("-")) ? "-\(base)" : base
+        } else {
+            normalized = firstToken
+        }
+        return loginShellCommands.contains(normalized.lowercased())
+    }
+
+    /// Returns `true` when the recent tail of `transcript` contains `[agent exited (`.
+    static func hasExitedToShellMarker(in transcript: String, recentLineWindow: Int = 10) -> Bool {
+        let recent = recentNonEmptyLines(from: transcript, limit: max(1, recentLineWindow))
+        return recent.contains { $0.lowercased().contains(exitedMarkerPrefix) }
+    }
+
+    /// Returns `true` when `[agent exited (` is within the final 2 non-empty lines of `transcript`.
+    static func isExitMarkerAtImmediateTail(of transcript: String) -> Bool {
+        let recent = recentNonEmptyLines(from: transcript, limit: 2)
+        return recent.contains { $0.lowercased().contains(exitedMarkerPrefix) }
+    }
+
+    /// Returns `true` when `item` represents a managed or recognized AI agent session (rather than a plain shell tmux session).
+    static func isManagedAISession(agentSlug: String, sessionName: String) -> Bool {
+        !agentSlug.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || sessionName.hasPrefix(TMuxSessionHelper.sessionPrefix)
+    }
+
+    /// Determines whether an AI agent session's CLI has exited back to an interactive shell.
+    static func isExitedToShell(
+        isManagedAISession: Bool,
+        transcript: String,
+        resolvedPaneCommand: String?,
+        hasLoadedPanes: Bool,
+        liveStatus: AgentInboxStatus
+    ) -> Bool {
+        let tailHasExitMarker = hasExitedToShellMarker(in: transcript)
+        let trimmedCmd = resolvedPaneCommand?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let paneIsShell = !trimmedCmd.isEmpty && isLoginShellCommand(trimmedCmd)
+        let paneIsActiveNonShellProcess = hasLoadedPanes && !trimmedCmd.isEmpty && !paneIsShell
+
+        if tailHasExitMarker {
+            if paneIsActiveNonShellProcess && !isExitMarkerAtImmediateTail(of: transcript) {
+                return false
+            }
+            return true
+        }
+
+        guard isManagedAISession else { return false }
+        guard liveStatus != .working && liveStatus != .blocked else { return false }
+        return hasLoadedPanes && paneIsShell
+    }
+
+    /// Composer placeholder reflecting whether typing goes to an AI agent or directly to a login shell.
+    static func composerPlaceholder(isExitedToShell: Bool) -> String {
+        isExitedToShell
+            ? "Send shell command…"
+            : "Ask anything, @ to mention, / for actions"
+    }
+
+    private static func recentNonEmptyLines(from transcript: String, limit: Int) -> [String] {
+        guard !transcript.isEmpty else { return [] }
+        let nonEmpty = transcript
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return Array(nonEmpty.suffix(limit))
+    }
+}
+
 /// One-shot draft mutation request sent from `AgentRemoteControlView` into `AgentChatComposerSection`.
 struct AgentDraftInjectionRequest: Equatable, Sendable {
     enum Mode: Equatable, Sendable {
         case replace
         case appendRemotePath
+        case restoreFailedPrompt
     }
 
     let id: UUID
@@ -544,19 +636,23 @@ struct AgentDraftInjectionRequest: Equatable, Sendable {
 struct AgentRemoteControlView: View {
     private struct PollTaskID: Equatable {
         let scenePhase: ScenePhase
+        let isAppLocked: Bool
         let hostID: UUID?
         let sessionName: String
+        let isSessionEnded: Bool
     }
 
     private struct SkillsTaskID: Equatable {
         let hostID: UUID?
         let workingDirectory: String?
+        let isAppLocked: Bool
     }
 
     private struct ModelsTaskID: Equatable {
         let hostID: UUID?
         let agentSlug: String
         let agentName: String
+        let isAppLocked: Bool
     }
 
     let item: AgentInboxItem
@@ -565,10 +661,13 @@ struct AgentRemoteControlView: View {
     let presentationStyle: AgentRemotePresentationStyle
     let artifactCount: Int
     let initialDraftPrompt: String
+    let composerStore: AgentComposerStateStore
     let onOpenArtifacts: ((String) -> Void)?
     let onOpenArtifactFile: ((String, String) -> Void)?
     let onWorkingDirectoryResolved: ((String) -> Void)?
     let onBrainConversationIDsResolved: ((Set<String>) -> Void)?
+    let onStatusSynchronized: ((AgentInboxStatus, [String], Bool) -> Void)?
+    let onDismissSessionEnded: (() -> Void)?
     let onOpenTerminal: () -> Void
     let onKillSession: () -> Void
     let onDidSendAction: () -> Void
@@ -579,6 +678,8 @@ struct AgentRemoteControlView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(AppLockManager.self) private var appLock: AppLockManager?
     @Environment(SessionManager.self) private var sessionManager
     @Query(sort: \Host.label) private var allHosts: [Host]
 
@@ -595,7 +696,16 @@ struct AgentRemoteControlView: View {
     @State private var isPolling = false
     @State private var isSending = false
     @State private var autoScrollEnabled = true
-    @State private var lastError: String? = nil
+    @State private var actionError: String? = nil
+    @State private var pollError: String? = nil
+    @State private var pollErrorNeedsInteractiveReconnect = false
+    @State private var isReconnecting = false
+    @State private var showingReconnectSheet = false
+    @State private var isSessionEnded = false
+    @State private var didNotifySessionEnded = false
+    @State private var isRelaunchingSession = false
+    @State private var pollCycleCount = 0
+    @State private var availableMainHeight: CGFloat = 0
     @State private var scrollToBottomTrigger = 0
     @State private var confirmingKill = false
     @State private var showArrowKeysPad = false
@@ -613,13 +723,13 @@ struct AgentRemoteControlView: View {
     @State private var showingPhotoPicker = false
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var isUploadingAttachment = false
+    @State private var attachmentUploadTask: Task<Void, Never>? = nil
     @State private var hasClipboardImage = false
     @State private var dismissedDecisionTranscriptHash: Int? = nil
     @State private var lastSentAt: Date? = nil
     @State private var lastTranscriptChangedAt: Date? = nil
     @State private var hasLoadedInitialTranscript = false
     @State private var optimisticMessages: [OptimisticUserMessage] = []
-    @State private var queuedPrompts: [QueuedAgentPrompt] = []
     @State private var isSearchPresented = false
     @State private var searchQuery = ""
     @State private var cachedSearchMatchIDs: [String] = []
@@ -639,10 +749,13 @@ struct AgentRemoteControlView: View {
         presentationStyle: AgentRemotePresentationStyle? = nil,
         artifactCount: Int = 0,
         initialDraftPrompt: String = "",
+        composerStore: AgentComposerStateStore? = nil,
         onOpenArtifacts: ((String) -> Void)? = nil,
         onOpenArtifactFile: ((String, String) -> Void)? = nil,
         onWorkingDirectoryResolved: ((String) -> Void)? = nil,
         onBrainConversationIDsResolved: ((Set<String>) -> Void)? = nil,
+        onStatusSynchronized: ((AgentInboxStatus, [String], Bool) -> Void)? = nil,
+        onDismissSessionEnded: (() -> Void)? = nil,
         onOpenTerminal: @escaping () -> Void,
         onKillSession: @escaping () -> Void,
         onDidSendAction: @escaping () -> Void
@@ -653,10 +766,13 @@ struct AgentRemoteControlView: View {
         self.presentationStyle = presentationStyle ?? (embeddedInSplitView ? .splitPane : .sheet)
         self.artifactCount = artifactCount
         self.initialDraftPrompt = initialDraftPrompt
+        self.composerStore = composerStore ?? .shared
         self.onOpenArtifacts = onOpenArtifacts
         self.onOpenArtifactFile = onOpenArtifactFile
         self.onWorkingDirectoryResolved = onWorkingDirectoryResolved
         self.onBrainConversationIDsResolved = onBrainConversationIDsResolved
+        self.onStatusSynchronized = onStatusSynchronized
+        self.onDismissSessionEnded = onDismissSessionEnded
         self.onOpenTerminal = onOpenTerminal
         self.onKillSession = onKillSession
         self.onDidSendAction = onDidSendAction
@@ -713,12 +829,46 @@ struct AgentRemoteControlView: View {
         Set(panes.map(\.windowIndex)).count > 1
     }
 
-    private var selectedPaneCommand: String? {
+    private var isAppLocked: Bool {
+        appLock?.isLocked == true
+    }
+
+    private var isCompactVertical: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var queuedPrompts: [QueuedAgentPrompt] {
+        composerStore.queuedPrompts(for: item.id)
+    }
+
+    private var resolvedPaneCommandFromTmux: String? {
         if let selectedPaneID,
            let pane = panes.first(where: { $0.paneID == selectedPaneID }) {
             return pane.currentCommand
         }
-        return panes.first(where: \.isActive)?.currentCommand ?? item.agentSlug
+        return panes.first(where: \.isActive)?.currentCommand ?? panes.first?.currentCommand
+    }
+
+    private var selectedPaneCommand: String? {
+        resolvedPaneCommandFromTmux ?? item.agentSlug
+    }
+
+    private var isManagedAISession: Bool {
+        AgentSessionLifecycleDetector.isManagedAISession(
+            agentSlug: item.agentSlug,
+            sessionName: item.sessionName
+        )
+    }
+
+    private var isExitedToShell: Bool {
+        guard !isSessionEnded else { return false }
+        return AgentSessionLifecycleDetector.isExitedToShell(
+            isManagedAISession: isManagedAISession,
+            transcript: transcript,
+            resolvedPaneCommand: resolvedPaneCommandFromTmux,
+            hasLoadedPanes: !panes.isEmpty,
+            liveStatus: liveStatus
+        )
     }
 
     private var liveWorkingDirectory: String {
@@ -730,7 +880,107 @@ struct AgentRemoteControlView: View {
     }
 
     private var canDispatchRemote: Bool {
-        host != nil || connectedLiveSession != nil
+        !isSessionEnded && (host != nil || connectedLiveSession != nil)
+    }
+
+    static func minimumTranscriptHeight(isCompactVertical: Bool) -> CGFloat {
+        isCompactVertical ? 96 : 64
+    }
+
+    /// Only allow the unverified `live.bridge.send` PTY fast-path when the session is NOT `tmux`-backed
+    /// (or has no saved/ephemeral `Host` for `AgentAuthHelper.exec`), so `tmux`-backed sessions always
+    /// verify command delivery and transparently survive half-open dead sockets.
+    static func shouldUseLiveBridgeFastPath(
+        allowLiveFastPath: Bool,
+        hasHost: Bool,
+        liveSessionIsTmuxBacked: Bool?,
+        selectedPaneID: String?
+    ) -> Bool {
+        guard allowLiveFastPath, selectedPaneID == nil, let isTmuxBacked = liveSessionIsTmuxBacked else {
+            return false
+        }
+        return !hasHost || !isTmuxBacked
+    }
+
+    static func requiresInteractiveReconnect(for error: Error) -> Bool {
+        if let remoteError = error as? AgentRemoteError {
+            return remoteError.isAuthOrTrustIssue
+        }
+        if let sshError = error as? SSHError {
+            switch sshError {
+            case .authenticationFailed, .hostKeyRejected:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    static func syncCacheAndReadState(
+        item: AgentInboxItem,
+        liveStatus: AgentInboxStatus,
+        transcript: String,
+        workingDirectory: String,
+        markDoneAsRead: Bool,
+        now: Date = Date(),
+        defaults: UserDefaults
+    ) -> [String] {
+        let nonEmptyLines = transcript
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let previewLines: [String] = !nonEmptyLines.isEmpty
+            ? Array(nonEmptyLines.suffix(2))
+            : item.previewLines
+        let snippet = AgentsDashboardView.previewSnippet(from: previewLines)
+
+        let existing = AISessionCacheStore.load(defaults: defaults).first {
+            $0.hostID == item.hostID && $0.sessionName == item.sessionName
+        }
+
+        let isAI = AgentSessionLifecycleDetector.isManagedAISession(
+            agentSlug: item.agentSlug,
+            sessionName: item.sessionName
+        ) || (existing?.isAISession == true)
+
+        guard isAI else { return previewLines }
+
+        let shouldClearRead = AgentInboxReducer.shouldClearReadState(for: liveStatus)
+        var ackAt = shouldClearRead ? nil : existing?.acknowledgedAt
+        var lastHash = shouldClearRead ? nil : existing?.lastPreviewHash
+
+        if markDoneAsRead && liveStatus == .done {
+            ackAt = now
+            lastHash = AISessionCacheStore.previewHash(for: snippet)
+        }
+
+        let resolvedPath: String? = {
+            let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? (existing?.currentPath ?? item.currentPath) : trimmed
+        }()
+
+        let entry = CachedAISession(
+            hostID: item.hostID,
+            hostLabel: item.hostLabel.isEmpty ? (existing?.hostLabel ?? "") : item.hostLabel,
+            sessionName: item.sessionName,
+            agentSlug: item.agentSlug.isEmpty ? (existing?.agentSlug ?? "") : item.agentSlug,
+            projectSlug: item.projectSlug.isEmpty ? (existing?.projectSlug ?? item.sessionName) : item.projectSlug,
+            currentPath: resolvedPath,
+            isTermAppManaged: existing?.isTermAppManaged ?? item.sessionName.hasPrefix(TMuxSessionHelper.sessionPrefix),
+            detectedCommand: existing?.detectedCommand,
+            lastSeenAt: now,
+            wasOpenInApp: existing?.wasOpenInApp ?? item.isLive,
+            lastInboxStatus: liveStatus,
+            previewSnippet: snippet,
+            acknowledgedAt: ackAt,
+            lastPreviewHash: lastHash
+        )
+        AISessionCacheStore.upsert(entry, defaults: defaults)
+        return previewLines
     }
 
     private var connectedLiveSession: LiveSession? {
@@ -967,29 +1217,74 @@ struct AgentRemoteControlView: View {
             selection: $selectedPhotoItem,
             matching: .images
         )
+        .sheet(isPresented: $showingReconnectSheet) {
+            if let host {
+                NavigationStack {
+                    HostConnectionView(
+                        host: host,
+                        onConnected: { _ in
+                            showingReconnectSheet = false
+                            pollError = nil
+                            pollErrorNeedsInteractiveReconnect = false
+                            Task { await refreshAll(includePanes: true) }
+                        },
+                        onCancel: {
+                            showingReconnectSheet = false
+                        }
+                    )
+                    .navigationTitle(item.hostLabel.isEmpty ? host.hostname : item.hostLabel)
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+                .preferredColorScheme(AppearanceSettings.preferredColorScheme(for: theme))
+                .tint(palette.accent)
+            }
+        }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
             selectedPhotoItem = nil
-            Task { await uploadPickedPhoto(newItem) }
+            startAttachmentUpload {
+                await uploadPickedPhoto(newItem)
+            }
         }
         .onAppear {
+            let trimmedInitial = initialDraftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedInitial.isEmpty {
+                composerStore.setDraftPrompt(initialDraftPrompt, for: item.id)
+            }
             refreshClipboardImageAvailability()
             if Self.shouldSuppressActiveSessionPill(for: presentationStyle) && !didRegisterAgentControlPresentation {
                 didRegisterAgentControlPresentation = true
                 sessionManager.beginAgentControlPresentation()
             }
+            if liveStatus == .done && !isAppLocked {
+                synchronizeStatusToCacheAndParent(markDoneAsRead: true)
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 refreshClipboardImageAvailability()
+                if liveStatus == .done && !isAppLocked {
+                    synchronizeStatusToCacheAndParent(markDoneAsRead: true)
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
             refreshClipboardImageAvailability()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .termDismissModalsForDeepLink)) { _ in
+            showingPhotoPicker = false
+            showingReconnectSheet = false
+            showingCustomModelAlert = false
+            confirmingKill = false
+            confirmingCompact = false
+        }
         .onDisappear {
             snapshotRebuildTask?.cancel()
             snapshotRebuildTask = nil
+            cancelAttachmentUpload()
+            if liveStatus == .done {
+                synchronizeStatusToCacheAndParent(markDoneAsRead: true)
+            }
             if didRegisterAgentControlPresentation {
                 didRegisterAgentControlPresentation = false
                 sessionManager.endAgentControlPresentation()
@@ -1008,31 +1303,47 @@ struct AgentRemoteControlView: View {
                 onBrainConversationIDsResolved?(cachedSnapshot.brainConversationIDs)
             }
         }
-        .task(id: SkillsTaskID(hostID: host?.id, workingDirectory: liveWorkingDirectory)) {
+        .task(id: SkillsTaskID(hostID: host?.id, workingDirectory: liveWorkingDirectory, isAppLocked: isAppLocked)) {
+            guard !isAppLocked else { return }
             await discoverRemoteSkills()
         }
-        .task(id: SkillsTaskID(hostID: host?.id, workingDirectory: liveWorkingDirectory)) {
+        .task(id: SkillsTaskID(hostID: host?.id, workingDirectory: liveWorkingDirectory, isAppLocked: isAppLocked)) {
+            guard !isAppLocked else { return }
             await discoverRepoFiles()
         }
-        .task(id: ModelsTaskID(hostID: host?.id, agentSlug: item.agentSlug, agentName: item.agentName)) {
+        .task(id: ModelsTaskID(hostID: host?.id, agentSlug: item.agentSlug, agentName: item.agentName, isAppLocked: isAppLocked)) {
+            guard !isAppLocked else { return }
             await discoverRemoteModels()
         }
         .task(id: PollTaskID(
             scenePhase: scenePhase,
+            isAppLocked: isAppLocked,
             hostID: host?.id,
-            sessionName: item.sessionName
+            sessionName: item.sessionName,
+            isSessionEnded: isSessionEnded
         )) {
-            guard scenePhase == .active, host != nil else {
+            guard AgentPollCadence.shouldPoll(
+                scenePhaseIsActive: scenePhase == .active,
+                isAppLocked: isAppLocked,
+                hasHost: host != nil,
+                isSessionEnded: isSessionEnded
+            ) else {
                 isLoadingInitial = false
                 return
             }
 
             hasLoadedInitialTranscript = false
             lastTranscriptChangedAt = nil
+            pollCycleCount = 0
             await refreshAll(includePanes: true)
             isLoadingInitial = false
 
-            while !Task.isCancelled && scenePhase == .active {
+            while !Task.isCancelled && AgentPollCadence.shouldPoll(
+                scenePhaseIsActive: scenePhase == .active,
+                isAppLocked: isAppLocked,
+                hasHost: host != nil,
+                isSessionEnded: isSessionEnded
+            ) {
                 let secondsSinceLastSend = lastSentAt.map { Date().timeIntervalSince($0) }
                 let pollIntervalMs = AgentPollCadence.intervalMilliseconds(
                     status: liveStatus,
@@ -1043,11 +1354,20 @@ struct AgentRemoteControlView: View {
                 } catch {
                     return
                 }
-                guard !Task.isCancelled && scenePhase == .active else { return }
+                guard !Task.isCancelled && AgentPollCadence.shouldPoll(
+                    scenePhaseIsActive: scenePhase == .active,
+                    isAppLocked: isAppLocked,
+                    hasHost: host != nil,
+                    isSessionEnded: isSessionEnded
+                ) else { return }
                 if !optimisticMessages.isEmpty {
                     reconcileOptimisticMessages()
                 }
                 guard !isSending else { continue }
+                pollCycleCount &+= 1
+                if pollCycleCount % 4 == 0 {
+                    await refreshPanes()
+                }
                 await refreshTranscript()
             }
         }
@@ -1068,10 +1388,40 @@ struct AgentRemoteControlView: View {
                 paneSwitcherStrip
             }
 
-            transcriptSection
+            if let pollError, !pollError.isEmpty, !isSessionEnded {
+                AgentPinnedPollErrorBar(
+                    message: pollError,
+                    needsInteractiveAuth: pollErrorNeedsInteractiveReconnect,
+                    isReconnecting: isReconnecting,
+                    palette: palette,
+                    onReconnect: {
+                        handleReconnectTap()
+                    }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
 
-            if shouldShowDecisionCard {
-                if liveStatus == .blocked && interactiveQuestion != nil {
+            transcriptSection
+                .frame(minHeight: Self.minimumTranscriptHeight(isCompactVertical: isCompactVertical))
+
+            if isSessionEnded {
+                AgentSessionEndedCard(
+                    sessionName: item.sessionName,
+                    hostLabel: item.hostLabel.isEmpty ? (host?.hostname ?? "host") : item.hostLabel,
+                    agentName: item.agentName,
+                    isRelaunching: isRelaunchingSession,
+                    canRelaunch: host != nil,
+                    palette: palette,
+                    onRelaunchAgent: {
+                        Task { await relaunchEndedSession() }
+                    },
+                    onBackToAgents: {
+                        handleBackToAgentsFromEndedSession()
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if shouldShowDecisionCard {
+                if !isCompactVertical && liveStatus == .blocked && interactiveQuestion != nil {
                     HStack(spacing: 6) {
                         ProStatusLED(
                             color: p3.p3Phosphor,
@@ -1096,6 +1446,7 @@ struct AgentRemoteControlView: View {
                     isDisabled: isSending || !canDispatchRemote,
                     palette: palette,
                     isTUIPickerFallback: cachedSnapshot.hasInteractiveTUIPickerCue,
+                    availableViewportHeight: availableMainHeight > 0 ? availableMainHeight : nil,
                     onSelectOption: { option in
                         Task { await selectDecisionOption(option, in: interactiveQuestion) }
                     },
@@ -1128,9 +1479,34 @@ struct AgentRemoteControlView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if showArrowKeysPad {
+            if showArrowKeysPad && !isSessionEnded {
                 questionNavigationBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if isExitedToShell && !isSessionEnded {
+                AgentExitedToShellBanner(
+                    agentName: item.agentName,
+                    isDisabled: isSending || !canDispatchRemote,
+                    palette: palette,
+                    onRelaunch: {
+                        Task { await relaunchAgentInShell() }
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let actionError, !actionError.isEmpty {
+                AgentPinnedActionErrorBanner(
+                    message: actionError,
+                    palette: palette,
+                    onDismiss: {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            self.actionError = nil
+                        }
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             if !queuedPrompts.isEmpty {
@@ -1150,6 +1526,9 @@ struct AgentRemoteControlView: View {
                 hasClipboardImage: hasClipboardImage,
                 isUploadingAttachment: isUploadingAttachment,
                 showArrowKeysPad: showArrowKeysPad,
+                isExitedToShell: isExitedToShell,
+                isSessionEnded: isSessionEnded,
+                composerStore: composerStore,
                 discoveredSkills: discoveredSkills,
                 discoveredRepoFiles: discoveredRepoFiles,
                 modelPresets: modelPresets,
@@ -1183,7 +1562,12 @@ struct AgentRemoteControlView: View {
                     showingPhotoPicker = true
                 },
                 onPasteClipboardImage: {
-                    Task { await uploadClipboardImage() }
+                    startAttachmentUpload {
+                        await uploadClipboardImage()
+                    }
+                },
+                onCancelAttachmentUpload: {
+                    cancelAttachmentUpload()
                 },
                 onSendSpecialKey: { key in
                     Task { await sendSpecialKey(key) }
@@ -1206,6 +1590,14 @@ struct AgentRemoteControlView: View {
                     confirmingKill = true
                 }
             )
+            .layoutPriority(1)
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            if abs(availableMainHeight - newHeight) > 0.5 {
+                availableMainHeight = newHeight
+            }
         }
         .background(surfaceBase)
         .background {
@@ -1803,25 +2195,6 @@ struct AgentRemoteControlView: View {
                             .frame(height: 1)
                             .id("transcript-top")
 
-                        if let lastError, !lastError.isEmpty {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(palette.warning)
-                                Text(lastError)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 4)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                palette.pillFill(for: palette.warning),
-                                in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
-                            )
-                        }
-
                         if isLoadingInitial && transcript.isEmpty && optimisticMessages.isEmpty {
                             HStack(spacing: 8) {
                                 ProgressView()
@@ -2095,24 +2468,41 @@ struct AgentRemoteControlView: View {
                     }
 
                     ForEach(optimisticMessages) { optimistic in
-                        VStack(alignment: .trailing, spacing: 3) {
+                        VStack(alignment: .trailing, spacing: 4) {
                             AgentUserMessageBubble(text: optimistic.text, palette: palette)
-                            HStack(spacing: 4) {
-                                if !optimistic.isDelivered {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.7)
-                                        .tint(p3.p3Phosphor)
-                                    Text("Sending…")
-                                        .font(.system(.caption2, design: .monospaced).weight(.medium))
-                                        .foregroundStyle(p3.p3Phosphor.opacity(0.85))
-                                } else {
-                                    Text("Sent")
-                                        .font(.system(.caption2, design: .monospaced).weight(.medium))
-                                        .foregroundStyle(p3.mutedSlate)
+                            if let failureMessage = optimistic.failureMessage {
+                                AgentFailedOptimisticBubbleFooter(
+                                    errorMessage: failureMessage,
+                                    isDisabled: isSending || !canDispatchRemote,
+                                    palette: palette,
+                                    onRetry: {
+                                        retryFailedOptimisticMessage(optimistic)
+                                    },
+                                    onRestoreToComposer: {
+                                        restoreFailedOptimisticMessageToComposer(optimistic)
+                                    },
+                                    onCopy: {
+                                        UIPasteboard.general.string = optimistic.text
+                                    }
+                                )
+                            } else {
+                                HStack(spacing: 4) {
+                                    if !optimistic.isDelivered {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.7)
+                                            .tint(p3.p3Phosphor)
+                                        Text("Sending…")
+                                            .font(.system(.caption2, design: .monospaced).weight(.medium))
+                                            .foregroundStyle(p3.p3Phosphor.opacity(0.85))
+                                    } else {
+                                        Text("Sent")
+                                            .font(.system(.caption2, design: .monospaced).weight(.medium))
+                                            .foregroundStyle(p3.mutedSlate)
+                                    }
                                 }
+                                .padding(.trailing, 6)
                             }
-                            .padding(.trailing, 6)
                         }
                         .id("optimistic-\(optimistic.id.uuidString)")
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -2342,8 +2732,8 @@ struct AgentRemoteControlView: View {
                 Button {
                     AppHaptics.impact(.light)
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        if !queuedPrompts.isEmpty {
-                            queuedPrompts.removeFirst()
+                        if let first = queuedPrompts.first {
+                            composerStore.removeQueuedPrompt(id: first.id, for: item.id)
                         }
                     }
                 } label: {
@@ -2552,7 +2942,7 @@ struct AgentRemoteControlView: View {
     }
 
     private func refreshTranscript() async {
-        guard let target = makeHostTarget(), !isPolling else { return }
+        guard let target = makeHostTarget(), !isPolling, !isSessionEnded else { return }
         isPolling = true
         defer { isPolling = false }
 
@@ -2569,7 +2959,12 @@ struct AgentRemoteControlView: View {
             guard !Task.isCancelled else { return }
 
             if result.exitCode == 0 {
-                lastError = nil
+                pollError = nil
+                pollErrorNeedsInteractiveReconnect = false
+                if isSessionEnded {
+                    isSessionEnded = false
+                    didNotifySessionEnded = false
+                }
                 let now = Date()
                 let formatted = AgentRemoteTranscriptFormatter.format(result.stdout)
                 let isInitialLoad = !hasLoadedInitialTranscript
@@ -2592,6 +2987,9 @@ struct AgentRemoteControlView: View {
                         }
                     }
                     scheduleSnapshotRebuild()
+                    if AgentSessionLifecycleDetector.hasExitedToShellMarker(in: formatted) {
+                        Task { await refreshPanes() }
+                    }
                 }
                 hasLoadedInitialTranscript = true
                 let classified = AgentInboxClassifier.classify(
@@ -2615,6 +3013,29 @@ struct AgentRemoteControlView: View {
                 )
                 liveBlockedPrompt = classified.blockedPrompt
 
+                if let live = connectedLiveSession, live.isTmuxBacked {
+                    let reconciled = AgentInboxReducer.reconciledActivityState(
+                        liveState: live.agentActivityState,
+                        isTmuxBacked: live.isTmuxBacked,
+                        remoteRawStatus: liveStatus,
+                        remoteBlockedPrompt: liveBlockedPrompt,
+                        isRemoteCached: false
+                    )
+                    if live.agentActivityState != reconciled {
+                        live.agentActivityState = reconciled
+                    }
+                }
+
+                let isCurrentlyVisible = scenePhase == .active && !isAppLocked
+                if liveStatus != previousStatus
+                    || (isInitialLoad && liveStatus == .done)
+                    || (transcriptChanged && liveStatus == .done)
+                {
+                    synchronizeStatusToCacheAndParent(
+                        markDoneAsRead: liveStatus == .done && isCurrentlyVisible
+                    )
+                }
+
                 reconcileOptimisticMessages()
 
                 if AgentQueuePolicy.shouldAutoDispatch(
@@ -2627,25 +3048,180 @@ struct AgentRemoteControlView: View {
                 }
             } else {
                 let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !stderr.isEmpty {
-                    lastError = stderr
+                let combined = [stderr, result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                if TMuxSessionHelper.isSessionAlreadyGoneError(result.stderr)
+                    || TMuxSessionHelper.isSessionAlreadyGoneError(combined)
+                {
+                    markSessionEnded()
+                } else if !stderr.isEmpty {
+                    pollError = stderr
+                    pollErrorNeedsInteractiveReconnect = false
                 }
             }
         } catch {
             guard !Task.isCancelled else { return }
-            lastError = error.localizedDescription
+            pollError = error.localizedDescription
+            pollErrorNeedsInteractiveReconnect = Self.requiresInteractiveReconnect(for: error)
+        }
+    }
+
+    private func synchronizeStatusToCacheAndParent(markDoneAsRead: Bool) {
+        let previewLines = Self.syncCacheAndReadState(
+            item: item,
+            liveStatus: liveStatus,
+            transcript: transcript,
+            workingDirectory: liveWorkingDirectory,
+            markDoneAsRead: markDoneAsRead,
+            defaults: sessionManager.cacheDefaults
+        )
+        sessionManager.noteCacheChanged()
+        onStatusSynchronized?(liveStatus, previewLines, markDoneAsRead && liveStatus == .done)
+    }
+
+    private func markSessionEnded() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isSessionEnded = true
+            pollError = nil
+            pollErrorNeedsInteractiveReconnect = false
+        }
+        if !didNotifySessionEnded {
+            didNotifySessionEnded = true
+            onDidSendAction()
+        }
+    }
+
+    private func handleReconnectTap() {
+        if pollErrorNeedsInteractiveReconnect, host != nil {
+            showingReconnectSheet = true
+            return
+        }
+        guard !isReconnecting else { return }
+        isReconnecting = true
+        Task {
+            defer { isReconnecting = false }
+            if let host,
+               let live = sessionManager.connectedSession(for: host.id) {
+                _ = await live.session.probe(timeout: .seconds(3))
+            }
+            guard let target = makeHostTarget() else {
+                if host != nil {
+                    showingReconnectSheet = true
+                }
+                return
+            }
+            do {
+                let probeResult = try await AgentAuthHelper.exec(
+                    TMuxSessionHelper.capturePaneCommand(
+                        sessionName: item.sessionName,
+                        paneID: selectedPaneID,
+                        lines: 50
+                    ),
+                    on: target,
+                    timeout: .seconds(8)
+                )
+                guard !Task.isCancelled else { return }
+                if probeResult.exitCode == 0 {
+                    pollError = nil
+                    pollErrorNeedsInteractiveReconnect = false
+                    await refreshAll(includePanes: true)
+                } else if TMuxSessionHelper.isSessionAlreadyGoneError(probeResult.stderr) {
+                    markSessionEnded()
+                } else {
+                    let stderr = probeResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    pollError = stderr.isEmpty ? "Reconnect failed (exit \(probeResult.exitCode))." : stderr
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                pollError = error.localizedDescription
+                let needsInteractive = Self.requiresInteractiveReconnect(for: error)
+                pollErrorNeedsInteractiveReconnect = needsInteractive
+                if needsInteractive, host != nil {
+                    showingReconnectSheet = true
+                }
+            }
+        }
+    }
+
+    private func relaunchAgentInShell() async {
+        let descriptor = AgentVisuals.agentDescriptor(forSlug: item.agentSlug)
+        let command = TMuxSessionHelper.relaunchInShellCommand(
+            agent: descriptor,
+            workingDirectory: liveWorkingDirectory
+        )
+        let succeeded = await sendKeys(text: command, pressEnter: true, allowLiveFastPath: false)
+        if succeeded {
+            await refreshAll(includePanes: true)
+        }
+    }
+
+    private func relaunchEndedSession() async {
+        guard !isRelaunchingSession else { return }
+        guard let target = makeHostTarget() else {
+            actionError = "Host is unavailable."
+            AppHaptics.notify(.error)
+            return
+        }
+        isRelaunchingSession = true
+        defer { isRelaunchingSession = false }
+
+        let descriptor = AgentVisuals.agentDescriptor(forSlug: item.agentSlug)
+        let launchCommand = TMuxSessionHelper.launchDetachedCommand(
+            agent: descriptor,
+            workingDirectory: liveWorkingDirectory,
+            sessionName: item.sessionName,
+            forceNewSession: false
+        )
+        do {
+            let result = try await AgentAuthHelper.exec(launchCommand, on: target, timeout: .seconds(10))
+            guard result.exitCode == 0 else {
+                let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                let stdout = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                actionError = !stderr.isEmpty
+                    ? stderr
+                    : (!stdout.isEmpty ? stdout : "Failed to relaunch \(item.agentName) (exit \(result.exitCode)).")
+                AppHaptics.notify(.error)
+                return
+            }
+            actionError = nil
+            pollError = nil
+            pollErrorNeedsInteractiveReconnect = false
+            withAnimation(.easeInOut(duration: 0.18)) {
+                isSessionEnded = false
+                didNotifySessionEnded = false
+                liveStatus = .working
+            }
+            AppHaptics.notify(.success)
+            onDidSendAction()
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            await refreshAll(includePanes: true)
+        } catch {
+            actionError = error.localizedDescription
+            AppHaptics.notify(.error)
+        }
+    }
+
+    private func handleBackToAgentsFromEndedSession() {
+        onDidSendAction()
+        if presentationStyle == .splitPane {
+            onDismissSessionEnded?()
+        } else {
+            dismiss()
         }
     }
 
     private func sendPromptText(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSending else { return }
-        if AgentSlashCommandCatalog.isSlashCommand(trimmed) {
+        guard !trimmed.isEmpty, !isSending, canDispatchRemote else { return }
+        if !isExitedToShell && AgentSlashCommandCatalog.isSlashCommand(trimmed) {
             dispatchSlashCommand(trimmed)
             return
         }
         clearSlashCommandState()
         autoScrollEnabled = true
+        let previousStatus = liveStatus
         let optimistic = OptimisticUserMessage(text: trimmed)
         lastSentAt = optimistic.sentAt
         liveStatus = .working
@@ -2657,7 +3233,9 @@ struct AgentRemoteControlView: View {
             await dispatchOptimisticSend(
                 optimisticID: optimistic.id,
                 sentAt: optimistic.sentAt,
-                text: trimmed
+                text: trimmed,
+                previousStatus: previousStatus,
+                reinsertQueuedPromptOnFailure: nil
             )
         }
     }
@@ -2667,25 +3245,28 @@ struct AgentRemoteControlView: View {
         guard !trimmed.isEmpty, canDispatchRemote else { return }
         AppHaptics.impact(.light)
         withAnimation(.easeInOut(duration: 0.16)) {
-            queuedPrompts.append(QueuedAgentPrompt(text: trimmed))
+            composerStore.enqueuePrompt(QueuedAgentPrompt(text: trimmed), for: item.id)
         }
     }
 
     private func dispatchNextQueuedPrompt() {
         guard !queuedPrompts.isEmpty, !isSending, canDispatchRemote else { return }
-        let nextPrompt = withAnimation(.easeInOut(duration: 0.16)) {
-            queuedPrompts.removeFirst()
+        var dequeued: QueuedAgentPrompt?
+        withAnimation(.easeInOut(duration: 0.16)) {
+            dequeued = composerStore.dequeueNextPrompt(for: item.id)
         }
+        guard let nextPrompt = dequeued else { return }
         let trimmed = nextPrompt.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if AgentSlashCommandCatalog.isSlashCommand(trimmed) {
-            dispatchSlashCommand(trimmed)
+        if !isExitedToShell && AgentSlashCommandCatalog.isSlashCommand(trimmed) {
+            dispatchSlashCommand(trimmed, reinsertQueuedPromptOnFailure: nextPrompt)
             return
         }
 
         clearSlashCommandState()
         autoScrollEnabled = true
+        let previousStatus = liveStatus
         let optimistic = OptimisticUserMessage(text: trimmed)
         lastSentAt = optimistic.sentAt
         liveStatus = .working
@@ -2697,7 +3278,9 @@ struct AgentRemoteControlView: View {
             await dispatchOptimisticSend(
                 optimisticID: optimistic.id,
                 sentAt: optimistic.sentAt,
-                text: trimmed
+                text: trimmed,
+                previousStatus: previousStatus,
+                reinsertQueuedPromptOnFailure: nextPrompt
             )
         }
     }
@@ -2705,7 +3288,9 @@ struct AgentRemoteControlView: View {
     private func dispatchOptimisticSend(
         optimisticID: UUID,
         sentAt: Date,
-        text: String
+        text: String,
+        previousStatus: AgentInboxStatus,
+        reinsertQueuedPromptOnFailure: QueuedAgentPrompt?
     ) async {
         let succeeded = await sendKeys(
             text: text,
@@ -2719,17 +3304,73 @@ struct AgentRemoteControlView: View {
                 removeOptimisticMessage(optimisticID)
             }
         } else {
-            removeOptimisticMessage(optimisticID)
+            lastSentAt = nil
+            if liveStatus == .working && previousStatus != .working {
+                liveStatus = previousStatus
+            }
+            if let queuedPrompt = reinsertQueuedPromptOnFailure {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    composerStore.reinsertPromptAtFront(queuedPrompt, for: item.id)
+                }
+                removeOptimisticMessage(optimisticID)
+            } else {
+                markOptimisticMessageFailed(
+                    optimisticID,
+                    errorMessage: actionError ?? "Delivery failed."
+                )
+            }
         }
     }
 
     private func markOptimisticMessageDelivered(_ id: UUID) {
-        guard let index = optimisticMessages.firstIndex(where: { $0.id == id }),
-              !optimisticMessages[index].isDelivered
-        else { return }
+        guard let index = optimisticMessages.firstIndex(where: { $0.id == id }) else { return }
         withAnimation(.easeOut(duration: 0.14)) {
             optimisticMessages[index].isDelivered = true
+            optimisticMessages[index].failureMessage = nil
         }
+    }
+
+    private func markOptimisticMessageFailed(_ id: UUID, errorMessage: String) {
+        guard let index = optimisticMessages.firstIndex(where: { $0.id == id }) else { return }
+        withAnimation(.easeOut(duration: 0.14)) {
+            optimisticMessages[index].isDelivered = false
+            optimisticMessages[index].failureMessage = errorMessage
+        }
+    }
+
+    private func retryFailedOptimisticMessage(_ message: OptimisticUserMessage) {
+        guard !isSending, canDispatchRemote,
+              let index = optimisticMessages.firstIndex(where: { $0.id == message.id })
+        else { return }
+        let now = Date()
+        let previousStatus = liveStatus
+        withAnimation(.easeOut(duration: 0.14)) {
+            optimisticMessages[index].failureMessage = nil
+            optimisticMessages[index].isDelivered = false
+            optimisticMessages[index].sentAt = now
+        }
+        actionError = nil
+        lastSentAt = now
+        liveStatus = .working
+        Task {
+            await dispatchOptimisticSend(
+                optimisticID: message.id,
+                sentAt: now,
+                text: message.text,
+                previousStatus: previousStatus,
+                reinsertQueuedPromptOnFailure: nil
+            )
+        }
+    }
+
+    private func restoreFailedOptimisticMessageToComposer(_ message: OptimisticUserMessage) {
+        let merged = composerStore.restoreFailedPromptToComposer(message.text, for: item.id)
+        draftInjectionRequest = AgentDraftInjectionRequest(
+            text: merged,
+            mode: .restoreFailedPrompt
+        )
+        removeOptimisticMessage(message.id)
+        composerFocusTrigger += 1
     }
 
     private func removeOptimisticMessage(_ id: UUID) {
@@ -2860,10 +3501,25 @@ struct AgentRemoteControlView: View {
         hasClipboardImage = UIPasteboard.general.hasImages
     }
 
+    private func startAttachmentUpload(_ work: @escaping @MainActor () async -> Void) {
+        guard !isUploadingAttachment else { return }
+        attachmentUploadTask?.cancel()
+        attachmentUploadTask = Task { @MainActor in
+            defer { attachmentUploadTask = nil }
+            await work()
+        }
+    }
+
+    private func cancelAttachmentUpload() {
+        attachmentUploadTask?.cancel()
+        attachmentUploadTask = nil
+        isUploadingAttachment = false
+    }
+
     private func uploadPickedPhoto(_ pickerItem: PhotosPickerItem) async {
         guard !isUploadingAttachment else { return }
         guard let target = makeHostTarget() else {
-            lastError = AgentComposerMediaError.hostUnavailable.localizedDescription
+            actionError = AgentComposerMediaError.hostUnavailable.localizedDescription
             AppHaptics.notify(.error)
             return
         }
@@ -2872,14 +3528,16 @@ struct AgentRemoteControlView: View {
 
         do {
             let uploaded = try await AgentComposerMedia.upload(item: pickerItem, target: target)
-            draftInjectionRequest = AgentDraftInjectionRequest(
-                text: uploaded.remotePath,
-                mode: .appendRemotePath
-            )
-            lastError = nil
+            guard !Task.isCancelled else { return }
+            composerStore.addAttachmentPath(uploaded.remotePath, for: item.id)
+            composerFocusTrigger += 1
+            actionError = nil
             AppHaptics.notify(.success)
+        } catch is CancellationError {
+            // User cancelled image upload cleanly.
         } catch {
-            lastError = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            actionError = error.localizedDescription
             AppHaptics.notify(.error)
         }
     }
@@ -2887,13 +3545,13 @@ struct AgentRemoteControlView: View {
     private func uploadClipboardImage() async {
         guard !isUploadingAttachment else { return }
         guard let target = makeHostTarget() else {
-            lastError = AgentComposerMediaError.hostUnavailable.localizedDescription
+            actionError = AgentComposerMediaError.hostUnavailable.localizedDescription
             AppHaptics.notify(.error)
             return
         }
         guard let image = UIPasteboard.general.image else {
             refreshClipboardImageAvailability()
-            lastError = AgentComposerMediaError.invalidImage.localizedDescription
+            actionError = AgentComposerMediaError.invalidImage.localizedDescription
             AppHaptics.notify(.error)
             return
         }
@@ -2902,21 +3560,26 @@ struct AgentRemoteControlView: View {
 
         do {
             let uploaded = try await AgentComposerMedia.upload(image: image, target: target)
-            draftInjectionRequest = AgentDraftInjectionRequest(
-                text: uploaded.remotePath,
-                mode: .appendRemotePath
-            )
-            lastError = nil
+            guard !Task.isCancelled else { return }
+            composerStore.addAttachmentPath(uploaded.remotePath, for: item.id)
+            composerFocusTrigger += 1
+            actionError = nil
             AppHaptics.notify(.success)
+        } catch is CancellationError {
+            // User cancelled image upload cleanly.
         } catch {
-            lastError = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            actionError = error.localizedDescription
             AppHaptics.notify(.error)
         }
     }
 
-    private func dispatchSlashCommand(_ commandText: String) {
+    private func dispatchSlashCommand(
+        _ commandText: String,
+        reinsertQueuedPromptOnFailure: QueuedAgentPrompt? = nil
+    ) {
         let trimmed = commandText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSending else { return }
+        guard !trimmed.isEmpty, !isSending, canDispatchRemote else { return }
 
         let clearsConversation = AgentSlashCommandCatalog.clearsConversation(for: trimmed)
         if clearsConversation {
@@ -2934,7 +3597,27 @@ struct AgentRemoteControlView: View {
 
         autoScrollEnabled = true
         lastSentAt = Date()
-        Task { await sendKeys(text: trimmed, pressEnter: true, allowLiveFastPath: true) }
+        Task {
+            let succeeded = await sendKeys(text: trimmed, pressEnter: true, allowLiveFastPath: true)
+            if !succeeded {
+                lastSentAt = nil
+                clearSlashCommandState()
+                if let queuedPrompt = reinsertQueuedPromptOnFailure {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        composerStore.reinsertPromptAtFront(queuedPrompt, for: item.id)
+                    }
+                } else {
+                    let failed = OptimisticUserMessage(
+                        text: trimmed,
+                        isDelivered: false,
+                        failureMessage: actionError ?? "Delivery failed."
+                    )
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        optimisticMessages.append(failed)
+                    }
+                }
+            }
+        }
     }
 
     private func dismissSlashCommandOverlay() {
@@ -2965,14 +3648,26 @@ struct AgentRemoteControlView: View {
         allowLiveFastPath: Bool = false,
         optimisticID: UUID? = nil
     ) async -> Bool {
-        guard !isSending else { return false }
+        guard !isSending, !isSessionEnded else { return false }
         isSending = true
         lastSentAt = Date()
         defer { isSending = false }
 
-        if allowLiveFastPath, selectedPaneID == nil, let live = connectedLiveSession {
+        if Self.shouldUseLiveBridgeFastPath(
+            allowLiveFastPath: allowLiveFastPath,
+            hasHost: host != nil,
+            liveSessionIsTmuxBacked: connectedLiveSession?.isTmuxBacked,
+            selectedPaneID: selectedPaneID
+        ), let live = connectedLiveSession {
+            let isAlive = await live.session.probe(timeout: .seconds(3))
+            guard isAlive else {
+                actionError = "Connection to \(item.hostLabel.isEmpty ? "host" : item.hostLabel) was lost."
+                AppHaptics.notify(.error)
+                return false
+            }
             let payload = TMuxSessionHelper.bracketedPastePayload(for: text, submit: pressEnter)
             live.bridge.send(Array(payload))
+            actionError = nil
             if let optimisticID {
                 markOptimisticMessageDelivered(optimisticID)
             }
@@ -2985,7 +3680,7 @@ struct AgentRemoteControlView: View {
         }
 
         guard let target = makeHostTarget() else {
-            lastError = "Host is unavailable."
+            actionError = "Host is unavailable."
             AppHaptics.notify(.error)
             return false
         }
@@ -3000,11 +3695,14 @@ struct AgentRemoteControlView: View {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
             guard result.exitCode == 0 else {
                 let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                lastError = stderr.isEmpty ? "Failed to send command (exit \(result.exitCode))." : stderr
+                if TMuxSessionHelper.isSessionAlreadyGoneError(result.stderr) {
+                    markSessionEnded()
+                }
+                actionError = stderr.isEmpty ? "Failed to send command (exit \(result.exitCode))." : stderr
                 AppHaptics.notify(.error)
                 return false
             }
-            lastError = nil
+            actionError = nil
             if let optimisticID {
                 markOptimisticMessageDelivered(optimisticID)
             }
@@ -3015,7 +3713,7 @@ struct AgentRemoteControlView: View {
             await refreshTranscript()
             return true
         } catch {
-            lastError = error.localizedDescription
+            actionError = error.localizedDescription
             AppHaptics.notify(.error)
             return false
         }
@@ -3027,12 +3725,22 @@ struct AgentRemoteControlView: View {
         lastSentAt = nil
         lastTranscriptChangedAt = nil
 
-        if selectedPaneID == nil, let live = connectedLiveSession {
+        if Self.shouldUseLiveBridgeFastPath(
+            allowLiveFastPath: true,
+            hasHost: host != nil,
+            liveSessionIsTmuxBacked: connectedLiveSession?.isTmuxBacked,
+            selectedPaneID: selectedPaneID
+        ), let live = connectedLiveSession {
+            guard await live.session.probe(timeout: .seconds(3)) else {
+                actionError = "Connection to \(item.hostLabel.isEmpty ? "host" : item.hostLabel) was lost."
+                AppHaptics.notify(.error)
+                return
+            }
             live.bridge.send([0x1B])
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
             live.bridge.send([0x03])
-            lastError = nil
+            actionError = nil
             AppHaptics.notify(.success)
             onDidSendAction()
             try? await Task.sleep(for: .milliseconds(350))
@@ -3042,7 +3750,7 @@ struct AgentRemoteControlView: View {
         }
 
         guard let target = makeHostTarget() else {
-            lastError = "Host is unavailable."
+            actionError = "Host is unavailable."
             AppHaptics.notify(.error)
             return
         }
@@ -3056,7 +3764,10 @@ struct AgentRemoteControlView: View {
             let escResult = try await AgentAuthHelper.exec(escCommand, on: target, timeout: .seconds(8))
             guard escResult.exitCode == 0 else {
                 let stderr = escResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                lastError = stderr.isEmpty ? "Failed to interrupt turn (exit \(escResult.exitCode))." : stderr
+                if TMuxSessionHelper.isSessionAlreadyGoneError(escResult.stderr) {
+                    markSessionEnded()
+                }
+                actionError = stderr.isEmpty ? "Failed to interrupt turn (exit \(escResult.exitCode))." : stderr
                 AppHaptics.notify(.error)
                 return
             }
@@ -3072,19 +3783,19 @@ struct AgentRemoteControlView: View {
             let ctrlCResult = try await AgentAuthHelper.exec(ctrlCCommand, on: target, timeout: .seconds(8))
             guard ctrlCResult.exitCode == 0 else {
                 let stderr = ctrlCResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                lastError = stderr.isEmpty ? "Failed to interrupt turn (exit \(ctrlCResult.exitCode))." : stderr
+                actionError = stderr.isEmpty ? "Failed to interrupt turn (exit \(ctrlCResult.exitCode))." : stderr
                 AppHaptics.notify(.error)
                 return
             }
 
-            lastError = nil
+            actionError = nil
             AppHaptics.notify(.success)
             onDidSendAction()
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
             await refreshTranscript()
         } catch {
-            lastError = error.localizedDescription
+            actionError = error.localizedDescription
             AppHaptics.notify(.error)
         }
     }
@@ -3093,6 +3804,7 @@ struct AgentRemoteControlView: View {
         _ key: String,
         refreshDelay: Duration = .milliseconds(250)
     ) async {
+        guard !isSessionEnded else { return }
         let isInterruptOrEscape = (key == "C-c" || key == "Escape")
         if isInterruptOrEscape {
             lastSentAt = nil
@@ -3108,10 +3820,23 @@ struct AgentRemoteControlView: View {
             }
         }
 
-        if isInterruptOrEscape, selectedPaneID == nil, let live = connectedLiveSession {
+        if isInterruptOrEscape,
+           Self.shouldUseLiveBridgeFastPath(
+               allowLiveFastPath: true,
+               hasHost: host != nil,
+               liveSessionIsTmuxBacked: connectedLiveSession?.isTmuxBacked,
+               selectedPaneID: selectedPaneID
+           ),
+           let live = connectedLiveSession
+        {
+            guard await live.session.probe(timeout: .seconds(3)) else {
+                actionError = "Connection to \(item.hostLabel.isEmpty ? "host" : item.hostLabel) was lost."
+                AppHaptics.notify(.error)
+                return
+            }
             let byte: UInt8 = key == "C-c" ? 0x03 : 0x1B
             live.bridge.send([byte])
-            lastError = nil
+            actionError = nil
             AppHaptics.notify(.success)
             onDidSendAction()
             try? await Task.sleep(for: refreshDelay)
@@ -3121,7 +3846,7 @@ struct AgentRemoteControlView: View {
         }
 
         guard let target = makeHostTarget() else {
-            lastError = "Host is unavailable."
+            actionError = "Host is unavailable."
             AppHaptics.notify(.error)
             return
         }
@@ -3135,18 +3860,21 @@ struct AgentRemoteControlView: View {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
             guard result.exitCode == 0 else {
                 let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                lastError = stderr.isEmpty ? "Failed to send key (exit \(result.exitCode))." : stderr
+                if TMuxSessionHelper.isSessionAlreadyGoneError(result.stderr) {
+                    markSessionEnded()
+                }
+                actionError = stderr.isEmpty ? "Failed to send key (exit \(result.exitCode))." : stderr
                 AppHaptics.notify(.error)
                 return
             }
-            lastError = nil
+            actionError = nil
             AppHaptics.notify(.success)
             onDidSendAction()
             try? await Task.sleep(for: refreshDelay)
             guard !Task.isCancelled else { return }
             await refreshTranscript()
         } catch {
-            lastError = error.localizedDescription
+            actionError = error.localizedDescription
             AppHaptics.notify(.error)
         }
     }
@@ -3155,13 +3883,13 @@ struct AgentRemoteControlView: View {
         _ keys: [String],
         refreshDelay: Duration = .milliseconds(400)
     ) async {
-        guard !keys.isEmpty, !isSending else { return }
+        guard !keys.isEmpty, !isSending, !isSessionEnded else { return }
         isSending = true
         lastSentAt = Date()
         defer { isSending = false }
 
         guard let target = makeHostTarget() else {
-            lastError = "Host is unavailable."
+            actionError = "Host is unavailable."
             AppHaptics.notify(.error)
             return
         }
@@ -3176,7 +3904,10 @@ struct AgentRemoteControlView: View {
                 let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
                 guard result.exitCode == 0 else {
                     let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    lastError = stderr.isEmpty ? "Failed to send key (exit \(result.exitCode))." : stderr
+                    if TMuxSessionHelper.isSessionAlreadyGoneError(result.stderr) {
+                        markSessionEnded()
+                    }
+                    actionError = stderr.isEmpty ? "Failed to send key (exit \(result.exitCode))." : stderr
                     AppHaptics.notify(.error)
                     return
                 }
@@ -3185,20 +3916,20 @@ struct AgentRemoteControlView: View {
                     guard !Task.isCancelled else { return }
                 }
             }
-            lastError = nil
+            actionError = nil
             AppHaptics.notify(.success)
             onDidSendAction()
             try? await Task.sleep(for: refreshDelay)
             guard !Task.isCancelled else { return }
             await refreshTranscript()
         } catch {
-            lastError = error.localizedDescription
+            actionError = error.localizedDescription
             AppHaptics.notify(.error)
         }
     }
 
     private func splitPane(horizontal: Bool) async {
-        guard !isSending, let target = makeHostTarget() else { return }
+        guard !isSending, !isSessionEnded, let target = makeHostTarget() else { return }
         isSending = true
         defer { isSending = false }
 
@@ -3210,18 +3941,21 @@ struct AgentRemoteControlView: View {
             let result = try await AgentAuthHelper.exec(command, on: target, timeout: .seconds(8))
             guard result.exitCode == 0 else {
                 let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                lastError = stderr.isEmpty ? "Failed to split pane (exit \(result.exitCode))." : stderr
+                if TMuxSessionHelper.isSessionAlreadyGoneError(result.stderr) {
+                    markSessionEnded()
+                }
+                actionError = stderr.isEmpty ? "Failed to split pane (exit \(result.exitCode))." : stderr
                 AppHaptics.notify(.error)
                 return
             }
-            lastError = nil
+            actionError = nil
             AppHaptics.notify(.success)
             onDidSendAction()
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled else { return }
             await refreshAll(includePanes: true)
         } catch {
-            lastError = error.localizedDescription
+            actionError = error.localizedDescription
             AppHaptics.notify(.error)
         }
     }
@@ -3236,12 +3970,62 @@ enum AgentComposerPrimaryAction: Equatable, Sendable {
     /// Default -> show amber Send button.
     case send
 
-    static func resolve(liveStatus: AgentInboxStatus, draftPrompt: String) -> Self {
-        let hasDraft = !draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    static func resolve(
+        liveStatus: AgentInboxStatus,
+        draftPrompt: String,
+        hasAttachments: Bool = false
+    ) -> Self {
+        let hasPayload = hasAttachments || !draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if liveStatus == .working {
-            return hasDraft ? .sendWithQueue : .stop
+            return hasPayload ? .sendWithQueue : .stop
         }
         return .send
+    }
+}
+
+/// Pure, unit-testable layout metrics condensing `AgentChatComposerSection` in iPhone landscape (`verticalSizeClass == .compact`).
+struct AgentComposerCompactMetrics: Equatable, Sendable {
+    let maxTextFieldLines: Int
+    let textFieldMinHeight: CGFloat
+    let textFieldTopPadding: CGFloat
+    let textFieldBottomPadding: CGFloat
+    let controlButtonSize: CGFloat
+    let sendButtonSize: CGFloat
+    let actionRowTopPadding: CGFloat
+    let actionRowBottomPadding: CGFloat
+    let outerTopPadding: CGFloat
+    let outerBottomPadding: CGFloat
+    let cardCornerRadius: CGFloat
+
+    static func resolve(isCompactVertical: Bool) -> AgentComposerCompactMetrics {
+        if isCompactVertical {
+            return AgentComposerCompactMetrics(
+                maxTextFieldLines: 2,
+                textFieldMinHeight: 26,
+                textFieldTopPadding: 6,
+                textFieldBottomPadding: 2,
+                controlButtonSize: 28,
+                sendButtonSize: 30,
+                actionRowTopPadding: 0,
+                actionRowBottomPadding: 5,
+                outerTopPadding: 2,
+                outerBottomPadding: 4,
+                cardCornerRadius: 16
+            )
+        }
+        return AgentComposerCompactMetrics(
+            maxTextFieldLines: 6,
+            textFieldMinHeight: 40,
+            textFieldTopPadding: 12,
+            textFieldBottomPadding: 4,
+            controlButtonSize: 32,
+            sendButtonSize: 34,
+            actionRowTopPadding: 2,
+            actionRowBottomPadding: 8,
+            outerTopPadding: 4,
+            outerBottomPadding: 8,
+            cardCornerRadius: 20
+        )
     }
 }
 
@@ -3259,6 +4043,9 @@ struct AgentChatComposerSection: View {
     let hasClipboardImage: Bool
     let isUploadingAttachment: Bool
     let showArrowKeysPad: Bool
+    let isExitedToShell: Bool
+    let isSessionEnded: Bool
+    let composerStore: AgentComposerStateStore
     let discoveredSkills: [RemoteAgentSkill]
     let discoveredRepoFiles: [String]
     let modelPresets: [AgentModelPreset]
@@ -3273,6 +4060,7 @@ struct AgentChatComposerSection: View {
     let onDispatchSlashCommand: (String) -> Void
     let onAttachPhoto: () -> Void
     let onPasteClipboardImage: () -> Void
+    let onCancelAttachmentUpload: (() -> Void)?
     let onSendSpecialKey: (String) -> Void
     let onToggleArrowKeysPad: () -> Void
     let onSplitPane: (Bool) -> Void
@@ -3281,6 +4069,7 @@ struct AgentChatComposerSection: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var draftPrompt: String
     @State private var composerFieldRevision: Int = 0
@@ -3303,6 +4092,9 @@ struct AgentChatComposerSection: View {
         hasClipboardImage: Bool,
         isUploadingAttachment: Bool,
         showArrowKeysPad: Bool,
+        isExitedToShell: Bool = false,
+        isSessionEnded: Bool = false,
+        composerStore: AgentComposerStateStore? = nil,
         discoveredSkills: [RemoteAgentSkill],
         discoveredRepoFiles: [String],
         modelPresets: [AgentModelPreset] = [],
@@ -3318,12 +4110,14 @@ struct AgentChatComposerSection: View {
         onDispatchSlashCommand: @escaping (String) -> Void,
         onAttachPhoto: @escaping () -> Void,
         onPasteClipboardImage: @escaping () -> Void,
+        onCancelAttachmentUpload: (() -> Void)? = nil,
         onSendSpecialKey: @escaping (String) -> Void,
         onToggleArrowKeysPad: @escaping () -> Void,
         onSplitPane: @escaping (Bool) -> Void,
         onOpenRawTerminal: @escaping () -> Void,
         onRequestKillSession: @escaping () -> Void
     ) {
+        let resolvedStore = composerStore ?? .shared
         self.itemID = itemID
         self.agentName = agentName
         self.theme = theme
@@ -3335,6 +4129,9 @@ struct AgentChatComposerSection: View {
         self.hasClipboardImage = hasClipboardImage
         self.isUploadingAttachment = isUploadingAttachment
         self.showArrowKeysPad = showArrowKeysPad
+        self.isExitedToShell = isExitedToShell
+        self.isSessionEnded = isSessionEnded
+        self.composerStore = resolvedStore
         self.discoveredSkills = discoveredSkills
         self.discoveredRepoFiles = discoveredRepoFiles
         self.modelPresets = modelPresets
@@ -3349,12 +4146,28 @@ struct AgentChatComposerSection: View {
         self.onDispatchSlashCommand = onDispatchSlashCommand
         self.onAttachPhoto = onAttachPhoto
         self.onPasteClipboardImage = onPasteClipboardImage
+        self.onCancelAttachmentUpload = onCancelAttachmentUpload
         self.onSendSpecialKey = onSendSpecialKey
         self.onToggleArrowKeysPad = onToggleArrowKeysPad
         self.onSplitPane = onSplitPane
         self.onOpenRawTerminal = onOpenRawTerminal
         self.onRequestKillSession = onRequestKillSession
-        _draftPrompt = State(initialValue: initialDraftPrompt)
+        let hydratedDraft = !initialDraftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? initialDraftPrompt
+            : resolvedStore.draftPrompt(for: itemID)
+        _draftPrompt = State(initialValue: hydratedDraft)
+    }
+
+    private var isCompactVertical: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var compactMetrics: AgentComposerCompactMetrics {
+        AgentComposerCompactMetrics.resolve(isCompactVertical: isCompactVertical)
+    }
+
+    private var attachmentPaths: [String] {
+        composerStore.attachmentPaths(for: itemID)
     }
 
     private var p3: P3PhosphorPalette {
@@ -3393,19 +4206,44 @@ struct AgentChatComposerSection: View {
         return .ignore
     }
 
+    static func canSendDraft(
+        draftPrompt: String,
+        attachmentCount: Int = 0,
+        isSending: Bool,
+        isUploadingAttachment: Bool,
+        isSessionEnded: Bool = false,
+        canDispatchRemote: Bool
+    ) -> Bool {
+        let hasPayload = attachmentCount > 0 || !draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !isSending && !isUploadingAttachment && !isSessionEnded && canDispatchRemote && hasPayload
+    }
+
     private var primaryActionMode: AgentComposerPrimaryAction {
-        AgentComposerPrimaryAction.resolve(liveStatus: liveStatus, draftPrompt: draftPrompt)
+        AgentComposerPrimaryAction.resolve(
+            liveStatus: liveStatus,
+            draftPrompt: draftPrompt,
+            hasAttachments: !attachmentPaths.isEmpty
+        )
     }
 
     private var canSendDraftPrompt: Bool {
-        !isSending && canDispatchRemote && !draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        Self.canSendDraft(
+            draftPrompt: draftPrompt,
+            attachmentCount: attachmentPaths.count,
+            isSending: isSending,
+            isUploadingAttachment: isUploadingAttachment,
+            isSessionEnded: isSessionEnded,
+            canDispatchRemote: canDispatchRemote
+        )
     }
 
     private var canQueuePrompt: Bool {
-        canDispatchRemote && !draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasPayload = !attachmentPaths.isEmpty || !draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !isUploadingAttachment && !isSessionEnded && canDispatchRemote && hasPayload
     }
 
     private var matchingSlashCommands: [AgentSlashCommand] {
+        guard !isExitedToShell, !isSessionEnded else { return [] }
         let matched = AgentSlashCommandCatalog.matching(query: draftPrompt)
         if !matched.isEmpty {
             return matched
@@ -3417,6 +4255,7 @@ struct AgentChatComposerSection: View {
     }
 
     private var matchingRemoteSkills: [RemoteAgentSkill] {
+        guard !isExitedToShell, !isSessionEnded else { return [] }
         let matched = AgentSkillDiscovery.matching(skills: discoveredSkills, query: draftPrompt)
         if !matched.isEmpty {
             return matched
@@ -3428,6 +4267,7 @@ struct AgentChatComposerSection: View {
     }
 
     private var matchingMacros: [AgentPromptMacro] {
+        guard !isExitedToShell, !isSessionEnded else { return [] }
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("/") {
             return macroStore.matching(query: trimmed)
@@ -3443,7 +4283,8 @@ struct AgentChatComposerSection: View {
     }
 
     private var activeFileMentionQuery: String? {
-        AgentFileMentionHelper.activeMentionQuery(in: draftPrompt)
+        guard !isSessionEnded else { return nil }
+        return AgentFileMentionHelper.activeMentionQuery(in: draftPrompt)
     }
 
     private var matchingRepoFiles: [String] {
@@ -3507,16 +4348,35 @@ struct AgentChatComposerSection: View {
 
             promptBar
         }
+        .onAppear {
+            if !draftPrompt.isEmpty {
+                composerStore.setDraftPrompt(draftPrompt, for: itemID)
+            } else {
+                let stored = composerStore.draftPrompt(for: itemID)
+                if !stored.isEmpty {
+                    draftPrompt = stored
+                }
+            }
+        }
+        .onChange(of: itemID) { _, newItemID in
+            voiceDictation.stopRecording()
+            isSlashPickerPinned = false
+            draftPrompt = composerStore.draftPrompt(for: newItemID)
+        }
+        .onChange(of: draftPrompt) { _, newDraft in
+            composerStore.setDraftPrompt(newDraft, for: itemID)
+            voiceDictation.syncExternalDraftChange(newDraft)
+        }
         .onChange(of: focusTrigger) { _, _ in
             isPromptFocused = true
         }
         .onChange(of: draftInjectionRequest) { _, request in
             guard let request else { return }
             switch request.mode {
-            case .replace:
+            case .replace, .restoreFailedPrompt:
                 draftPrompt = request.text
             case .appendRemotePath:
-                draftPrompt = AgentComposerMedia.appendRemotePath(request.text, to: draftPrompt)
+                composerStore.addAttachmentPath(request.text, for: itemID)
             }
             isSlashPickerPinned = false
             isPromptFocused = true
@@ -3572,8 +4432,52 @@ struct AgentChatComposerSection: View {
         return Color.black.opacity(palette.isDark ? 0.26 : 0.06)
     }
 
+    private var attachmentChipsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(attachmentPaths, id: \.self) { path in
+                    HStack(spacing: 5) {
+                        Image(systemName: "photo.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(p3.schematicBlue)
+                        Text(AgentComposerStateStore.displayAttachmentName(for: path))
+                            .font(.system(.caption2, design: .monospaced).weight(.medium))
+                            .foregroundStyle(p3.warmIvory)
+                            .lineLimit(1)
+                        Button {
+                            AppHaptics.impact(.light)
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                composerStore.removeAttachmentPath(path, for: itemID)
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(p3.mutedSlate)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove attachment \(AgentComposerStateStore.displayAttachmentName(for: path))")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(p3.recessedWell, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(p3.schematicBlue.opacity(0.35), lineWidth: 0.75)
+                    )
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, isCompactVertical ? 5 : 8)
+            .padding(.bottom, 2)
+        }
+    }
+
     private var promptBar: some View {
-        let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let metrics = compactMetrics
+        let cardShape = RoundedRectangle(cornerRadius: metrics.cardCornerRadius, style: .continuous)
+        let placeholder = isSessionEnded
+            ? "Session ended — relaunch to continue"
+            : AgentSessionLifecycleDetector.composerPlaceholder(isExitedToShell: isExitedToShell)
 
         return VStack(spacing: 0) {
             if isUploadingAttachment || voiceDictation.isRecording || voiceDictation.errorMessage != nil {
@@ -3581,13 +4485,19 @@ struct AgentChatComposerSection: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
+                if !attachmentPaths.isEmpty {
+                    attachmentChipsStrip
+                }
+
                 // Row 1: Full 100% width input area
-                TextField("Ask anything, @ to mention, / for actions", text: $draftPrompt, axis: .vertical)
+                TextField(placeholder, text: $draftPrompt, axis: .vertical)
                     .id(composerFieldRevision)
                     .font(.subheadline)
-                    .lineLimit(1...6)
-                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .topLeading)
-                    .textInputAutocapitalization(.sentences)
+                    .lineLimit(1...metrics.maxTextFieldLines)
+                    .frame(maxWidth: .infinity, minHeight: metrics.textFieldMinHeight, alignment: .topLeading)
+                    .textInputAutocapitalization(isExitedToShell ? .never : .sentences)
+                    .autocorrectionDisabled(isExitedToShell)
+                    .disabled(isSessionEnded)
                     .submitLabel(.send)
                     .focused($isPromptFocused)
                     .onSubmit {
@@ -3629,18 +4539,18 @@ struct AgentChatComposerSection: View {
                         }
                     }
                     .padding(.horizontal, 14)
-                    .padding(.top, 12)
-                    .padding(.bottom, 4)
+                    .padding(.top, metrics.textFieldTopPadding)
+                    .padding(.bottom, metrics.textFieldBottomPadding)
 
                 // Row 2: Clean bottom action bar inside the same card
                 HStack(spacing: 6) {
                     composerActionsMenu
 
-                    if horizontalSizeClass != .compact {
+                    if horizontalSizeClass != .compact && !isExitedToShell {
                         slashCommandButton
                     }
 
-                    if !modelPresets.isEmpty {
+                    if !modelPresets.isEmpty && !isExitedToShell {
                         composerModelPickerPill
                     }
 
@@ -3651,8 +4561,8 @@ struct AgentChatComposerSection: View {
                     primaryActionCluster
                 }
                 .padding(.horizontal, 10)
-                .padding(.bottom, 8)
-                .padding(.top, 2)
+                .padding(.bottom, metrics.actionRowBottomPadding)
+                .padding(.top, metrics.actionRowTopPadding)
             }
             .background(composerCardFill, in: cardShape)
             .overlay(
@@ -3666,21 +4576,22 @@ struct AgentChatComposerSection: View {
                 y: 2
             )
             .padding(.horizontal, 10)
-            .padding(.top, 4)
-            .padding(.bottom, 8)
+            .padding(.top, metrics.outerTopPadding)
+            .padding(.bottom, metrics.outerBottomPadding)
         }
         .background(surfaceBase)
     }
 
     private var slashCommandButton: some View {
-        Button {
+        let btnSize = compactMetrics.controlButtonSize
+        return Button {
             AppHaptics.impact(.light)
             toggleSlashCommandPicker()
         } label: {
             Text("/")
                 .font(.system(.subheadline, design: .monospaced).weight(.bold))
                 .foregroundStyle(isShowingSlashPicker ? p3.p3Phosphor : p3.warmIvory.opacity(0.8))
-                .frame(width: 32, height: 32)
+                .frame(width: btnSize, height: btnSize)
                 .background(
                     isShowingSlashPicker
                         ? palette.pillFill(for: p3.p3Phosphor)
@@ -3702,6 +4613,7 @@ struct AgentChatComposerSection: View {
 
     private var composerModelPickerPill: some View {
         let activeTint = currentModelDisplayName != nil ? p3.p3Phosphor : p3.schematicBlue
+        let pillHeight = compactMetrics.controlButtonSize
         return Menu {
             ForEach(modelPresets) { preset in
                 Button {
@@ -3726,7 +4638,7 @@ struct AgentChatComposerSection: View {
         } label: {
             HStack(spacing: 4) {
                 Text("✦")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(activeTint)
                 Text(currentModelDisplayName ?? "Model")
                     .font(.caption.weight(.semibold))
@@ -3734,11 +4646,12 @@ struct AgentChatComposerSection: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.caption2.weight(.bold))
+                    .scaleEffect(0.8)
                     .foregroundStyle(p3.mutedSlate)
             }
             .padding(.horizontal, 9)
-            .frame(height: 32)
+            .frame(height: pillHeight)
             .background(
                 palette.isDark ? Color.white.opacity(0.05) : palette.cardFill,
                 in: Capsule()
@@ -3758,6 +4671,8 @@ struct AgentChatComposerSection: View {
 
     @ViewBuilder
     private var primaryActionCluster: some View {
+        let sendSize = compactMetrics.sendButtonSize
+        let pillHeight = compactMetrics.controlButtonSize
         switch primaryActionMode {
         case .stop:
             Button {
@@ -3765,9 +4680,9 @@ struct AgentChatComposerSection: View {
                 onInterruptTurn()
             } label: {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.footnote.weight(.bold))
                     .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
+                    .frame(width: sendSize, height: sendSize)
                     .background(
                         p3.avionicsVermilion,
                         in: RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -3785,7 +4700,7 @@ struct AgentChatComposerSection: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                         Text("Queue")
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
@@ -3793,7 +4708,7 @@ struct AgentChatComposerSection: View {
                     }
                     .foregroundStyle(canQueuePrompt ? p3.p3Phosphor : .secondary)
                     .padding(.horizontal, 9)
-                    .frame(height: 32)
+                    .frame(height: pillHeight)
                     .background(
                         canQueuePrompt ? p3.p3Phosphor.opacity(0.14) : palette.cardFill,
                         in: Capsule()
@@ -3820,6 +4735,7 @@ struct AgentChatComposerSection: View {
 
     private var sendDraftButton: some View {
         let isActiveSend = canSendDraftPrompt
+        let sendSize = compactMetrics.sendButtonSize
         return Button {
             handleSendDraftPrompt()
         } label: {
@@ -3830,11 +4746,11 @@ struct AgentChatComposerSection: View {
                         .tint(palette.proBrandAmberButtonInk)
                 } else {
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(.subheadline.weight(.bold))
                 }
             }
             .foregroundStyle(isActiveSend ? palette.proBrandAmberButtonInk : p3.mutedSlate)
-            .frame(width: 34, height: 34)
+            .frame(width: sendSize, height: sendSize)
             .background(
                 isActiveSend
                     ? p3.p3Phosphor
@@ -3863,6 +4779,21 @@ struct AgentChatComposerSection: View {
                     Text("Uploading image to host…")
                         .font(.system(.caption2, design: .monospaced).weight(.medium))
                         .foregroundStyle(p3.p3Phosphor)
+                    if let onCancelAttachmentUpload {
+                        Button {
+                            AppHaptics.impact(.light)
+                            onCancelAttachmentUpload()
+                        } label: {
+                            Text("Cancel")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(p3.mutedSlate)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(palette.cardFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cancel image upload")
+                    }
                 }
             }
 
@@ -3889,26 +4820,45 @@ struct AgentChatComposerSection: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                     Spacer(minLength: 4)
+                    if voiceDictation.isPermissionDenied {
+                        Button {
+                            AppHaptics.impact(.light)
+                            voiceDictation.openSystemSettings()
+                        } label: {
+                            Text("Open Settings")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .foregroundStyle(palette.proBrandAmberButtonInk)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(p3.p3Phosphor, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel("Open Settings to enable microphone and speech permissions")
+                    }
                     Button {
-                        voiceDictation.errorMessage = nil
+                        voiceDictation.clearError()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss dictation error")
                 }
             }
 
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 6)
+        .padding(.top, isCompactVertical ? 3 : 6)
         .padding(.bottom, 2)
     }
 
     private var voiceDictationButton: some View {
         let isRecording = voiceDictation.isRecording
+        let btnSize = compactMetrics.controlButtonSize
         return Button {
             AppHaptics.impact(isRecording ? .light : .medium)
             Task {
@@ -3921,20 +4871,20 @@ struct AgentChatComposerSection: View {
                 if isRecording {
                     Circle()
                         .fill(p3.avionicsVermilion.opacity(0.22))
-                        .frame(width: 32, height: 32)
+                        .frame(width: btnSize, height: btnSize)
                         .scaleEffect(micPulse ? 1.18 : 0.94)
                 }
 
                 Image(systemName: isRecording ? "mic.fill" : "mic")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(isRecording ? p3.avionicsVermilion : p3.warmIvory.opacity(0.75))
-                    .frame(width: 32, height: 32)
+                    .frame(width: btnSize, height: btnSize)
                     .contentShape(Circle())
             }
-            .frame(width: 32, height: 32)
+            .frame(width: btnSize, height: btnSize)
         }
         .buttonStyle(.plain)
-        .disabled(isSending || voiceDictation.isRequestingPermission)
+        .disabled(isSending || isSessionEnded || voiceDictation.isRequestingPermission)
         .accessibilityLabel(isRecording ? "Stop voice dictation" : "Dictate prompt with voice")
         .onChange(of: voiceDictation.isRecording) { _, recording in
             if recording {
@@ -4069,10 +5019,11 @@ struct AgentChatComposerSection: View {
             }
             .disabled(isSending)
         } label: {
+            let btnSize = compactMetrics.controlButtonSize
             Image(systemName: "plus")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(showArrowKeysPad ? palette.proBrandAmber : p3.warmIvory.opacity(0.85))
-                .frame(width: 32, height: 32)
+                .frame(width: btnSize, height: btnSize)
                 .background(
                     showArrowKeysPad
                         ? palette.pillFill(for: palette.proBrandAmber)
@@ -4093,6 +5044,8 @@ struct AgentChatComposerSection: View {
     private func resetComposerDraft(preserveFocus: Bool) {
         let wasFocused = isPromptFocused
         draftPrompt = ""
+        composerStore.setDraftPrompt("", for: itemID)
+        composerStore.clearAttachments(for: itemID)
         isSlashPickerPinned = false
         #if !targetEnvironment(macCatalyst)
         composerFieldRevision &+= 1
@@ -4121,19 +5074,27 @@ struct AgentChatComposerSection: View {
 
     private func handleSendDraftPrompt() {
         voiceDictation.stopRecording()
-        let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSending, canDispatchRemote else { return }
+        guard canSendDraftPrompt else { return }
+        let outgoing = AgentComposerStateStore.composeOutgoingPrompt(
+            draftPrompt: draftPrompt,
+            attachmentPaths: attachmentPaths
+        )
+        guard !outgoing.isEmpty else { return }
         resetComposerDraft(preserveFocus: true)
-        onSendPrompt(trimmed)
+        onSendPrompt(outgoing)
     }
 
     private func handleQueueDraftPrompt() {
         voiceDictation.stopRecording()
-        let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, canDispatchRemote else { return }
+        guard canQueuePrompt else { return }
+        let outgoing = AgentComposerStateStore.composeOutgoingPrompt(
+            draftPrompt: draftPrompt,
+            attachmentPaths: attachmentPaths
+        )
+        guard !outgoing.isEmpty else { return }
         withAnimation(.easeInOut(duration: 0.16)) {
             resetComposerDraft(preserveFocus: true)
         }
-        onQueuePrompt(trimmed)
+        onQueuePrompt(outgoing)
     }
 }

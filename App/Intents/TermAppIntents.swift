@@ -192,12 +192,14 @@ struct ResumeAgentIntent: AppIntent {
 
     @MainActor
     func enqueue(into router: DeepLinkRouter, cacheDefaults: UserDefaults = .standard) {
-        if let lastSession = AISessionCacheStore.lastOpenSession(defaults: cacheDefaults) {
+        let targetSession = AISessionCacheStore.lastOpenSession(defaults: cacheDefaults)
+            ?? AISessionCacheStore.load(defaults: cacheDefaults).first(where: \.isAISession)
+        if let targetSession {
             router.enqueue(
                 .launchAgent(
-                    hostID: lastSession.hostID,
-                    agentSlug: lastSession.agentSlug,
-                    sessionName: lastSession.sessionName
+                    hostID: targetSession.hostID,
+                    agentSlug: targetSession.agentSlug,
+                    sessionName: targetSession.sessionName
                 )
             )
         } else {

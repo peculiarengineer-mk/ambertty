@@ -507,6 +507,7 @@ struct TerminalPane: View {
     @Environment(AppLockManager.self) private var appLock
     @Environment(ProStore.self) private var proStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @AppStorage(AppearanceSettings.fontSizeKey) private var fontSize = AppearanceSettings.defaultFontSize
@@ -536,6 +537,12 @@ struct TerminalPane: View {
 
     private var hasTerminalModalPresented: Bool {
         inspectingSecurity || showingPaywall || showingQuickSnippets
+    }
+
+    /// Defaults scrollback search match context to collapsed (`false`) in `verticalSizeClass == .compact`
+    /// (`844×390` landscape) so terminal rows remain visible instead of being crushed to `0pt`.
+    nonisolated static func shouldExpandSearchContextByDefault(isCompactVerticalSize: Bool) -> Bool {
+        !isCompactVerticalSize
     }
 
     static var hasHardwareKeyboardAttached: Bool {
@@ -604,8 +611,8 @@ struct TerminalPane: View {
                         },
                         onDismiss: { dismissSearch() }
                     )
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, verticalSizeClass == .compact ? 2 : 6)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
@@ -637,6 +644,9 @@ struct TerminalPane: View {
                         showZoomHUD(for: updated)
                     }
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minHeight: verticalSizeClass == .compact ? 64 : 44)
+                .layoutPriority(1)
                 .simultaneousGesture(
                     TapGesture().onEnded {
                         live.recordTerminalFocusInteraction()
@@ -772,7 +782,15 @@ struct TerminalPane: View {
             refreshScrollbackLinesIfNeeded()
             searchState.updateQuery(newValue)
             if let match = searchState.currentMatch {
+                if verticalSizeClass == .compact {
+                    isSearchContextExpanded = false
+                }
                 _ = live.controller.scrollToBufferRow(match.lineIndex, animated: !reduceMotion)
+            }
+        }
+        .onChange(of: verticalSizeClass) { _, newClass in
+            if newClass == .compact {
+                isSearchContextExpanded = false
             }
         }
         .task(id: isSearchVisible) {
@@ -940,6 +958,9 @@ struct TerminalPane: View {
         live.controller.dismissKeyboard()
         refreshScrollbackLinesIfNeeded()
         if !isSearchVisible {
+            isSearchContextExpanded = Self.shouldExpandSearchContextByDefault(
+                isCompactVerticalSize: verticalSizeClass == .compact
+            )
             if reduceMotion {
                 isSearchVisible = true
             } else {
@@ -979,6 +1000,9 @@ struct TerminalPane: View {
             return
         }
         AppHaptics.impact(.light)
+        if verticalSizeClass == .compact {
+            isSearchContextExpanded = false
+        }
         _ = live.controller.scrollToBufferRow(target.lineIndex, animated: !reduceMotion)
     }
 
@@ -987,6 +1011,9 @@ struct TerminalPane: View {
         onFocusPane?()
         if dismissSoftwareKeyboard && !Self.hasHardwareKeyboardAttached {
             isSearchFieldFocused = false
+        }
+        if verticalSizeClass == .compact {
+            isSearchContextExpanded = false
         }
         let scrolled = live.controller.scrollToBufferRow(match.lineIndex, animated: !reduceMotion)
         if !scrolled {
@@ -1157,6 +1184,20 @@ struct TerminalPane: View {
 struct SessionSceneView: View {
     static let windowGroupID = "session"
     let id: UUID?
+
+    /// Parses both `termapp://` and `ambertty://` external URLs into `TermAppDeepLink`.
+    nonisolated static func parseExternalDeepLink(_ url: URL) -> TermAppDeepLink? {
+        if let direct = TermAppDeepLink.parse(url) {
+            return direct
+        }
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "ambertty" else {
+            return nil
+        }
+        components.scheme = TermAppDeepLink.scheme
+        guard let normalizedURL = components.url else { return nil }
+        return TermAppDeepLink.parse(normalizedURL)
+    }
     @Environment(\.modelContext) private var modelContext
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(SessionManager.self) private var manager
@@ -1268,6 +1309,17 @@ struct SessionSceneView: View {
         .tint(theme.accentColor)
         .modifier(PrivacyBlurModifier())
         .sessionToolSheets(item: $activeToolSheet, theme: theme)
+        .onAppear {
+            ReconnectCoordinator.bindAppLock(appLock)
+        }
+        .onChange(of: appLock.isLocked) { _, _ in
+            ReconnectCoordinator.bindAppLock(appLock)
+        }
+        .onOpenURL { url in
+            if let link = Self.parseExternalDeepLink(url) {
+                DeepLinkRouter.shared.enqueue(link)
+            }
+        }
         .background(SceneReader(scene: $scene))
         .onChange(of: scene) { _, s in
             if dismissing, let s { UIApplication.shared.requestSceneSessionDestruction(s.session, options: nil) }
@@ -1579,6 +1631,9 @@ private struct TerminalScrollbackSearchBar: View {
     let onCopyCurrentMatch: () -> Void
     let onDismiss: () -> Void
 
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var isCompactHeight: Bool { verticalSizeClass == .compact }
+
     private static let smokedCarbonFill = Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
     private static let smokedCarbonBorder = Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
     private static let warmAmber = Color(red: 0xF5 / 255.0, green: 0x9E / 255.0, blue: 0x0B / 255.0)
@@ -1668,8 +1723,9 @@ private struct TerminalScrollbackSearchBar: View {
                         )
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 8)
+            .padding(.vertical, isCompactHeight ? 4 : 7)
+            .frame(minWidth: 0, maxWidth: .infinity)
             .background(inputPillFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -1679,7 +1735,7 @@ private struct TerminalScrollbackSearchBar: View {
                     )
             )
 
-            HStack(spacing: 2) {
+            HStack(spacing: 0) {
                 Button(action: onPrevious) {
                     Image(systemName: "chevron.up")
                         .font(.system(size: 13, weight: .semibold))
@@ -1688,7 +1744,7 @@ private struct TerminalScrollbackSearchBar: View {
                                 ? theme.secondaryForegroundColor.opacity(0.4)
                                 : theme.foregroundColor
                         )
-                        .frame(width: 32, height: 34)
+                        .frame(width: 30, height: isCompactHeight ? 28 : 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1703,7 +1759,7 @@ private struct TerminalScrollbackSearchBar: View {
                                 ? theme.secondaryForegroundColor.opacity(0.4)
                                 : theme.foregroundColor
                         )
-                        .frame(width: 32, height: 34)
+                        .frame(width: 30, height: isCompactHeight ? 28 : 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1714,15 +1770,17 @@ private struct TerminalScrollbackSearchBar: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 12.5, weight: .bold))
                         .foregroundStyle(theme.secondaryForegroundColor)
-                        .frame(width: 32, height: 34)
+                        .frame(width: 30, height: isCompactHeight ? 28 : 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close search")
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.vertical, isCompactHeight ? 3 : 6)
     }
 
     private func matchContextSection(for match: TerminalScrollbackSearcher.Match) -> some View {
@@ -1921,11 +1979,15 @@ struct CalmTerminalFloatingDock: View {
     let onOpenSnippets: () -> Void
     let onRequestMultilinePaste: (String) -> Void
 
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var currentPage = 0
     @State private var ctrlActive = false
     @State private var altActive = false
     @State private var showArrowPad = false
     @State private var lastArrowStepOffset: CGPoint = .zero
+
+    private var isCompactHeight: Bool { verticalSizeClass == .compact }
+    private var keyRowHeight: CGFloat { isCompactHeight ? 26 : 32 }
 
     private var pillFill: Color {
         theme.isDark
@@ -1948,20 +2010,22 @@ struct CalmTerminalFloatingDock: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: isCompactHeight ? 4 : 8) {
             if showArrowPad {
                 floatingArrowPad
                     .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 leftQuickKeysPill
                 rightActionPill
             }
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
+        .padding(.top, isCompactHeight ? 2 : 5)
+        .padding(.bottom, isCompactHeight ? 3 : 8)
         .onAppear {
             syncModifiersFromBar()
         }
@@ -1971,16 +2035,19 @@ struct CalmTerminalFloatingDock: View {
     }
 
     private var leftQuickKeysPill: some View {
-        VStack(spacing: 3) {
-            Group {
-                if currentPage == 0 {
-                    pageOneKeys
-                } else {
-                    pageTwoKeys
+        VStack(spacing: isCompactHeight ? 1 : 3) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                Group {
+                    if currentPage == 0 {
+                        pageOneKeys
+                    } else {
+                        pageTwoKeys
+                    }
                 }
+                .frame(height: keyRowHeight)
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 32)
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .frame(height: keyRowHeight)
 
             HStack(spacing: 5) {
                 ForEach(0..<2, id: \.self) { index in
@@ -1990,7 +2057,7 @@ struct CalmTerminalFloatingDock: View {
                                 ? theme.foregroundColor
                                 : theme.secondaryForegroundColor.opacity(0.35)
                         )
-                        .frame(width: 4.5, height: 4.5)
+                        .frame(width: isCompactHeight ? 3.5 : 4.5, height: isCompactHeight ? 3.5 : 4.5)
                 }
             }
             .contentShape(Rectangle())
@@ -2002,10 +2069,10 @@ struct CalmTerminalFloatingDock: View {
             }
             .accessibilityLabel("Quick keys page \(currentPage + 1) of 2")
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
-        .padding(.bottom, 5)
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
+        .padding(.top, isCompactHeight ? 3 : 6)
+        .padding(.bottom, isCompactHeight ? 3 : 5)
+        .frame(minWidth: 0, maxWidth: .infinity)
         .background(pillFill, in: Capsule())
         .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 1))
         .shadow(color: shadowColor, radius: 12, x: 0, y: 4)
@@ -2025,34 +2092,29 @@ struct CalmTerminalFloatingDock: View {
     }
 
     private var pageOneKeys: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 4) {
             dockPageOneTextKey("esc", accessibilityLabel: "Escape") {
                 emitBytes(KeyEncoder.escape)
             }
-            Spacer(minLength: 2)
             dockPageOneModifierKey("ctrl", active: ctrlActive, accessibilityLabel: "Control") {
                 toggleBarModifier(accessibilityLabel: "Control")
             }
-            Spacer(minLength: 2)
             dockPageOneModifierKey("alt", active: altActive, accessibilityLabel: "Alt") {
                 toggleBarModifier(accessibilityLabel: "Alt")
             }
-            Spacer(minLength: 2)
             dockPageOneTextKey("tab", accessibilityLabel: "Tab") {
                 emitBytes(KeyEncoder.tab)
             }
-            Spacer(minLength: 2)
             dockPageOneTextKey("⇧tab", accessibilityLabel: "Shift Tab") {
                 emitBytes([0x1B, 0x5B, 0x5A])
             }
-            Spacer(minLength: 2)
             arrowPadTriggerButton
         }
         .padding(.horizontal, 2)
     }
 
     private var pageTwoKeys: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 4) {
             dockTextKey("|", accessibilityLabel: "Pipe") {
                 emitText("|")
             }
@@ -2074,6 +2136,7 @@ struct CalmTerminalFloatingDock: View {
                 onOpenSnippets()
             }
         }
+        .padding(.horizontal, 2)
     }
 
     private var arrowPadTriggerButton: some View {
@@ -2087,7 +2150,7 @@ struct CalmTerminalFloatingDock: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(showArrowPad ? warmAmber : theme.foregroundColor)
                 .padding(.horizontal, 5)
-                .frame(minWidth: 26, minHeight: 32)
+                .frame(minWidth: 26, minHeight: keyRowHeight)
                 .background(
                     showArrowPad ? warmAmber.opacity(0.16) : .clear,
                     in: Capsule()
@@ -2159,7 +2222,7 @@ struct CalmTerminalFloatingDock: View {
             Image(systemName: symbol)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(theme.foregroundColor)
-                .frame(width: 38, height: 32)
+                .frame(width: 34, height: isCompactHeight ? 28 : 32)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2167,14 +2230,16 @@ struct CalmTerminalFloatingDock: View {
     }
 
     private var rightActionPill: some View {
-        HStack(spacing: 2) {
+        let actionHeight: CGFloat = isCompactHeight ? 33 : 42
+        let actionWidth: CGFloat = isCompactHeight ? 34 : 36
+        return HStack(spacing: 1) {
             Button {
                 emitBytes([0x0D])
             } label: {
                 Image(systemName: "return")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(warmAmber)
-                    .frame(width: 38, height: 42)
+                    .frame(width: actionWidth, height: actionHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2184,7 +2249,7 @@ struct CalmTerminalFloatingDock: View {
                 Image(systemName: "keyboard")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(isKeyboardActive ? warmAmber : theme.foregroundColor)
-                    .frame(width: 38, height: 42)
+                    .frame(width: actionWidth, height: actionHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2194,14 +2259,15 @@ struct CalmTerminalFloatingDock: View {
                 Image(systemName: "sparkles")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(live.showAIAgentControls ? warmAmber : theme.foregroundColor)
-                    .frame(width: 38, height: 42)
+                    .frame(width: actionWidth, height: actionHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("AI Prompt Composer")
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 5)
+        .padding(.vertical, isCompactHeight ? 2 : 3)
+        .fixedSize(horizontal: true, vertical: false)
         .background(pillFill, in: Capsule())
         .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 1))
         .shadow(color: shadowColor, radius: 12, x: 0, y: 4)
@@ -2217,9 +2283,8 @@ struct CalmTerminalFloatingDock: View {
                 .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(theme.foregroundColor)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .padding(.horizontal, 3)
-                .frame(minHeight: 32)
+                .padding(.horizontal, 5)
+                .frame(minHeight: keyRowHeight)
                 .fixedSize(horizontal: true, vertical: false)
                 .contentShape(Rectangle())
         }
@@ -2238,9 +2303,8 @@ struct CalmTerminalFloatingDock: View {
                 .font(.system(size: 12.5, weight: active ? .bold : .medium, design: .monospaced))
                 .foregroundStyle(active ? warmAmber : theme.foregroundColor)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .padding(.horizontal, 5)
-                .frame(minHeight: 32)
+                .padding(.horizontal, 6)
+                .frame(minHeight: keyRowHeight)
                 .fixedSize(horizontal: true, vertical: false)
                 .background(
                     active ? warmAmber.opacity(0.16) : .clear,
@@ -2268,8 +2332,9 @@ struct CalmTerminalFloatingDock: View {
                 .font(.system(size: 13, weight: .medium, design: .monospaced))
                 .foregroundStyle(theme.foregroundColor)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity, minHeight: 32)
+                .padding(.horizontal, 6)
+                .frame(minWidth: 32, minHeight: keyRowHeight)
+                .fixedSize(horizontal: true, vertical: false)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2286,7 +2351,8 @@ struct CalmTerminalFloatingDock: View {
             Image(systemName: symbolName)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(tint)
-                .frame(maxWidth: .infinity, minHeight: 32)
+                .padding(.horizontal, 6)
+                .frame(minWidth: 32, minHeight: keyRowHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

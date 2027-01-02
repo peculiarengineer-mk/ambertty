@@ -14,6 +14,63 @@ enum AppContainer {
         set { syncState.withLock { $0 = newValue } }
     }
 
+    /// Moves an existing SQLite-backed SwiftData store and any `-wal`/`-shm` sidecars to a
+    /// `.backup-<timestamp>` path before recovery resets the store, returning the backup base URL
+    /// if at least one file existed on disk.
+    @discardableResult
+    static func backupStoreFiles(
+        at storeURL: URL,
+        now: Date = Date(),
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let suffixes = ["", "-wal", "-shm"]
+        let existingSuffixes = suffixes.filter { suffix in
+            fileManager.fileExists(atPath: storeURL.path + suffix)
+        }
+        guard !existingSuffixes.isEmpty else { return nil }
+
+        let timestamp = Int64(now.timeIntervalSince1970)
+        var candidateBasePath = "\(storeURL.path).backup-\(timestamp)"
+        var collisionIndex = 1
+        while suffixes.contains(where: { fileManager.fileExists(atPath: candidateBasePath + $0) }) {
+            candidateBasePath = "\(storeURL.path).backup-\(timestamp)-\(collisionIndex)"
+            collisionIndex += 1
+        }
+        let backupBaseURL = URL(fileURLWithPath: candidateBasePath)
+
+        var backedUpAny = false
+        for suffix in existingSuffixes {
+            let sourceURL = URL(fileURLWithPath: storeURL.path + suffix)
+            let destinationURL = URL(fileURLWithPath: backupBaseURL.path + suffix)
+            do {
+                try fileManager.moveItem(at: sourceURL, to: destinationURL)
+                backedUpAny = true
+            } catch {
+                do {
+                    try fileManager.copyItem(at: sourceURL, to: destinationURL)
+                    backedUpAny = true
+                } catch {
+                    log.error(
+                        "Failed to back up SwiftData store file \(sourceURL.lastPathComponent, privacy: .public): \(String(describing: error), privacy: .public)"
+                    )
+                }
+            }
+        }
+        return backedUpAny ? backupBaseURL : nil
+    }
+
+    /// Backs up any existing SQLite store files to `.backup-<timestamp>` and removes remaining originals/sidecars.
+    @discardableResult
+    static func backupAndRemoveStoreFiles(
+        at storeURL: URL,
+        now: Date = Date(),
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let backupURL = backupStoreFiles(at: storeURL, now: now, fileManager: fileManager)
+        removeStoreFiles(at: storeURL, fileManager: fileManager)
+        return backupURL
+    }
+
     /// Removes a SQLite-backed SwiftData store and its `-wal`/`-shm` sidecars, ignoring missing files.
     static func removeStoreFiles(at storeURL: URL, fileManager: FileManager = .default) {
         let urls = [
@@ -53,7 +110,7 @@ enum AppContainer {
         },
         resetStore: () -> Void = {
             let local = ModelConfiguration(schema: Schema([Host.self]), cloudKitDatabase: .none)
-            removeStoreFiles(at: local.url)
+            backupAndRemoveStoreFiles(at: local.url)
         },
         inMemoryContainer: (Schema) throws -> ModelContainer = { schema in
             let inMemory = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)

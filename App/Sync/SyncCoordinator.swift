@@ -148,13 +148,20 @@ actor SyncCoordinator {
         }
     }
 
-    /// Makes local host passwords and known-host entries synchronizable on `@MainActor` so Keychain
-    /// promotions serialize cleanly with UI-driven Keychain writes. Never the reverse; key and
-    /// passphrase services are not touched.
+    /// Keychain services whose local secrets are promoted to synchronizable items when iCloud sync is on.
+    /// SSH private keys and key passphrases remain device-only and are never promoted.
+    nonisolated static let promotableKeychainServices: [String] = [
+        KeychainService.knownHosts,
+        KeychainService.hostPassword,
+        KeychainService.vncPassword,
+    ]
+
+    /// Makes local host passwords, VNC passwords, and known-host entries synchronizable on `@MainActor`
+    /// so Keychain promotions serialize cleanly with UI-driven Keychain writes. Never the reverse; key
+    /// and passphrase services are not touched.
     @MainActor
-    private static func promoteKeychainItems(logger: Logger) {
-        let store = KeychainStore()
-        for service in [KeychainService.knownHosts, KeychainService.hostPassword] {
+    static func promoteKeychainItems(store: any KeychainStoring = KeychainStore(), logger: Logger) {
+        for service in promotableKeychainServices {
             let items: [(account: String, data: Data, synchronizable: Bool)]
             do {
                 items = try store.readAll(service: service)

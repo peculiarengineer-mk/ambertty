@@ -22,6 +22,19 @@ struct CloudTabView: View {
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
     private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
 
+    nonisolated static func shouldShowCloudTokensToolbarButton(isProUnlocked: Bool) -> Bool {
+        isProUnlocked
+    }
+
+    private func openTokenSettings() {
+        AppHaptics.impact(.light)
+        if proStore.isProUnlocked {
+            showingTokensSheet = true
+        } else {
+            showingPaywall = true
+        }
+    }
+
     var body: some View {
         Group {
             if proStore.isProUnlocked {
@@ -37,14 +50,15 @@ struct CloudTabView: View {
         .background(palette.surfaceCanvas)
         .navigationTitle("Cloud")
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    AppHaptics.impact(.light)
-                    showingTokensSheet = true
-                } label: {
-                    Image(systemName: "key.horizontal")
+            if Self.shouldShowCloudTokensToolbarButton(isProUnlocked: proStore.isProUnlocked) {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        openTokenSettings()
+                    } label: {
+                        Image(systemName: "key.horizontal")
+                    }
+                    .accessibilityLabel("Cloud Tokens")
                 }
-                .accessibilityLabel("Cloud Tokens")
             }
         }
         .onAppear {
@@ -70,9 +84,9 @@ struct CloudTabView: View {
 
             switch selectedProvider {
             case .digitalOcean:
-                DigitalOceanView(onOpenTokenSettings: { showingTokensSheet = true })
+                DigitalOceanView(onOpenTokenSettings: { openTokenSettings() })
             case .cloudflare:
-                CloudflareView(onOpenTokenSettings: { showingTokensSheet = true })
+                CloudflareView(onOpenTokenSettings: { openTokenSettings() })
             }
         }
         .background(palette.surfaceCanvas)
@@ -82,7 +96,7 @@ struct CloudTabView: View {
         HStack(spacing: 0) {
             NavigationStack {
                 DigitalOceanView(
-                    onOpenTokenSettings: { showingTokensSheet = true },
+                    onOpenTokenSettings: { openTokenSettings() },
                     showsInlineHeaderActions: true
                 )
                 .toolbar(.hidden, for: .navigationBar)
@@ -95,7 +109,7 @@ struct CloudTabView: View {
 
             NavigationStack {
                 CloudflareView(
-                    onOpenTokenSettings: { showingTokensSheet = true },
+                    onOpenTokenSettings: { openTokenSettings() },
                     showsInlineHeaderActions: true
                 )
                 .toolbar(.hidden, for: .navigationBar)

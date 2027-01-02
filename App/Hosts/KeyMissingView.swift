@@ -12,6 +12,7 @@ struct KeyMissingView: View {
 
     @Environment(\.modelContext) private var context
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
+    @State private var availableKeys: [StoredKey] = []
     @State private var showImport = false
     @State private var showGenerate = false
     @State private var showEditor = false
@@ -19,6 +20,7 @@ struct KeyMissingView: View {
     @State private var saveError: String?
 
     private var theme: TerminalTheme { TerminalTheme.preset(named: themeName) }
+    private var palette: ProDesign.Palette { ProDesign.Palette(theme: theme) }
 
     private var descriptionText: String {
         if let keyName, !keyName.isEmpty {
@@ -47,15 +49,74 @@ struct KeyMissingView: View {
                 }
 
                 VStack(spacing: 10) {
+                    if let singleKey = availableKeys.first, availableKeys.count == 1 {
+                        Button {
+                            AppHaptics.impact(.light)
+                            selectExistingKeyAndRetry(singleKey)
+                        } label: {
+                            Label("Use \(singleKey.name)", systemImage: "key.fill")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(palette.proBrandAmberButtonInk)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.proBrandAmber)
+                        .controlSize(.large)
+                    } else if availableKeys.count > 1 {
+                        Menu {
+                            ForEach(availableKeys) { existingKey in
+                                Button {
+                                    AppHaptics.impact(.light)
+                                    selectExistingKeyAndRetry(existingKey)
+                                } label: {
+                                    Label("Use \(existingKey.name)", systemImage: "key.fill")
+                                }
+                            }
+                        } label: {
+                            Label("Use Existing Key…", systemImage: "key.fill")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(palette.proBrandAmberButtonInk)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.proBrandAmber)
+                        .controlSize(.large)
+                    }
+
                     Button {
                         AppHaptics.impact(.light)
-                        showImport = true
+                        switchToPasswordAndRetry()
                     } label: {
-                        Label("Import a Key", systemImage: "square.and.arrow.down")
+                        Label("Connect with Password", systemImage: "lock.fill")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .controlSize(.large)
+
+                    if availableKeys.isEmpty {
+                        Button {
+                            AppHaptics.impact(.light)
+                            showImport = true
+                        } label: {
+                            Label("Import a Key", systemImage: "square.and.arrow.down")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(palette.proBrandAmberButtonInk)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.proBrandAmber)
+                        .controlSize(.large)
+                    } else {
+                        Button {
+                            AppHaptics.impact(.light)
+                            showImport = true
+                        } label: {
+                            Label("Import a Key", systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    }
 
                     Button {
                         AppHaptics.impact(.light)
@@ -103,12 +164,21 @@ struct KeyMissingView: View {
             .frame(maxWidth: .infinity)
             .padding(24)
         }
-        .sheet(isPresented: $showImport, onDismiss: retryIfCreated) {
+        .onAppear {
+            reloadAvailableKeys()
+        }
+        .sheet(isPresented: $showImport, onDismiss: {
+            reloadAvailableKeys()
+            retryIfCreated()
+        }) {
             KeyImportView(onCreatedKey: { newKey in
                 assignKey(newKey)
             })
         }
-        .sheet(isPresented: $showGenerate, onDismiss: retryIfCreated) {
+        .sheet(isPresented: $showGenerate, onDismiss: {
+            reloadAvailableKeys()
+            retryIfCreated()
+        }) {
             KeyGenerateView(onCreatedKey: { newKey in
                 assignKey(newKey)
             })
@@ -130,21 +200,79 @@ struct KeyMissingView: View {
         }
     }
 
-    private func assignKey(_ newKey: StoredKey) {
+    private func reloadAvailableKeys() {
+        let store = KeyStore()
+        let listed = (try? store.list()) ?? []
+        availableKeys = listed.filter { ((try? store.privateKey(for: $0)) ?? nil) != nil }
+    }
+
+    @discardableResult
+    static func applyExistingKey(_ key: StoredKey, to host: Host, in context: ModelContext?) throws -> Bool {
         let previousKeyID = host.keyID
         let previousAuthMethod = host.authMethod
         let previousUpdatedAt = host.updatedAt
-        host.keyID = newKey.id
+        host.keyID = key.id
         host.authMethod = "key"
         host.touch()
+        if let context, host.modelContext != nil {
+            do {
+                try context.save()
+            } catch {
+                context.rollback()
+                host.keyID = previousKeyID
+                host.authMethod = previousAuthMethod
+                host.updatedAt = previousUpdatedAt
+                throw error
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    static func applyPasswordFallback(to host: Host, in context: ModelContext?) throws -> Bool {
+        let previousKeyID = host.keyID
+        let previousAuthMethod = host.authMethod
+        let previousUpdatedAt = host.updatedAt
+        host.keyID = nil
+        host.authMethod = "password"
+        host.touch()
+        if let context, host.modelContext != nil {
+            do {
+                try context.save()
+            } catch {
+                context.rollback()
+                host.keyID = previousKeyID
+                host.authMethod = previousAuthMethod
+                host.updatedAt = previousUpdatedAt
+                throw error
+            }
+        }
+        return true
+    }
+
+    private func selectExistingKeyAndRetry(_ key: StoredKey) {
         do {
-            try context.save()
+            try Self.applyExistingKey(key, to: host, in: context)
+            onRetry()
+        } catch {
+            saveError = "Could not assign key to host: \(error.localizedDescription)"
+        }
+    }
+
+    private func switchToPasswordAndRetry() {
+        do {
+            try Self.applyPasswordFallback(to: host, in: context)
+            onRetry()
+        } catch {
+            saveError = "Could not switch host to password authentication: \(error.localizedDescription)"
+        }
+    }
+
+    private func assignKey(_ newKey: StoredKey) {
+        do {
+            try Self.applyExistingKey(newKey, to: host, in: context)
             pendingRetry = true
         } catch {
-            context.rollback()
-            host.keyID = previousKeyID
-            host.authMethod = previousAuthMethod
-            host.updatedAt = previousUpdatedAt
             saveError = "Could not assign key to host: \(error.localizedDescription)"
         }
     }

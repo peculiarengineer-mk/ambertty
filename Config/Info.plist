@@ -64,6 +64,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>termapp</string>
+				<string>ambertty</string>
 			</array>
 		</dict>
 	</array>
