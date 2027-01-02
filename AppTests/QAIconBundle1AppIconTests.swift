@@ -187,10 +187,10 @@ final class QAIconBundle1AppIconTests: XCTestCase {
         }
     }
 
-    func testTintedIconHasPureBlackCanvasCornersAndHighContrastSpecularGlyphs() throws {
+    func testTintedIconHasPureBlackCanvasCornersAchromaticGrayscaleAndBrightRadarNodes() throws {
         let tinted = try loadPNG(named: "AppIcon-1024-Tinted.png")
 
-        // All 4 corners and outer perimeter pixels must be pure #000000 (R == 0, G == 0, B == 0)
+        // All 12 outer perimeter points must be exact pure #000000 (R == 0, G == 0, B == 0)
         let pureBlackCanvasPoints: [(Int, Int)] = [
             (0, 0),
             (1023, 0),
@@ -211,46 +211,98 @@ final class QAIconBundle1AppIconTests: XCTestCase {
             XCTAssertEqual(px, RGBPixel(r: 0, g: 0, b: 0), "Expected pure #000000 at (\(x), \(y)), got \(px)")
         }
 
-        // Foreground glyph centers (`>` chevron vertex & arms, `_` cursor bar, `✦` AI spark) must exceed 200 luminance
-        let glyphInteriorPoints: [(String, Int, Int)] = [
-            ("chevron upper arm", 380, 408),
-            ("chevron vertex", 490, 518),
-            ("chevron lower arm", 380, 628),
-            ("cursor bar center", 602, 668),
-            ("spark center", 586, 384)
+        // Every sampled pixel on a 32x32 stride grid across AppIcon-1024-Tinted.png must be pure achromatic grayscale
+        for y in stride(from: 0, to: tinted.height, by: 32) {
+            for x in stride(from: 0, to: tinted.width, by: 32) {
+                let px = tinted.pixel(x: x, y: y)
+                XCTAssertTrue(
+                    px.r == px.g && px.g == px.b,
+                    "Expected pure achromatic grayscale at (\(x), \(y)), got \(px)"
+                )
+            }
+        }
+
+        // Bright specular luminance (> 210.0) at central command core, 3 orbiting pips, and sweep beam
+        let radarBrightPoints: [(String, Int, Int)] = [
+            ("central command core", 512, 512),
+            ("orbiting pip 1", 635, 415),
+            ("orbiting pip 2", 374, 440),
+            ("orbiting pip 3", 563, 671),
+            ("sweep beam", 703, 357)
         ]
 
-        for (label, x, y) in glyphInteriorPoints {
+        for (label, x, y) in radarBrightPoints {
             let luma = tinted.pixel(x: x, y: y).luminance
-            XCTAssertGreaterThan(luma, 200.0, "Expected bright specular glyph luminance > 200 at \(label) (\(x), \(y)), got \(luma)")
+            XCTAssertGreaterThan(
+                luma,
+                210.0,
+                "Expected bright specular luminance > 210.0 at \(label) (\(x), \(y)), got \(luma)"
+            )
         }
     }
 
-    func testFourPointSparkIsMathematicallySymmetric() throws {
+    func testRadarScopeBezelSymmetryAndAmberPhosphorChromaticity() throws {
         let tinted = try loadPNG(named: "AppIcon-1024-Tinted.png")
-        let cx = 586
-        let cy = 384
+        let cx = 512
+        let cy = 512
 
-        func armReach(dx: Int, dy: Int) -> Int {
+        func outerBezelReach(dx: Int, dy: Int) -> Int {
             var reach = 0
-            for step in 1...120 {
-                if tinted.pixel(x: cx + dx * step, y: cy + dy * step).luminance > 128.0 {
+            for step in 1...480 {
+                if tinted.pixel(x: cx + dx * step, y: cy + dy * step).luminance > 25.0 {
                     reach = step
-                } else {
-                    break
                 }
             }
             return reach
         }
 
-        let leftReach = armReach(dx: -1, dy: 0)
-        let rightReach = armReach(dx: 1, dy: 0)
-        let upReach = armReach(dx: 0, dy: -1)
-        let downReach = armReach(dx: 0, dy: 1)
+        let leftReach = outerBezelReach(dx: -1, dy: 0)
+        let rightReach = outerBezelReach(dx: 1, dy: 0)
+        let upReach = outerBezelReach(dx: 0, dy: -1)
+        let downReach = outerBezelReach(dx: 0, dy: 1)
 
-        XCTAssertGreaterThan(leftReach, 80)
-        XCTAssertLessThanOrEqual(abs(leftReach - rightReach), 1, "Left (\(leftReach)) and right (\(rightReach)) spark arms must be symmetric")
-        XCTAssertLessThanOrEqual(abs(upReach - downReach), 1, "Top (\(upReach)) and bottom (\(downReach)) spark arms must be symmetric")
-        XCTAssertLessThanOrEqual(abs(leftReach - upReach), 1, "Horizontal (\(leftReach)) and vertical (\(upReach)) spark spans must be symmetric")
+        let reaches = [leftReach, rightReach, upReach, downReach]
+        for reach in reaches {
+            XCTAssertGreaterThan(reach, 360, "Expected outer bezel reach > 360, got \(reaches)")
+        }
+        if let minReach = reaches.min(), let maxReach = reaches.max() {
+            XCTAssertLessThanOrEqual(
+                maxReach - minReach,
+                1,
+                "All 4 cardinal outer bezel reaches around (512, 512) must agree within <= 1 pixel, got L=\(leftReach), R=\(rightReach), U=\(upReach), D=\(downReach)"
+            )
+        }
+
+        // Warm amber/gold phosphor chromaticity (R > G > B and R > 210) on Light and Dark variants
+        let light = try loadPNG(named: "AppIcon-1024.png")
+        let dark = try loadPNG(named: "AppIcon-1024-Dark.png")
+        let radarPhosphorPoints: [(String, Int, Int)] = [
+            ("central command core", 512, 512),
+            ("orbiting pip 1", 635, 415),
+            ("orbiting pip 2", 374, 440),
+            ("orbiting pip 3", 563, 671),
+            ("sweep beam", 703, 357)
+        ]
+
+        for (variantName, image) in [("Light", light), ("Dark", dark)] {
+            for (label, x, y) in radarPhosphorPoints {
+                let px = image.pixel(x: x, y: y)
+                XCTAssertGreaterThan(
+                    px.r,
+                    210,
+                    "Expected \(variantName) \(label) at (\(x), \(y)) to have R > 210, got \(px)"
+                )
+                XCTAssertGreaterThan(
+                    px.r,
+                    px.g,
+                    "Expected \(variantName) \(label) at (\(x), \(y)) to have warm amber R > G, got \(px)"
+                )
+                XCTAssertGreaterThan(
+                    px.g,
+                    px.b,
+                    "Expected \(variantName) \(label) at (\(x), \(y)) to have warm amber G > B, got \(px)"
+                )
+            }
+        }
     }
 }

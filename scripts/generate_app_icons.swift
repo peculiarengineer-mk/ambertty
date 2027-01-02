@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
 
-import Accelerate
 import CoreGraphics
+import Dispatch
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -34,7 +34,6 @@ private struct BlueNoiseTile {
         var rng = SplitMix64(state: seed)
         var field = (0..<count).map { _ in rng.nextFloat01() }
 
-        // 1D periodic Gaussian weights (sigma = 1.5) for torus low-pass subtraction
         let radius = 4
         let sigma: Float = 1.5
         var kernel = [Float](repeating: 0, count: 2 * radius + 1)
@@ -50,8 +49,6 @@ private struct BlueNoiseTile {
         var lowPass = [Float](repeating: 0, count: count)
         var indices = Array(0..<count)
 
-        // Iterative high-pass + exact uniform rank equalization produces an
-        // isotropic periodic blue-noise tile with an exact uniform [0, 1) CDF.
         for _ in 0..<14 {
             for y in 0..<n {
                 let rowOffset = y * n
@@ -95,389 +92,252 @@ private struct BlueNoiseTile {
     func tpdfDither(x: Int, y: Int, v255: Float) -> Float {
         let u1 = sample(x: x, y: y)
         let u2 = sample(x: x + 29, y: y + 37)
-        // 1-LSB centered triangular noise [-0.5, +0.5) keeps pure 0.0 -> 0 and 255.0 -> 255 unbiased
         let d1 = 0.5 * (u1 + u2 - 1.0)
-        // Full 2-LSB triangular PDF (-1.0, +1.0) eliminates both value and variance banding
         let d2 = u1 - u2
         let edgeScale = min(1.0, max(0.0, min(v255, 255.0 - v255)))
         return d1 * (1.0 - edgeScale) + d2 * edgeScale
     }
 }
 
-// MARK: - Color Space & Linear Light Primitives
+// MARK: - Math & Color Primitives
 
-private struct RGBf {
+@inline(__always)
+private func clamp(_ x: Float, _ a: Float, _ b: Float) -> Float {
+    min(max(x, a), b)
+}
+
+@inline(__always)
+private func smoothstep(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+    let t = clamp((x - e0) / (e1 - e0), 0, 1)
+    return t * t * (3 - 2 * t)
+}
+
+private struct Vec3 {
     var r: Float
     var g: Float
     var b: Float
 
-    static let zero = RGBf(r: 0, g: 0, b: 0)
+    static let zero = Vec3(r: 0, g: 0, b: 0)
 
-    static func fromHex(_ hex: UInt32) -> RGBf {
-        let sr = Float((hex >> 16) & 0xFF) / 255.0
-        let sg = Float((hex >> 8) & 0xFF) / 255.0
-        let sb = Float(hex & 0xFF) / 255.0
-        return RGBf(r: srgbToLinear(sr), g: srgbToLinear(sg), b: srgbToLinear(sb))
+    @inline(__always)
+    static func + (a: Vec3, b: Vec3) -> Vec3 {
+        Vec3(r: a.r + b.r, g: a.g + b.g, b: a.b + b.b)
     }
 
     @inline(__always)
-    static func lerp(_ a: RGBf, _ b: RGBf, _ t: Float) -> RGBf {
-        let c = min(max(t, 0.0), 1.0)
-        return RGBf(
+    static func * (a: Vec3, s: Float) -> Vec3 {
+        Vec3(r: a.r * s, g: a.g * s, b: a.b * s)
+    }
+
+    @inline(__always)
+    static func mix(_ a: Vec3, _ b: Vec3, _ t: Float) -> Vec3 {
+        let c = clamp(t, 0, 1)
+        return Vec3(
             r: a.r + (b.r - a.r) * c,
             g: a.g + (b.g - a.g) * c,
             b: a.b + (b.b - a.b) * c
         )
     }
-
-    @inline(__always)
-    func adding(_ other: RGBf, scale: Float = 1.0) -> RGBf {
-        RGBf(r: r + other.r * scale, g: g + other.g * scale, b: b + other.b * scale)
-    }
 }
 
 @inline(__always)
-private func srgbToLinear(_ c: Float) -> Float {
-    if c <= 0.04045 { return c / 12.92 }
-    return pow((c + 0.055) / 1.055, 2.4)
-}
-
-@inline(__always)
-private func linearToSRGB(_ c: Float) -> Float {
-    let clamped = min(max(c, 0.0), 1.0)
-    if clamped <= 0.0031308 { return clamped * 12.92 }
-    return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055
-}
-
-@inline(__always)
-private func smoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
-    let t = min(max((x - edge0) / (edge1 - edge0), 0.0), 1.0)
-    return t * t * (3.0 - 2.0 * t)
-}
-
-// MARK: - Precision Vector SDF Geometry (`>_` + D4-Symmetric `✦`)
-
-private struct SymmetricStarSDF {
-    let cx: Float
-    let cy: Float
-    let rOuter: Float
-    let waistCoord: Float
-    // Monotonically decreasing u from rOuter down to waistCoord in canonical octant 0 <= v <= u
-    let points: [SIMD2<Float>]
-
-    init(cx: Float, cy: Float, rOuter: Float = 86.0, rTip: Float = 5.0, taperDegrees: Float = 11.0, waistCoord: Float = 21.6) {
-        self.cx = cx
-        self.cy = cy
-        self.rOuter = rOuter
-        self.waistCoord = waistCoord
-
-        let rc = rOuter - rTip
-        let phi = taperDegrees * (.pi / 180.0)
-        let alpha = (.pi * 0.5) - phi
-
-        // Tangency point P0 on right micro-tip circle and D4 mirror P3 on top micro-tip circle
-        let p0 = SIMD2<Float>(rc + rTip * cos(alpha), rTip * sin(alpha))
-        let p3 = SIMD2<Float>(p0.y, p0.x)
-        let t0 = SIMD2<Float>(-cos(phi), sin(phi))
-        let t3 = SIMD2<Float>(sin(phi), -cos(phi))
-
-        // Solve symmetric cubic Bezier handle length L so B(0.5) lands directly on (waistCoord, waistCoord)
-        let midEndpoints = 0.5 * (p0.x + p3.x)
-        let midTangents = 0.375 * (t0.x + t3.x) // negative
-        let handleLen = (waistCoord - midEndpoints) / midTangents
-
-        let p1 = p0 + handleLen * t0
-        let p2 = p3 + handleLen * t3
-
-        var samples: [SIMD2<Float>] = []
-        let arcSteps = 18
-        for i in 0...arcSteps {
-            let a = alpha * (Float(i) / Float(arcSteps))
-            samples.append(SIMD2<Float>(rc + rTip * cos(a), rTip * sin(a)))
-        }
-
-        let bezierSteps = 64
-        for i in 1...bezierSteps {
-            let t = 0.5 * (Float(i) / Float(bezierSteps))
-            let omt = 1.0 - t
-            let b = (omt * omt * omt) * p0
-                + (3.0 * omt * omt * t) * p1
-                + (3.0 * omt * t * t) * p2
-                + (t * t * t) * p3
-            samples.append(b)
-        }
-        self.points = samples
-    }
-
-    func signedDistance(_ px: Float, _ py: Float) -> Float {
-        let dx = abs(px - cx)
-        let dy = abs(py - cy)
-        let u = max(dx, dy)
-        let v = min(dx, dy)
-
-        // Fast far-field bounding check outside star bounding square
-        if u > rOuter + 6.0 {
-            return hypot(u - rOuter, v)
-        }
-
-        var minDistSq: Float = .greatestFiniteMagnitude
-        for i in 0..<(points.count - 1) {
-            let a = points[i]
-            let b = points[i + 1]
-            let abx = b.x - a.x
-            let aby = b.y - a.y
-            let apx = u - a.x
-            let apy = v - a.y
-            let denom = abx * abx + aby * aby
-            let t = denom > 1e-8 ? min(max((apx * abx + apy * aby) / denom, 0.0), 1.0) : 0.0
-            let dxSeg = apx - t * abx
-            let dySeg = apy - t * aby
-            let dSq = dxSeg * dxSeg + dySeg * dySeg
-            if dSq < minDistSq { minDistSq = dSq }
-        }
-
-        // Exact inside/outside sign via monotonic curve v_boundary(u) in canonical octant
-        let isInside: Bool
-        if u <= waistCoord {
-            isInside = true
-        } else if u > rOuter {
-            isInside = false
-        } else {
-            // Binary search points where points[lo].x >= u >= points[hi].x
-            var lo = 0
-            var hi = points.count - 1
-            while hi - lo > 1 {
-                let mid = (lo + hi) >> 1
-                if points[mid].x >= u {
-                    lo = mid
-                } else {
-                    hi = mid
-                }
-            }
-            let a = points[lo]
-            let b = points[hi]
-            let span = a.x - b.x
-            let frac = span > 1e-7 ? (a.x - u) / span : 0.0
-            let vBoundary = a.y + (b.y - a.y) * min(max(frac, 0.0), 1.0)
-            isInside = (v <= vBoundary)
-        }
-
-        let dist = sqrt(minDistSq)
-        return isInside ? -dist : dist
-    }
-}
-
-private struct PromptGeometry {
-    let star = SymmetricStarSDF(
-        cx: 586.0,
-        cy: 384.0,
-        rOuter: 88.0,
-        rTip: 5.2,
-        taperDegrees: 17.5,
-        waistCoord: 27.2
+private func hex(_ v: UInt32) -> Vec3 {
+    Vec3(
+        r: Float((v >> 16) & 0xFF) / 255.0,
+        g: Float((v >> 8) & 0xFF) / 255.0,
+        b: Float(v & 0xFF) / 255.0
     )
-
-    @inline(__always)
-    func sdChevron(_ px: Float, _ py: Float) -> Float {
-        let vx: Float = 490.0
-        let vy: Float = 518.0
-        let arm: Float = 148.0
-        let r: Float = 38.0
-        let rf: Float = 4.0
-        let sqrt2: Float = 1.41421356
-        let invSqrt2: Float = 0.70710678
-
-        let u = px - vx
-        let w = abs(py - vy)
-        let ox = -(r + rf) * sqrt2
-
-        if u - ox >= w && (u + w) <= 0.0 {
-            let dInnerFillet = rf - hypot(u - ox, w)
-            let dOuterPlane = (u + w) * invSqrt2 - r
-            return max(dInnerFillet, dOuterPlane)
-        }
-
-        let dx = -arm
-        let dy = arm
-        let lenSq = dx * dx + dy * dy
-        let proj = min(max((u * dx + w * dy) / lenSq, 0.0), 1.0)
-        return hypot(u - proj * dx, w - proj * dy) - r
-    }
-
-    @inline(__always)
-    func sdCursorBar(_ px: Float, _ py: Float) -> Float {
-        // 236x72 horizontal capsule (corner radius 36) spanning x in [484, 720], y in [632, 704]
-        let yCenter: Float = 668.0
-        let r: Float = 36.0
-        let ax: Float = 484.0 + r // 520
-        let bx: Float = 720.0 - r // 684
-        let clampedX = min(max(px, ax), bx)
-        return hypot(px - clampedX, py - yCenter) - r
-    }
-
-    @inline(__always)
-    func signedDistance(_ px: Float, _ py: Float) -> Float {
-        let dChev = sdChevron(px, py)
-        let dBar = sdCursorBar(px, py)
-        let dStar = star.signedDistance(px, py)
-        return min(dChev, min(dBar, dStar))
-    }
 }
 
-// MARK: - Exact Separable Float32 Gaussian Convolution (Accelerate vDSP)
-
-private func gaussianBlurPlanar(input: [Float], width: Int, height: Int, sigma: Float) -> [Float] {
-    let radius = max(1, Int(ceil(sigma * 3.25)))
-    let kLen = 2 * radius + 1
-    var kernel = [Float](repeating: 0, count: kLen)
-    var sum: Float = 0
-    for i in -radius...radius {
-        let w = exp(-Float(i * i) / (2.0 * sigma * sigma))
-        kernel[i + radius] = w
-        sum += w
-    }
-    for i in 0..<kLen { kernel[i] /= sum }
-
-    var horiz = [Float](repeating: 0, count: width * height)
-    var transposed = [Float](repeating: 0, count: width * height)
-    var blurredTransposed = [Float](repeating: 0, count: width * height)
-    var output = [Float](repeating: 0, count: width * height)
-
-    let paddedRowLen = width + 2 * radius
-    var paddedRow = [Float](repeating: 0, count: paddedRowLen)
-
-    input.withUnsafeBufferPointer { inPtr in
-        kernel.withUnsafeBufferPointer { kPtr in
-            horiz.withUnsafeMutableBufferPointer { hPtr in
-                paddedRow.withUnsafeMutableBufferPointer { pPtr in
-                    for y in 0..<height {
-                        let rowBase = y * width
-                        let leftVal = inPtr[rowBase]
-                        let rightVal = inPtr[rowBase + width - 1]
-                        for i in 0..<radius { pPtr[i] = leftVal }
-                        for x in 0..<width { pPtr[radius + x] = inPtr[rowBase + x] }
-                        for i in 0..<radius { pPtr[radius + width + i] = rightVal }
-
-                        vDSP_conv(
-                            pPtr.baseAddress!, 1,
-                            kPtr.baseAddress!, 1,
-                            hPtr.baseAddress! + rowBase, 1,
-                            vDSP_Length(width),
-                            vDSP_Length(kLen)
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    vDSP_mtrans(horiz, 1, &transposed, 1, vDSP_Length(width), vDSP_Length(height))
-
-    let paddedColLen = height + 2 * radius
-    var paddedCol = [Float](repeating: 0, count: paddedColLen)
-
-    transposed.withUnsafeBufferPointer { tPtr in
-        kernel.withUnsafeBufferPointer { kPtr in
-            blurredTransposed.withUnsafeMutableBufferPointer { btPtr in
-                paddedCol.withUnsafeMutableBufferPointer { pPtr in
-                    for x in 0..<width {
-                        let colBase = x * height
-                        let topVal = tPtr[colBase]
-                        let botVal = tPtr[colBase + height - 1]
-                        for i in 0..<radius { pPtr[i] = topVal }
-                        for y in 0..<height { pPtr[radius + y] = tPtr[colBase + y] }
-                        for i in 0..<radius { pPtr[radius + height + i] = botVal }
-
-                        vDSP_conv(
-                            pPtr.baseAddress!, 1,
-                            kPtr.baseAddress!, 1,
-                            btPtr.baseAddress! + colBase, 1,
-                            vDSP_Length(height),
-                            vDSP_Length(kLen)
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    vDSP_mtrans(blurredTransposed, 1, &output, 1, vDSP_Length(height), vDSP_Length(width))
-    return output
+@inline(__always)
+private func sdSegment(_ px: Float, _ py: Float, _ ax: Float, _ ay: Float, _ bx: Float, _ by: Float) -> Float {
+    let pax = px - ax
+    let pay = py - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let h = clamp((pax * bax + pay * bay) / max(1e-6, bax * bax + bay * bay), 0, 1)
+    return hypot(pax - bax * h, pay - bay * h)
 }
 
-// MARK: - Precomputed Vector Geometry & Bloom Field
-
-private struct RasterizedPromptField {
-    let width: Int
-    let height: Int
-    let sdf: [Float]
-    let coverage: [Float]
-    let normalX: [Float]
-    let normalY: [Float]
-
-    init(width: Int = 1024, height: Int = 1024, geometry: PromptGeometry = PromptGeometry()) {
-        self.width = width
-        self.height = height
-        let count = width * height
-        var sdfBuf = [Float](repeating: 0, count: count)
-        var covBuf = [Float](repeating: 0, count: count)
-        var nxBuf = [Float](repeating: 0, count: count)
-        var nyBuf = [Float](repeating: 0, count: count)
-
-        // 4x4 subpixel supersampling offsets (-0.375, -0.125, +0.125, +0.375)
-        let subOffsets: [Float] = [-0.375, -0.125, 0.125, 0.375]
-
-        for y in 0..<height {
-            let py = Float(y) + 0.5
-            let row = y * width
-            for x in 0..<width {
-                let px = Float(x) + 0.5
-                let d = geometry.signedDistance(px, py)
-                sdfBuf[row + x] = d
-
-                if d <= -1.4 {
-                    covBuf[row + x] = 1.0
-                } else if d >= 1.4 {
-                    covBuf[row + x] = 0.0
-                } else {
-                    var subSum: Float = 0
-                    for oy in subOffsets {
-                        for ox in subOffsets {
-                            let sd = geometry.signedDistance(px + ox, py + oy)
-                            subSum += 1.0 - smoothstep(-0.35, 0.35, sd)
-                        }
-                    }
-                    covBuf[row + x] = subSum / 16.0
-                }
-
-                // Compute smooth outward surface normal inside and near the glyph edge for rim highlight
-                if d < 2.0 {
-                    let eps: Float = 0.75
-                    let gx = geometry.signedDistance(px + eps, py) - geometry.signedDistance(px - eps, py)
-                    let gy = geometry.signedDistance(px, py + eps) - geometry.signedDistance(px, py - eps)
-                    let len = hypot(gx, gy)
-                    if len > 1e-6 {
-                        nxBuf[row + x] = gx / len
-                        nyBuf[row + x] = gy / len
-                    }
-                }
-            }
-        }
-
-        self.sdf = sdfBuf
-        self.coverage = covBuf
-        self.normalX = nxBuf
-        self.normalY = nyBuf
-    }
-}
-
-// MARK: - Icon Variants Rendering (32-Bit Linear Float + Blue-Noise Dithered Quantization)
+// MARK: - Phosphor Radar Scope Procedural Shader
 
 private enum IconAppearanceVariant {
     case light
     case dark
     case tinted
 }
+
+private let sweepAngle: Float = -0.68
+private let sweepEndX: Float = cos(sweepAngle) * 0.61
+private let sweepEndY: Float = sin(sweepAngle) * 0.61
+private let rangeRings: (Float, Float, Float) = (0.22, 0.42, 0.60)
+private let radarNodes: [(Float, Float, Float)] = [
+    (0.24, -0.19, 0.040),
+    (-0.27, -0.14, 0.028),
+    (0.10, 0.31, 0.030)
+]
+
+@inline(__always)
+private func evalRadarSample(nx: Float, ny: Float, variant: IconAppearanceVariant) -> Vec3 {
+    let r = hypot(nx, ny)
+
+    // 1. Canvas background outside the circular bezel
+    var col: Vec3
+    switch variant {
+    case .light:
+        let bgTop = hex(0x171D26)
+        let bgBot = hex(0x0E121A)
+        col = Vec3.mix(bgTop, bgBot, clamp((ny + 1.0) * 0.5, 0, 1))
+        let subtleSheen = clamp((-nx * 0.45 - ny * 0.65) * 0.050, -0.014, 0.045)
+        col = col + Vec3(r: subtleSheen, g: subtleSheen, b: subtleSheen * 1.08)
+        let bezelShadow = (1.0 - smoothstep(0.718, 0.755, r)) * smoothstep(0.700, 0.724, r)
+        col = col * (1.0 - bezelShadow * 0.26)
+    case .dark:
+        let bgTop = hex(0x0A0D12)
+        let bgBot = hex(0x050609)
+        col = Vec3.mix(bgTop, bgBot, clamp((ny + 1.0) * 0.5, 0, 1))
+        let subtleSheen = clamp((-nx * 0.45 - ny * 0.65) * 0.025, -0.010, 0.025)
+        col = col + Vec3(r: subtleSheen, g: subtleSheen, b: subtleSheen * 1.05)
+    case .tinted:
+        if r >= 0.728 {
+            return .zero
+        }
+        col = .zero
+    }
+
+    let bezelDark: Vec3
+    let bezelLight: Vec3
+    let amberDeep: Vec3
+    let amber: Vec3
+    let goldHot: Vec3
+    let scopeBg: Vec3
+
+    switch variant {
+    case .light:
+        bezelDark = hex(0x0E1219)
+        bezelLight = hex(0x3A4354)
+        amberDeep = hex(0xC25400)
+        amber = hex(0xFF9F0A)
+        goldHot = hex(0xFFEBA8)
+        scopeBg = hex(0x080A0D)
+    case .dark:
+        bezelDark = hex(0x090B10)
+        bezelLight = hex(0x282F3D)
+        amberDeep = hex(0xCC5800)
+        amber = hex(0xFFA61A)
+        goldHot = hex(0xFFF0BA)
+        scopeBg = hex(0x05070A)
+    case .tinted:
+        bezelDark = hex(0x262626)
+        bezelLight = hex(0x8A8A8A)
+        amberDeep = hex(0x787878)
+        amber = hex(0xD4D4D4)
+        goldHot = hex(0xFFFFFF)
+        scopeBg = hex(0x070707)
+    }
+
+    // 2. Machined outer bezel (r <= 0.720)
+    let bezelOuter = 1.0 - smoothstep(0.7188, 0.7204, r)
+    if bezelOuter > 0 {
+        let bezelGrad = clamp(-nx * 0.45 - ny * 0.75 + 0.5, 0, 1)
+        var bezelCol = Vec3.mix(bezelDark, bezelLight, bezelGrad)
+        let outerRim = (1.0 - smoothstep(0.710, 0.719, r)) * smoothstep(0.701, 0.710, r)
+        bezelCol = Vec3.mix(bezelCol, Vec3.mix(bezelLight, goldHot, 0.35), outerRim * bezelGrad * 0.55)
+        col = Vec3.mix(col, bezelCol, bezelOuter)
+    }
+
+    // 3. Inner brass / specular accent ring (r = 0.642..0.666)
+    let innerRim = (1.0 - smoothstep(0.661, 0.666, r)) * smoothstep(0.642, 0.648, r)
+    if innerRim > 0 {
+        let rimTone = Vec3.mix(amberDeep, goldHot, clamp(-ny * 0.6 - nx * 0.25 + 0.52, 0, 1))
+        col = Vec3.mix(col, rimTone, innerRim * (variant == .tinted ? 0.85 : 0.72))
+    }
+
+    // 4. Curved CRT radar scope interior (r <= 0.648)
+    let inScope = 1.0 - smoothstep(0.644, 0.649, r)
+    if inScope > 0 {
+        var sc = scopeBg + amberDeep * (exp(-r * r * 4.0) * (variant == .tinted ? 0.10 : 0.20))
+
+        let ang = atan2(ny, nx)
+        var delta = sweepAngle - ang
+        while delta < 0 { delta += 2.0 * Float.pi }
+        while delta >= 2.0 * Float.pi { delta -= 2.0 * Float.pi }
+
+        let arcSpan: Float = 1.55
+        if delta < arcSpan && r < 0.62 {
+            let trail = pow(1.0 - delta / arcSpan, 2.2)
+            let radialFade = smoothstep(0.63, 0.52, r) * smoothstep(0.02, 0.10, r)
+            sc = sc + Vec3.mix(amberDeep, amber, trail) * (trail * radialFade * (variant == .tinted ? 0.44 : 0.58))
+        }
+
+        // 3 concentric range rings (0.22, 0.42, 0.60)
+        let ringBlend: Float = (variant == .tinted) ? 0.34 : 0.27
+        let ring0 = 1.0 - smoothstep(0.0025, 0.0065, abs(r - rangeRings.0))
+        let ring1 = 1.0 - smoothstep(0.0025, 0.0065, abs(r - rangeRings.1))
+        let ring2 = 1.0 - smoothstep(0.0025, 0.0065, abs(r - rangeRings.2))
+        sc = Vec3.mix(sc, amber, max(ring0, max(ring1, ring2)) * ringBlend)
+
+        // 12 precision 30-degree watchmaker azimuth ticks
+        if r > 0.568 && r < 0.600 {
+            let sector = Float.pi / 6.0
+            let nearest = round(ang / sector) * sector
+            let arcDist = abs(ang - nearest) * r
+            let tickMask = 1.0 - smoothstep(0.0025, 0.006, arcDist)
+            sc = Vec3.mix(sc, amber, tickMask * (variant == .tinted ? 0.42 : 0.35))
+        }
+
+        // Crosshair axes
+        let crossD = min(abs(nx), abs(ny))
+        if r < 0.61 && r > 0.08 {
+            let crossMask = 1.0 - smoothstep(0.002, 0.0055, crossD)
+            sc = Vec3.mix(sc, amber, crossMask * (variant == .tinted ? 0.24 : 0.19))
+        }
+
+        // Blazing radar sweep beam (-0.68 rad)
+        let beamD = sdSegment(nx, ny, 0, 0, sweepEndX, sweepEndY)
+        let beamGlow = exp(-beamD * 36.0) * (variant == .tinted ? 0.42 : 0.55)
+        let beamCore = 1.0 - smoothstep(0.0065, 0.0115, beamD)
+        sc = sc + amber * beamGlow
+        sc = Vec3.mix(sc, goldHot, beamCore * 0.96)
+
+        // Central command core
+        let centerGlow = exp(-r * 22.0) * (variant == .tinted ? 0.50 : 0.65)
+        let centerCore = 1.0 - smoothstep(0.036, 0.043, r)
+        sc = sc + amber * centerGlow
+        sc = Vec3.mix(sc, goldHot, centerCore)
+
+        // 3 orbiting remote agent / server pips
+        for (px, py, pr) in radarNodes {
+            let nd = hypot(nx - px, ny - py)
+            let nHalo = exp(-nd * 22.0) * (variant == .tinted ? 0.52 : 0.70)
+            let nRing = 1.0 - smoothstep(0.003, 0.007, abs(nd - pr * 1.9))
+            let nCore = 1.0 - smoothstep(pr - 0.004, pr + 0.004, nd)
+            sc = sc + amber * nHalo
+            sc = Vec3.mix(sc, amber, nRing * (variant == .tinted ? 0.60 : 0.50))
+            sc = Vec3.mix(sc, goldHot, nCore)
+        }
+
+        // Curved CRT glass dome specular reflection
+        let specDist = hypot(nx + 0.20, ny + 0.26)
+        let glassSpec = smoothstep(0.55, 0.15, specDist) * smoothstep(0.15, -0.35, ny) * (variant == .tinted ? 0.07 : 0.09)
+        let specTint: Float = (variant == .tinted) ? 1.0 : 1.05
+        sc = sc + Vec3(r: glassSpec, g: glassSpec, b: glassSpec * specTint)
+
+        // Recessed inner bezel shadow
+        let edgeShadow = smoothstep(0.54, 0.648, r)
+        sc = sc * (1.0 - edgeShadow * 0.45)
+
+        col = Vec3.mix(col, sc, inScope)
+    }
+
+    if variant == .tinted {
+        let gray = clamp(0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b, 0, 1)
+        return Vec3(r: gray, g: gray, b: gray)
+    }
+    return Vec3(r: clamp(col.r, 0, 1), g: clamp(col.g, 0, 1), b: clamp(col.b, 0, 1))
+}
+
+// MARK: - 4x4 Supersampled Rasterizer & 24-Bit Opaque RGB PNG Encoder
 
 private func writeOpaqueRGBPNG(rgbBytes: [UInt8], width: Int, height: Int, to url: URL) throws {
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -516,188 +376,81 @@ private func writeOpaqueRGBPNG(rgbBytes: [UInt8], width: Int, height: Int, to ur
 
 private func renderVariant(
     _ variant: IconAppearanceVariant,
-    field: RasterizedPromptField,
-    blooms: (tight: [Float], mid: [Float], wide: [Float], tintedTight: [Float]),
+    width: Int,
+    height: Int,
     blueNoise: BlueNoiseTile
 ) -> [UInt8] {
-    let w = field.width
-    let h = field.height
-    var floatRGB = [Float](repeating: 0, count: w * h * 3)
+    // 4x4 subpixel supersampling grid on both axes (16 taps per pixel), centered on (512, 512)
+    let subOffsets: [Float] = [-0.375, -0.125, 0.125, 0.375]
+    let invTapCount: Float = 1.0 / 16.0
+    let halfW: Float = Float(width) * 0.5
+    let halfH: Float = Float(height) * 0.5
+    let invHalfW: Float = 1.0 / halfW
+    let invHalfH: Float = 1.0 / halfH
 
-    // Palette in linear RGB
-    // Light background: Smoked Graphite #161B24 upper-center -> #0B0E13 outer corners
-    let lightCenter = RGBf.fromHex(0x161B24)
-    let lightCorner = RGBf.fromHex(0x0B0E13)
-    let lightTopSheen = RGBf.fromHex(0x1D2430)
+    var outBytes = [UInt8](repeating: 0, count: width * height * 3)
+    outBytes.withUnsafeMutableBufferPointer { buf in
+        let basePtr = buf.baseAddress!
+        DispatchQueue.concurrentPerform(iterations: height) { y in
+            let rowBase = y * width * 3
+            for x in 0..<width {
+                let base = rowBase + x * 3
 
-    // Dark background: Deep OLED Obsidian #0A0C10 center -> #040507 outer edges
-    let darkCenter = RGBf.fromHex(0x0A0C10)
-    let darkCorner = RGBf.fromHex(0x040507)
+                if variant == .tinted {
+                    // Fast conservative outer pure-black guard when entire pixel footprint is >= 0.728
+                    let cx = (Float(x) - halfW) * invHalfW
+                    let cy = (Float(y) - halfH) * invHalfH
+                    if hypot(cx, cy) >= 0.732 {
+                        basePtr[base] = 0
+                        basePtr[base + 1] = 0
+                        basePtr[base + 2] = 0
+                        continue
+                    }
+                }
 
-    // Amber-to-Tangerine foreground gradient (#FFC952 top-left -> #FF9F0A mid -> #EA580C bottom-right)
-    let fgAmberTop = RGBf.fromHex(0xFFC952)
-    let fgAmberMid = RGBf.fromHex(0xFF9F0A)
-    let fgTangerineBot = RGBf.fromHex(0xEA580C)
-    let fgRimSpec = RGBf.fromHex(0xFFF0B8)
-    let fgLowerDepth = RGBf.fromHex(0xB83B06)
+                var acc = Vec3.zero
+                for oy in subOffsets {
+                    let ny = (Float(y) - halfH + oy) * invHalfH
+                    for ox in subOffsets {
+                        let nx = (Float(x) - halfW + ox) * invHalfW
+                        acc = acc + evalRadarSample(nx: nx, ny: ny, variant: variant)
+                    }
+                }
 
-    // Phosphor bloom tints
-    let bloomHotCore = RGBf.fromHex(0xFFB32B)
-    let bloomMidPhosphor = RGBf.fromHex(0xF97316)
-    let bloomWideAmbient = RGBf.fromHex(0xEA580C)
+                let c = acc * invTapCount
+                let sr = c.r * 255.0
+                let sg = c.g * 255.0
+                let sb = c.b * 255.0
+                let luma255 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
 
-    // Tinted specular silver-white foreground (#FFFFFF top-left -> #D8DCE3 bottom-right)
-    let tintedTop = RGBf.fromHex(0xFFFFFF)
-    let tintedMid = RGBf.fromHex(0xEAEFF5)
-    let tintedBot = RGBf.fromHex(0xD8DCE3)
-    let tintedBloomColor = RGBf.fromHex(0xE8ECF2)
+                if luma255 <= 0.0 && sr <= 0.0 && sg <= 0.0 && sb <= 0.0 {
+                    basePtr[base] = 0
+                    basePtr[base + 1] = 0
+                    basePtr[base + 2] = 0
+                    continue
+                }
 
-    // Top-left overhead rim light vector
-    let lightDirX: Float = -0.34
-    let lightDirY: Float = -0.94
-
-    for y in 0..<h {
-        let py = Float(y) + 0.5
-        let ny = py / Float(h)
-        let row = y * w
-
-        for x in 0..<w {
-            let px = Float(x) + 0.5
-            let idx = row + x
-
-            let d = field.sdf[idx]
-            let cov = field.coverage[idx]
-
-            // 1. Background surface + multi-radius phosphor bloom in linear RGB
-            var bg: RGBf
-            switch variant {
-            case .light:
-                // Focal point at upper-center (512, 340) -> outer corners (~820px max distance)
-                let dx = (px - 512.0) / 760.0
-                let dy = (py - 340.0) / 790.0
-                let radial = min(1.0, hypot(dx, dy))
-                let vignette = smoothstep(0.0, 1.0, radial)
-                bg = RGBf.lerp(lightCenter, lightCorner, vignette)
-
-                // Subtle top anodized metallic sheen
-                let sheen = max(0.0, 1.0 - ny * 1.9) * (1.0 - radial * 0.65) * 0.22
-                bg = RGBf.lerp(bg, lightTopSheen, sheen)
-
-                // Multi-radius phosphor bloom
-                bg = bg.adding(bloomWideAmbient, scale: blooms.wide[idx] * 0.14)
-                bg = bg.adding(bloomMidPhosphor, scale: blooms.mid[idx] * 0.26)
-                bg = bg.adding(bloomHotCore, scale: blooms.tight[idx] * 0.34)
-
-            case .dark:
-                // Focal point near center (512, 460) -> deep OLED obsidian outer edges
-                let dx = (px - 512.0) / 670.0
-                let dy = (py - 460.0) / 670.0
-                let radial = min(1.0, hypot(dx, dy))
-                let vignette = smoothstep(0.0, 1.0, radial)
-                bg = RGBf.lerp(darkCenter, darkCorner, vignette)
-
-                // Tighter, deeper phosphor glow for dark OLED wallpapers
-                bg = bg.adding(bloomWideAmbient, scale: blooms.wide[idx] * 0.085)
-                bg = bg.adding(bloomMidPhosphor, scale: blooms.mid[idx] * 0.24)
-                bg = bg.adding(bloomHotCore, scale: blooms.tight[idx] * 0.36)
-
-            case .tinted:
-                // Pure #000000 black canvas across background and corners, plus ultra-tight ~12px edge bloom
-                // Compactly window the bloom to exact 0.0 beyond 46px from any glyph so background is 100% #000000
-                if d >= 46.0 {
-                    bg = .zero
+                let dither = blueNoise.tpdfDither(x: x, y: y, v255: luma255)
+                if variant == .tinted {
+                    let q = UInt8(min(255, max(0, Int((luma255 + dither).rounded()))))
+                    basePtr[base] = q
+                    basePtr[base + 1] = q
+                    basePtr[base + 2] = q
                 } else {
-                    let window = 1.0 - smoothstep(28.0, 46.0, max(0.0, d))
-                    let bloomAmt = blooms.tintedTight[idx] * window * 0.20
-                    bg = tintedBloomColor.adding(.zero, scale: 0)
-                    bg = RGBf(r: bg.r * bloomAmt, g: bg.g * bloomAmt, b: bg.b * bloomAmt)
+                    basePtr[base] = UInt8(min(255, max(0, Int((sr + dither).rounded()))))
+                    basePtr[base + 1] = UInt8(min(255, max(0, Int((sg + dither).rounded()))))
+                    basePtr[base + 2] = UInt8(min(255, max(0, Int((sb + dither).rounded()))))
                 }
             }
-
-            // 2. Foreground precision vector glyph fill + tactile top-edge inner highlight
-            var finalLinear = bg
-            if cov > 0.0 {
-                let diagT = min(max(((px - 300.0) * 0.56 + (py - 296.0) * 0.82) / 560.0, 0.0), 1.0)
-                var fg: RGBf
-
-                let normX = field.normalX[idx]
-                let normY = field.normalY[idx]
-                let ndotl = normX * lightDirX + normY * lightDirY
-                let innerDepth = max(0.0, -d)
-                // Crisp inner rim hugging the top-facing glyph edge without an inset double-line gap
-                let rimBand = exp(-pow(innerDepth - 0.65, 2.0) / (2.0 * 2.1 * 2.1))
-
-                switch variant {
-                case .light, .dark:
-                    if diagT < 0.5 {
-                        fg = RGBf.lerp(fgAmberTop, fgAmberMid, diagT * 2.0)
-                    } else {
-                        fg = RGBf.lerp(fgAmberMid, fgTangerineBot, (diagT - 0.5) * 2.0)
-                    }
-                    // Subtle warm internal core fullness so thick strokes feel luminous
-                    let coreLift = smoothstep(2.0, 22.0, innerDepth) * 0.08
-                    fg = RGBf.lerp(fg, fgAmberTop, coreLift)
-
-                    // Top-edge inner specular highlight & subtle lower-edge bevel grounding
-                    let topHighlight = max(0.0, ndotl) * rimBand * 0.36
-                    let botBevel = max(0.0, -ndotl) * rimBand * 0.11
-                    fg = RGBf.lerp(fg, fgLowerDepth, botBevel)
-                    fg = RGBf.lerp(fg, fgRimSpec, topHighlight)
-
-                case .tinted:
-                    if diagT < 0.5 {
-                        fg = RGBf.lerp(tintedTop, tintedMid, diagT * 2.0)
-                    } else {
-                        fg = RGBf.lerp(tintedMid, tintedBot, (diagT - 0.5) * 2.0)
-                    }
-                    let topHighlight = max(0.0, ndotl) * rimBand * 0.48
-                    fg = RGBf.lerp(fg, tintedTop, topHighlight)
-                }
-
-                finalLinear = RGBf.lerp(bg, fg, cov)
-            }
-
-            let outBase = idx * 3
-            floatRGB[outBase] = linearToSRGB(finalLinear.r)
-            floatRGB[outBase + 1] = linearToSRGB(finalLinear.g)
-            floatRGB[outBase + 2] = linearToSRGB(finalLinear.b)
         }
     }
-
-    // 3. Blue-noise TPDF dithering in 32-bit Float sRGB -> 8-bit UInt8 RGB quantization
-    var outBytes = [UInt8](repeating: 0, count: w * h * 3)
-    for y in 0..<h {
-        let row = y * w
-        for x in 0..<w {
-            let idx = row + x
-            let base = idx * 3
-            let sr = floatRGB[base] * 255.0
-            let sg = floatRGB[base + 1] * 255.0
-            let sb = floatRGB[base + 2] * 255.0
-
-            // Achromatic blue-noise TPDF keeps dark neutral surfaces free of chroma speckle
-            let luma255 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
-            if luma255 <= 0.0 && sr <= 0.0 && sg <= 0.0 && sb <= 0.0 {
-                outBytes[base] = 0
-                outBytes[base + 1] = 0
-                outBytes[base + 2] = 0
-                continue
-            }
-
-            let dither = blueNoise.tpdfDither(x: x, y: y, v255: luma255)
-            outBytes[base] = UInt8(min(255, max(0, Int((sr + dither).rounded()))))
-            outBytes[base + 1] = UInt8(min(255, max(0, Int((sg + dither).rounded()))))
-            outBytes[base + 2] = UInt8(min(255, max(0, Int((sb + dither).rounded()))))
-        }
-    }
-
     return outBytes
 }
 
 // MARK: - Main Entrypoint
 
 private func main() throws {
-    let scriptURL = URL(fileURLWithPath: #filePath)
+    let scriptURL = URL(fileURLWithPath: #filePath).standardizedFileURL
     let repoRoot = scriptURL.deletingLastPathComponent().deletingLastPathComponent()
     let iconsetDir = repoRoot.appendingPathComponent("App/Resources/Assets.xcassets/AppIcon.appiconset")
 
@@ -707,17 +460,6 @@ private func main() throws {
     print("Generating 64x64 deterministic blue-noise tile...")
     let blueNoise = BlueNoiseTile()
 
-    print("Evaluating precision vector SDF & 4x4 supersampled glyph field (1024x1024)...")
-    let field = RasterizedPromptField(width: width, height: height)
-
-    print("Computing multi-radius 32-bit float Gaussian phosphor bloom fields...")
-    let bloomTight = gaussianBlurPlanar(input: field.coverage, width: width, height: height, sigma: 9.5)
-    let bloomMid = gaussianBlurPlanar(input: field.coverage, width: width, height: height, sigma: 28.0)
-    let bloomWide = gaussianBlurPlanar(input: field.coverage, width: width, height: height, sigma: 88.0)
-    let bloomTinted = gaussianBlurPlanar(input: field.coverage, width: width, height: height, sigma: 8.0)
-
-    let blooms = (tight: bloomTight, mid: bloomMid, wide: bloomWide, tintedTight: bloomTinted)
-
     let targets: [(IconAppearanceVariant, String)] = [
         (.light, "AppIcon-1024.png"),
         (.dark, "AppIcon-1024-Dark.png"),
@@ -726,12 +468,12 @@ private func main() throws {
 
     for (variant, filename) in targets {
         let outURL = iconsetDir.appendingPathComponent(filename)
-        print("Rendering & dithering \(filename)...")
-        let bytes = renderVariant(variant, field: field, blooms: blooms, blueNoise: blueNoise)
+        print("Rendering 4x4 supersampled Phosphor Radar Scope \(filename)...")
+        let bytes = renderVariant(variant, width: width, height: height, blueNoise: blueNoise)
         try writeOpaqueRGBPNG(rgbBytes: bytes, width: width, height: height, to: outURL)
     }
 
-    print("Successfully generated all 3 opaque 1024x1024 AppIcon variants.")
+    print("Successfully generated all 3 opaque 1024x1024 Phosphor Radar Scope AppIcon variants.")
 }
 
 try main()
