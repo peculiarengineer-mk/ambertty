@@ -403,4 +403,425 @@ final class AppContainerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: walURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: shmURL.path))
     }
+
+    // MARK: - CloudKit Entitlements Parser, Preflight & Crash-Loop Circuit Breaker
+
+    func testHasCloudKitEntitlementsValidStrippedAndWrongContainer() {
+        let validPlist: [String: Any] = [
+            "application-identifier": "TEAMID1234.com.peculiarengineer.termapp",
+            "com.apple.developer.team-identifier": "TEAMID1234",
+            "com.apple.developer.icloud-services": ["CloudKit"],
+            "com.apple.developer.icloud-container-identifiers": [AppContainer.cloudKitContainerID],
+            "com.apple.security.application-groups": ["group.com.peculiarengineer.termapp"],
+            "keychain-access-groups": ["TEAMID1234.com.peculiarengineer.termapp"],
+        ]
+        XCTAssertTrue(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: validPlist,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+
+        // Case-insensitive "cloudkit" service value is accepted.
+        let lowercaseServicePlist: [String: Any] = [
+            "com.apple.developer.icloud-services": ["CloudDocuments", "cloudkit"],
+            "com.apple.developer.icloud-container-identifiers": [AppContainer.cloudKitContainerID],
+        ]
+        XCTAssertTrue(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: lowercaseServicePlist,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+
+        // Stripped bare plist (e.g. Free Personal Apple ID signing without CloudKit capability).
+        let strippedPlist: [String: Any] = [
+            "application-identifier": "PERSONAL12.com.peculiarengineer.termapp",
+            "com.apple.developer.team-identifier": "PERSONAL12",
+            "get-task-allow": true,
+        ]
+        XCTAssertFalse(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: strippedPlist,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+
+        // Wrong CloudKit container ID.
+        let wrongContainerPlist: [String: Any] = [
+            "com.apple.developer.icloud-services": ["CloudKit"],
+            "com.apple.developer.icloud-container-identifiers": ["iCloud.com.example.wrongcontainer"],
+        ]
+        XCTAssertFalse(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: wrongContainerPlist,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+
+        // Container ID present, but CloudKit service missing from icloud-services.
+        let missingServicePlist: [String: Any] = [
+            "com.apple.developer.icloud-services": ["CloudDocuments"],
+            "com.apple.developer.icloud-container-identifiers": [AppContainer.cloudKitContainerID],
+        ]
+        XCTAssertFalse(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: missingServicePlist,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+    }
+
+    func testParseEmbeddedEntitlementsFromSuperBlobThinMachOAndUniversalFatBinary() throws {
+        let validPlist: [String: Any] = [
+            "application-identifier": "TEAMID1234.com.peculiarengineer.termapp",
+            "com.apple.developer.team-identifier": "TEAMID1234",
+            "com.apple.developer.icloud-services": ["CloudKit"],
+            "com.apple.developer.icloud-container-identifiers": [AppContainer.cloudKitContainerID],
+        ]
+        let strippedPlist: [String: Any] = [
+            "application-identifier": "PERSONAL12.com.peculiarengineer.termapp",
+            "com.apple.developer.team-identifier": "PERSONAL12",
+        ]
+        let wrongContainerPlist: [String: Any] = [
+            "com.apple.developer.icloud-services": ["CloudKit"],
+            "com.apple.developer.icloud-container-identifiers": ["iCloud.com.example.other"],
+        ]
+
+        // 1. Standalone 0xFADE0CC0 SuperBlob + 0xFADE7171 XML entitlements blob extraction.
+        let validSuperBlob = try makeSyntheticSuperBlob(entitlements: validPlist)
+        let parsedFromSuperBlob = try XCTUnwrap(
+            AppContainer.parseEmbeddedEntitlements(fromExecutableData: validSuperBlob)
+        )
+        XCTAssertTrue(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: parsedFromSuperBlob,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+
+        // 2. Thin 64-bit Mach-O with LC_CODE_SIGNATURE (valid, stripped, wrong container, and unsigned).
+        let validMachO = try makeSyntheticMachO64(entitlements: validPlist)
+        let parsedValidMachO = try XCTUnwrap(
+            AppContainer.parseEmbeddedEntitlements(fromExecutableData: validMachO)
+        )
+        XCTAssertTrue(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: parsedValidMachO,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+        XCTAssertTrue(
+            AppContainer.evaluateExecutableCloudKitEntitlement(
+                executableData: validMachO,
+                containerID: AppContainer.cloudKitContainerID,
+                isSimulator: false
+            )
+        )
+
+        let strippedMachO = try makeSyntheticMachO64(entitlements: strippedPlist)
+        let parsedStrippedMachO = try XCTUnwrap(
+            AppContainer.parseEmbeddedEntitlements(fromExecutableData: strippedMachO)
+        )
+        XCTAssertFalse(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: parsedStrippedMachO,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+        XCTAssertFalse(
+            AppContainer.evaluateExecutableCloudKitEntitlement(
+                executableData: strippedMachO,
+                containerID: AppContainer.cloudKitContainerID,
+                isSimulator: false
+            )
+        )
+
+        let wrongContainerMachO = try makeSyntheticMachO64(entitlements: wrongContainerPlist)
+        XCTAssertFalse(
+            AppContainer.evaluateExecutableCloudKitEntitlement(
+                executableData: wrongContainerMachO,
+                containerID: AppContainer.cloudKitContainerID,
+                isSimulator: false
+            )
+        )
+
+        let unsignedMachO = try makeSyntheticMachO64(entitlements: nil)
+        XCTAssertNil(AppContainer.parseEmbeddedEntitlements(fromExecutableData: unsignedMachO))
+        XCTAssertFalse(
+            AppContainer.evaluateExecutableCloudKitEntitlement(
+                executableData: unsignedMachO,
+                containerID: AppContainer.cloudKitContainerID,
+                isSimulator: false
+            )
+        )
+        // Simulator without 0xFADE7171 blob is allowed to fall through to Layer 2 CKContainer probe.
+        XCTAssertTrue(
+            AppContainer.evaluateExecutableCloudKitEntitlement(
+                executableData: unsignedMachO,
+                containerID: AppContainer.cloudKitContainerID,
+                isSimulator: true
+            )
+        )
+
+        // 3. Universal Fat binary (0xCAFEBABE) wrapping a Thin Mach-O slice at a non-zero file offset.
+        let fatBinary = makeSyntheticFatBinary(slice: validMachO, cpuType: 0x0100_000C, sliceOffset: 256)
+        let parsedFat = try XCTUnwrap(
+            AppContainer.parseEmbeddedEntitlements(fromExecutableData: fatBinary)
+        )
+        XCTAssertTrue(
+            AppContainer.hasCloudKitEntitlements(
+                inEntitlementsPlist: parsedFat,
+                containerID: AppContainer.cloudKitContainerID
+            )
+        )
+        XCTAssertTrue(
+            AppContainer.evaluateExecutableCloudKitEntitlement(
+                executableData: fatBinary,
+                containerID: AppContainer.cloudKitContainerID,
+                isSimulator: false
+            )
+        )
+    }
+
+    func testMakeFallsBackToLocalWithoutCallingSyncedContainerWhenCloudKitPreflightThrowsObjCExceptionError() throws {
+        let (defaults, cleanup) = try makeIsolatedDefaults(prefix: "appcontainer-preflight-objc")
+        defer {
+            cleanup()
+            try? resetSyncEnabledAtLaunchIfNeeded()
+        }
+
+        defaults.set(true, forKey: "sync.enabled")
+        defaults.set(true, forKey: SyncCoordinator.resaveKey)
+
+        var preflightCalled = false
+        var syncedCalled = false
+        var localCalled = false
+
+        let container = AppContainer.make(
+            defaults: defaults,
+            cloudKitPreflight: {
+                preflightCalled = true
+                throw ObjCExceptionError(
+                    name: NSExceptionName.internalInconsistencyException.rawValue,
+                    reason: "Invalid container identifier iCloud.com.peculiarengineer.termapp"
+                )
+            },
+            syncedContainer: { schema in
+                syncedCalled = true
+                return try self.makeInMemoryLocalContainer(schema)
+            },
+            localContainer: { schema in
+                localCalled = true
+                return try self.makeInMemoryLocalContainer(schema)
+            }
+        )
+
+        XCTAssertTrue(preflightCalled)
+        XCTAssertFalse(syncedCalled)
+        XCTAssertTrue(localCalled)
+        XCTAssertFalse(AppContainer.syncEnabledAtLaunch)
+        XCTAssertFalse(defaults.bool(forKey: "sync.enabled"))
+        XCTAssertFalse(defaults.bool(forKey: AppContainer.cloudKitBootInProgressKey))
+        XCTAssertFalse(defaults.bool(forKey: SyncCoordinator.resaveKey))
+        XCTAssertNotNil(defaults.object(forKey: SyncCoordinator.disabledAtKey) as? Date)
+        let fallbackMessage = defaults.string(forKey: AppContainer.lastFallbackMessageKey) ?? ""
+        XCTAssertFalse(fallbackMessage.isEmpty)
+        XCTAssertTrue(SettingsView.shouldShowSyncFallbackNotice(fallbackMessage))
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<Host>()).count, 0)
+    }
+
+    func testMakeCircuitBreakerSkipsSyncedContainerWhenCloudKitBootInProgressFromPreviousCrash() throws {
+        let (defaults, cleanup) = try makeIsolatedDefaults(prefix: "appcontainer-circuit-breaker")
+        defer {
+            cleanup()
+            try? resetSyncEnabledAtLaunchIfNeeded()
+        }
+
+        defaults.set(true, forKey: "sync.enabled")
+        defaults.set(true, forKey: AppContainer.cloudKitBootInProgressKey)
+        defaults.set(true, forKey: SyncCoordinator.resaveKey)
+
+        var preflightCalled = false
+        var syncedCalled = false
+        var localCalled = false
+
+        let container = AppContainer.make(
+            defaults: defaults,
+            cloudKitPreflight: {
+                preflightCalled = true
+            },
+            syncedContainer: { schema in
+                syncedCalled = true
+                return try self.makeInMemoryLocalContainer(schema)
+            },
+            localContainer: { schema in
+                localCalled = true
+                return try self.makeInMemoryLocalContainer(schema)
+            }
+        )
+
+        XCTAssertFalse(preflightCalled)
+        XCTAssertFalse(syncedCalled)
+        XCTAssertTrue(localCalled)
+        XCTAssertFalse(AppContainer.syncEnabledAtLaunch)
+        XCTAssertFalse(defaults.bool(forKey: "sync.enabled"))
+        XCTAssertFalse(defaults.bool(forKey: AppContainer.cloudKitBootInProgressKey))
+        XCTAssertFalse(defaults.bool(forKey: SyncCoordinator.resaveKey))
+        XCTAssertNotNil(defaults.object(forKey: SyncCoordinator.disabledAtKey) as? Date)
+        let fallbackMessage = defaults.string(forKey: AppContainer.lastFallbackMessageKey) ?? ""
+        XCTAssertFalse(fallbackMessage.isEmpty)
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<Host>()).count, 0)
+    }
+
+    func testMakeMarksCloudKitBootInProgressDuringSyncedBootAndClearsViaScheduledHook() throws {
+        let (defaults, cleanup) = try makeIsolatedDefaults(prefix: "appcontainer-boot-guard-lifecycle")
+        defer {
+            cleanup()
+            try? resetSyncEnabledAtLaunchIfNeeded()
+        }
+
+        defaults.set(true, forKey: "sync.enabled")
+
+        var bootFlagInsideSyncedInit = false
+        var scheduledClearCallback: (@Sendable () -> Void)?
+
+        let container = AppContainer.make(
+            defaults: defaults,
+            cloudKitPreflight: {},
+            scheduleBootGuardClear: { clearAction in
+                scheduledClearCallback = clearAction
+            },
+            syncedContainer: { schema in
+                bootFlagInsideSyncedInit = defaults.bool(forKey: AppContainer.cloudKitBootInProgressKey)
+                return try self.makeInMemoryLocalContainer(schema)
+            },
+            localContainer: { schema in
+                XCTFail("localContainer should not run when syncedContainer succeeds")
+                return try self.makeInMemoryLocalContainer(schema)
+            }
+        )
+
+        XCTAssertTrue(AppContainer.syncEnabledAtLaunch)
+        XCTAssertTrue(bootFlagInsideSyncedInit)
+        // Before the post-boot clear timer fires, the persistent guard remains armed to catch async crashes.
+        XCTAssertTrue(defaults.bool(forKey: AppContainer.cloudKitBootInProgressKey))
+
+        scheduledClearCallback?()
+        XCTAssertFalse(defaults.bool(forKey: AppContainer.cloudKitBootInProgressKey))
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<Host>()).count, 0)
+    }
+
+    // MARK: - Synthetic Mach-O / CodeSignature Builders
+
+    private func makeSyntheticSuperBlob(entitlements: [String: Any]?) throws -> Data {
+        var blobs: [(type: UInt32, data: Data)] = []
+
+        // Slot 0: minimal dummy CodeDirectory blob (0xFADE0C02) so multi-slot SuperBlob indexing is exercised.
+        var codeDir = Data()
+        appendUInt32BE(0xFADE_0C02, to: &codeDir)
+        appendUInt32BE(16, to: &codeDir)
+        appendUInt32BE(0x0002_0400, to: &codeDir)
+        appendUInt32BE(0, to: &codeDir)
+        blobs.append((type: 0, data: codeDir))
+
+        if let entitlements {
+            let xmlData = try PropertyListSerialization.data(
+                fromPropertyList: entitlements,
+                format: .xml,
+                options: 0
+            )
+            var entBlob = Data()
+            appendUInt32BE(0xFADE_7171, to: &entBlob)
+            appendUInt32BE(UInt32(8 + xmlData.count), to: &entBlob)
+            entBlob.append(xmlData)
+            blobs.append((type: 5, data: entBlob))
+        }
+
+        let headerAndIndexSize = 12 + blobs.count * 8
+        let totalLength = headerAndIndexSize + blobs.reduce(0) { $0 + $1.data.count }
+
+        var superBlob = Data()
+        appendUInt32BE(0xFADE_0CC0, to: &superBlob)
+        appendUInt32BE(UInt32(totalLength), to: &superBlob)
+        appendUInt32BE(UInt32(blobs.count), to: &superBlob)
+
+        var runningOffset = headerAndIndexSize
+        for blob in blobs {
+            appendUInt32BE(blob.type, to: &superBlob)
+            appendUInt32BE(UInt32(runningOffset), to: &superBlob)
+            runningOffset += blob.data.count
+        }
+        for blob in blobs {
+            superBlob.append(blob.data)
+        }
+        return superBlob
+    }
+
+    private func makeSyntheticMachO64(entitlements: [String: Any]?) throws -> Data {
+        var machO = Data()
+        let hasCodeSig = (entitlements != nil)
+        let ncmds: UInt32 = hasCodeSig ? 1 : 0
+        let sizeofcmds: UInt32 = hasCodeSig ? 16 : 0
+
+        // mach_header_64 (32 bytes, little-endian)
+        appendUInt32LE(0xFEED_FACF, to: &machO) // magic = MH_MAGIC_64
+        appendUInt32LE(0x0100_000C, to: &machO) // cputype = CPU_TYPE_ARM64
+        appendUInt32LE(0, to: &machO)           // cpusubtype
+        appendUInt32LE(2, to: &machO)           // filetype = MH_EXECUTE
+        appendUInt32LE(ncmds, to: &machO)       // ncmds
+        appendUInt32LE(sizeofcmds, to: &machO)  // sizeofcmds
+        appendUInt32LE(0, to: &machO)           // flags
+        appendUInt32LE(0, to: &machO)           // reserved
+
+        if let entitlements {
+            let superBlob = try makeSyntheticSuperBlob(entitlements: entitlements)
+            let sigOffset: UInt32 = 64
+            // LC_CODE_SIGNATURE linkedit_data_command (16 bytes, little-endian)
+            appendUInt32LE(0x0000_001D, to: &machO)            // cmd = LC_CODE_SIGNATURE
+            appendUInt32LE(16, to: &machO)                     // cmdsize
+            appendUInt32LE(sigOffset, to: &machO)              // dataoff
+            appendUInt32LE(UInt32(superBlob.count), to: &machO) // datasize
+
+            if machO.count < Int(sigOffset) {
+                machO.append(Data(repeating: 0, count: Int(sigOffset) - machO.count))
+            }
+            machO.append(superBlob)
+        }
+
+        return machO
+    }
+
+    private func makeSyntheticFatBinary(slice: Data, cpuType: UInt32, sliceOffset: UInt32) -> Data {
+        var fat = Data()
+        appendUInt32BE(0xCAFE_BABE, to: &fat) // FAT_MAGIC
+        appendUInt32BE(1, to: &fat)           // nfat_arch = 1
+
+        // fat_arch (20 bytes, big-endian)
+        appendUInt32BE(cpuType, to: &fat)
+        appendUInt32BE(0, to: &fat)
+        appendUInt32BE(sliceOffset, to: &fat)
+        appendUInt32BE(UInt32(slice.count), to: &fat)
+        appendUInt32BE(14, to: &fat)
+
+        if fat.count < Int(sliceOffset) {
+            fat.append(Data(repeating: 0, count: Int(sliceOffset) - fat.count))
+        }
+        fat.append(slice)
+        return fat
+    }
+
+    private func appendUInt32BE(_ value: UInt32, to data: inout Data) {
+        data.append(UInt8((value >> 24) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8(value & 0xFF))
+    }
+
+    private func appendUInt32LE(_ value: UInt32, to data: inout Data) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 24) & 0xFF))
+    }
 }

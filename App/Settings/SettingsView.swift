@@ -8,6 +8,7 @@ struct SettingsView: View {
     @Environment(ProStore.self) private var proStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("sync.enabled") private var syncEnabled = false
+    @AppStorage("sync.lastFallbackMessage") private var syncFallbackMessage = ""
     @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
     @AppStorage(AppearanceSettings.fontSizeKey) private var fontSize = AppearanceSettings.defaultFontSize
     @AppStorage(AppearanceSettings.fontFamilyKey) private var fontFamilyRaw = AppearanceSettings.defaultFontFamilyRaw
@@ -89,6 +90,10 @@ struct SettingsView: View {
         syncEnabledAtLaunch: Bool
     ) -> Bool {
         syncEnabled != syncEnabledAtLaunch
+    }
+
+    nonisolated static func shouldShowSyncFallbackNotice(_ message: String) -> Bool {
+        !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private static var appLockTitle: String {
@@ -309,8 +314,15 @@ struct SettingsView: View {
                     }
                 }
                 .onChange(of: syncEnabled) { _, on in
-                    guard !on else { return }
-                    SyncCoordinator.syncTurnedOff()
+                    if on {
+                        syncFallbackMessage = ""
+                    } else {
+                        SyncCoordinator.syncTurnedOff()
+                    }
+                }
+
+                if Self.shouldShowSyncFallbackNotice(syncFallbackMessage) {
+                    syncFallbackCallout
                 }
             } footer: {
                 Text("Syncs saved hosts, saved passwords and trusted host keys through iCloud. Takes effect the next time the app opens. Turning sync off keeps everything on this device and leaves what is already in iCloud in place.")
@@ -475,6 +487,54 @@ struct SettingsView: View {
             .buttonStyle(.plain)
         }
         .listRowBackground(listRowFill)
+    }
+
+    @ViewBuilder
+    private var syncFallbackCallout: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.icloud.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.warning)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("iCloud Sync Turned Off")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    Text(syncFallbackMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+            }
+
+            HStack {
+                Spacer()
+                Button("Dismiss") {
+                    AppHaptics.impact(.light)
+                    syncFallbackMessage = ""
+                }
+                .buttonStyle(.borderless)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(palette.warning)
+                .accessibilityLabel("Dismiss iCloud sync notice")
+            }
+        }
+        .padding(10)
+        .background(
+            palette.badgeFill(for: palette.warning),
+            in: RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ProDesign.Radius.input, style: .continuous)
+                .strokeBorder(palette.warning.opacity(palette.isDark ? 0.35 : 0.25), lineWidth: 1)
+        )
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder
