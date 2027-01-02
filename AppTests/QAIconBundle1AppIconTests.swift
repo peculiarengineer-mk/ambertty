@@ -163,34 +163,33 @@ final class QAIconBundle1AppIconTests: XCTestCase {
         let light = try loadPNG(named: "AppIcon-1024.png")
         let dark = try loadPNG(named: "AppIcon-1024-Dark.png")
 
-        let paperMarginSamplePoints: [(Int, Int)] = [
-            (24, 24),
-            (1000, 24),
-            (24, 1000),
-            (1000, 1000),
-            (48, 256),
-            (976, 256),
-            (48, 512),
-            (976, 512)
+        let outerHousingSamplePoints: [(Int, Int)] = [
+            (20, 20),
+            (1003, 20),
+            (20, 1003),
+            (1003, 1003),
+            (512, 20),
+            (20, 512),
+            (1003, 512)
         ]
 
-        for (x, y) in paperMarginSamplePoints {
+        for (x, y) in outerHousingSamplePoints {
             let lightLuma = light.pixel(x: x, y: y).luminance
             let darkLuma = dark.pixel(x: x, y: y).luminance
             XCTAssertGreaterThan(
                 lightLuma,
                 darkLuma + 10.0,
-                "Expected Light cold-press paper margin at (\(x), \(y)) (\(lightLuma)) to exceed Dark (\(darkLuma)) by > 10.0"
+                "Expected Light outer CRT slate housing at (\(x), \(y)) (\(lightLuma)) to exceed Dark (\(darkLuma)) by > 10.0"
             )
             XCTAssertGreaterThan(
                 darkLuma,
                 2.0,
-                "Dark India-ink obsidian paper margin should preserve paper tooth without clipping to zero at (\(x), \(y))"
+                "Dark outer CRT slate housing should preserve dry-brush grain without clipping to zero at (\(x), \(y))"
             )
         }
     }
 
-    func testTintedIconHasPureBlackPerimeterAchromaticGrayscaleAndEtchedGouacheContrast() throws {
+    func testTintedIconHasPureBlackPerimeterAchromaticGrayscaleAndBrushedTerminalRows() throws {
         let tinted = try loadPNG(named: "AppIcon-1024-Tinted.png")
 
         // All 12 outer perimeter points must be exact pure #000000 (R == 0, G == 0, B == 0)
@@ -203,10 +202,10 @@ final class QAIconBundle1AppIconTests: XCTestCase {
             (991, 32),
             (32, 991),
             (991, 991),
-            (512, 24),
-            (512, 1000),
-            (24, 512),
-            (1000, 512)
+            (512, 48),
+            (512, 976),
+            (48, 512),
+            (976, 512)
         ]
 
         for (x, y) in pureBlackPerimeterPoints {
@@ -225,54 +224,85 @@ final class QAIconBundle1AppIconTests: XCTestCase {
             }
         }
 
-        // Verify both crisp specular gouache highlights and preserved dark sable-ink linework
-        // inside the central terminal bounding box (x in 260...780, y in 200...820)
-        var maxLuma = -Double.infinity
-        var minLuma = Double.infinity
-        var brightPixelCount = 0
-        var totalSampled = 0
+        // Bright specular luminance (> 230.0) across all 7 hand-brushed terminal landmarks
+        let terminalLandmarks: [(String, Int, Int)] = [
+            ("prompt chevron", 242, 290),
+            ("command bar", 480, 295),
+            ("output row 1", 420, 392),
+            ("output row 2", 400, 438),
+            ("output row 3", 400, 480),
+            ("output row 4", 380, 578),
+            ("block cursor", 306, 650)
+        ]
 
-        for y in 200...820 {
-            for x in 260...780 {
-                let luma = tinted.pixel(x: x, y: y).luminance
-                if luma > maxLuma { maxLuma = luma }
-                if luma < minLuma { minLuma = luma }
-                if luma > 150.0 { brightPixelCount += 1 }
-                totalSampled += 1
-            }
+        for (label, x, y) in terminalLandmarks {
+            let luma = tinted.pixel(x: x, y: y).luminance
+            XCTAssertGreaterThan(
+                luma,
+                230.0,
+                "Expected Tinted \(label) at (\(x), \(y)) luminance (\(luma)) > 230.0"
+            )
         }
 
-        let brightRatio = Double(brightPixelCount) / Double(totalSampled)
-        XCTAssertGreaterThan(maxLuma, 220.0, "Expected peak gouache highlight luminance > 220.0, got \(maxLuma)")
-        XCTAssertGreaterThan(brightRatio, 0.25, "Expected bright painted gouache pixel ratio > 0.25, got \(brightRatio)")
-        XCTAssertLessThan(minLuma, 25.0, "Expected dark sable-ink groove luminance < 25.0, got \(minLuma)")
+        // Deep CRT glass contrast (< 35.0) in the dark screen cavity
+        let cavityLuma = tinted.pixel(x: 680, y: 500).luminance
+        XCTAssertLessThan(
+            cavityLuma,
+            35.0,
+            "Expected Tinted dark CRT screen cavity at (680, 500) luminance (\(cavityLuma)) < 35.0"
+        )
     }
 
-    func testLightAndDarkIconsPreserveWarmAmberScreenAndHandPaintedBrushTexture() throws {
+    func testLightAndDarkIconsFeatureWarmAmberCommandStrokesAndGouacheBrushTexture() throws {
         let light = try loadPNG(named: "AppIcon-1024.png")
         let dark = try loadPNG(named: "AppIcon-1024-Dark.png")
 
-        for (variantName, image) in [("Light", light), ("Dark", dark)] {
-            var sumR = 0.0
-            var sumG = 0.0
-            var sumB = 0.0
-            var luminances: [Double] = []
-            luminances.reserveCapacity((630 - 400 + 1) * (440 - 280 + 1))
+        let amberCommandLandmarks: [(String, Int, Int)] = [
+            ("prompt chevron", 242, 290),
+            ("command bar", 480, 295),
+            ("output row 1", 420, 392),
+            ("output row 2", 400, 438),
+            ("output row 3", 400, 480),
+            ("output row 4", 380, 578)
+        ]
 
-            for y in 280...440 {
-                for x in 400...630 {
-                    let px = image.pixel(x: x, y: y)
-                    sumR += Double(px.r)
-                    sumG += Double(px.g)
-                    sumB += Double(px.b)
-                    luminances.append(px.luminance)
+        for (variantName, image) in [("Light", light), ("Dark", dark)] {
+            for (label, x, y) in amberCommandLandmarks {
+                let px = image.pixel(x: x, y: y)
+                XCTAssertGreaterThan(
+                    px.r,
+                    220,
+                    "Expected \(variantName) \(label) at (\(x), \(y)) red channel (\(px.r)) > 220"
+                )
+                XCTAssertGreaterThan(
+                    px.r,
+                    px.g,
+                    "Expected \(variantName) \(label) at (\(x), \(y)) red (\(px.r)) > green (\(px.g))"
+                )
+                XCTAssertGreaterThan(
+                    px.g,
+                    px.b,
+                    "Expected \(variantName) \(label) at (\(x), \(y)) green (\(px.g)) > blue (\(px.b))"
+                )
+            }
+
+            let cursorLuma = image.pixel(x: 306, y: 650).luminance
+            XCTAssertGreaterThan(
+                cursorLuma,
+                210.0,
+                "Expected \(variantName) cream-gold block cursor at (306, 650) luminance (\(cursorLuma)) > 210.0"
+            )
+
+            var luminances: [Double] = []
+            luminances.reserveCapacity((760 - 220 + 1) * (680 - 240 + 1))
+
+            for y in 240...680 {
+                for x in 220...760 {
+                    luminances.append(image.pixel(x: x, y: y).luminance)
                 }
             }
 
             let count = Double(luminances.count)
-            let avgR = sumR / count
-            let avgG = sumG / count
-            let avgB = sumB / count
             let meanLuma = luminances.reduce(0.0, +) / count
             let variance = luminances.reduce(0.0) { acc, l in
                 let d = l - meanLuma
@@ -281,24 +311,9 @@ final class QAIconBundle1AppIconTests: XCTestCase {
             let stdDev = sqrt(variance)
 
             XCTAssertGreaterThan(
-                avgR,
-                avgG + 25.0,
-                "Expected \(variantName) amber CRT screen avgR (\(avgR)) > avgG (\(avgG)) + 25.0"
-            )
-            XCTAssertGreaterThan(
-                avgG,
-                avgB + 40.0,
-                "Expected \(variantName) amber CRT screen avgG (\(avgG)) > avgB (\(avgB)) + 40.0"
-            )
-            XCTAssertGreaterThan(
-                avgR,
-                165.0,
-                "Expected \(variantName) amber CRT screen avgR (\(avgR)) > 165.0"
-            )
-            XCTAssertGreaterThan(
                 stdDev,
-                6.0,
-                "Expected \(variantName) hand-painted brushstroke luminance stdDev (\(stdDev)) > 6.0"
+                8.0,
+                "Expected \(variantName) CRT screen gouache brush/scanline luminance stdDev (\(stdDev)) > 8.0"
             )
         }
     }
