@@ -163,35 +163,38 @@ final class QAIconBundle1AppIconTests: XCTestCase {
         let light = try loadPNG(named: "AppIcon-1024.png")
         let dark = try loadPNG(named: "AppIcon-1024-Dark.png")
 
-        let backgroundSamplePoints: [(Int, Int)] = [
-            (16, 16),
-            (1007, 16),
-            (16, 1007),
-            (1007, 1007),
-            (512, 80),
-            (120, 512),
-            (904, 512),
-            (512, 940)
+        let paperMarginSamplePoints: [(Int, Int)] = [
+            (24, 24),
+            (1000, 24),
+            (24, 1000),
+            (1000, 1000),
+            (48, 256),
+            (976, 256),
+            (48, 512),
+            (976, 512)
         ]
 
-        for (x, y) in backgroundSamplePoints {
+        for (x, y) in paperMarginSamplePoints {
             let lightLuma = light.pixel(x: x, y: y).luminance
             let darkLuma = dark.pixel(x: x, y: y).luminance
             XCTAssertGreaterThan(
                 lightLuma,
-                darkLuma + 5.5,
-                "Expected Light background at (\(x), \(y)) (\(lightLuma)) to be cleanly brighter than Dark (\(darkLuma))"
+                darkLuma + 10.0,
+                "Expected Light cold-press paper margin at (\(x), \(y)) (\(lightLuma)) to exceed Dark (\(darkLuma)) by > 10.0"
             )
-            XCTAssertLessThan(lightLuma, 45.0, "Light smoked-graphite background should remain dark-toned at (\(x), \(y))")
-            XCTAssertGreaterThan(darkLuma, 2.0, "Dark OLED obsidian canvas should not clip to pure zero at (\(x), \(y))")
+            XCTAssertGreaterThan(
+                darkLuma,
+                2.0,
+                "Dark India-ink obsidian paper margin should preserve paper tooth without clipping to zero at (\(x), \(y))"
+            )
         }
     }
 
-    func testTintedIconHasPureBlackCanvasCornersAchromaticGrayscaleAndBrightRadarNodes() throws {
+    func testTintedIconHasPureBlackPerimeterAchromaticGrayscaleAndEtchedGouacheContrast() throws {
         let tinted = try loadPNG(named: "AppIcon-1024-Tinted.png")
 
         // All 12 outer perimeter points must be exact pure #000000 (R == 0, G == 0, B == 0)
-        let pureBlackCanvasPoints: [(Int, Int)] = [
+        let pureBlackPerimeterPoints: [(Int, Int)] = [
             (0, 0),
             (1023, 0),
             (0, 1023),
@@ -200,18 +203,18 @@ final class QAIconBundle1AppIconTests: XCTestCase {
             (991, 32),
             (32, 991),
             (991, 991),
-            (512, 48),
-            (512, 976),
-            (48, 512),
-            (976, 512)
+            (512, 24),
+            (512, 1000),
+            (24, 512),
+            (1000, 512)
         ]
 
-        for (x, y) in pureBlackCanvasPoints {
+        for (x, y) in pureBlackPerimeterPoints {
             let px = tinted.pixel(x: x, y: y)
             XCTAssertEqual(px, RGBPixel(r: 0, g: 0, b: 0), "Expected pure #000000 at (\(x), \(y)), got \(px)")
         }
 
-        // Every sampled pixel on a 32x32 stride grid across AppIcon-1024-Tinted.png must be pure achromatic grayscale
+        // Every pixel on a 32x32 stride grid across AppIcon-1024-Tinted.png must be pure achromatic grayscale
         for y in stride(from: 0, to: tinted.height, by: 32) {
             for x in stride(from: 0, to: tinted.width, by: 32) {
                 let px = tinted.pixel(x: x, y: y)
@@ -222,87 +225,81 @@ final class QAIconBundle1AppIconTests: XCTestCase {
             }
         }
 
-        // Bright specular luminance (> 210.0) at central command core, 3 orbiting pips, and sweep beam
-        let radarBrightPoints: [(String, Int, Int)] = [
-            ("central command core", 512, 512),
-            ("orbiting pip 1", 635, 415),
-            ("orbiting pip 2", 374, 440),
-            ("orbiting pip 3", 563, 671),
-            ("sweep beam", 703, 357)
-        ]
+        // Verify both crisp specular gouache highlights and preserved dark sable-ink linework
+        // inside the central terminal bounding box (x in 260...780, y in 200...820)
+        var maxLuma = -Double.infinity
+        var minLuma = Double.infinity
+        var brightPixelCount = 0
+        var totalSampled = 0
 
-        for (label, x, y) in radarBrightPoints {
-            let luma = tinted.pixel(x: x, y: y).luminance
-            XCTAssertGreaterThan(
-                luma,
-                210.0,
-                "Expected bright specular luminance > 210.0 at \(label) (\(x), \(y)), got \(luma)"
-            )
+        for y in 200...820 {
+            for x in 260...780 {
+                let luma = tinted.pixel(x: x, y: y).luminance
+                if luma > maxLuma { maxLuma = luma }
+                if luma < minLuma { minLuma = luma }
+                if luma > 150.0 { brightPixelCount += 1 }
+                totalSampled += 1
+            }
         }
+
+        let brightRatio = Double(brightPixelCount) / Double(totalSampled)
+        XCTAssertGreaterThan(maxLuma, 220.0, "Expected peak gouache highlight luminance > 220.0, got \(maxLuma)")
+        XCTAssertGreaterThan(brightRatio, 0.25, "Expected bright painted gouache pixel ratio > 0.25, got \(brightRatio)")
+        XCTAssertLessThan(minLuma, 25.0, "Expected dark sable-ink groove luminance < 25.0, got \(minLuma)")
     }
 
-    func testRadarScopeBezelSymmetryAndAmberPhosphorChromaticity() throws {
-        let tinted = try loadPNG(named: "AppIcon-1024-Tinted.png")
-        let cx = 512
-        let cy = 512
-
-        func outerBezelReach(dx: Int, dy: Int) -> Int {
-            var reach = 0
-            for step in 1...480 {
-                if tinted.pixel(x: cx + dx * step, y: cy + dy * step).luminance > 25.0 {
-                    reach = step
-                }
-            }
-            return reach
-        }
-
-        let leftReach = outerBezelReach(dx: -1, dy: 0)
-        let rightReach = outerBezelReach(dx: 1, dy: 0)
-        let upReach = outerBezelReach(dx: 0, dy: -1)
-        let downReach = outerBezelReach(dx: 0, dy: 1)
-
-        let reaches = [leftReach, rightReach, upReach, downReach]
-        for reach in reaches {
-            XCTAssertGreaterThan(reach, 360, "Expected outer bezel reach > 360, got \(reaches)")
-        }
-        if let minReach = reaches.min(), let maxReach = reaches.max() {
-            XCTAssertLessThanOrEqual(
-                maxReach - minReach,
-                1,
-                "All 4 cardinal outer bezel reaches around (512, 512) must agree within <= 1 pixel, got L=\(leftReach), R=\(rightReach), U=\(upReach), D=\(downReach)"
-            )
-        }
-
-        // Warm amber/gold phosphor chromaticity (R > G > B and R > 210) on Light and Dark variants
+    func testLightAndDarkIconsPreserveWarmAmberScreenAndHandPaintedBrushTexture() throws {
         let light = try loadPNG(named: "AppIcon-1024.png")
         let dark = try loadPNG(named: "AppIcon-1024-Dark.png")
-        let radarPhosphorPoints: [(String, Int, Int)] = [
-            ("central command core", 512, 512),
-            ("orbiting pip 1", 635, 415),
-            ("orbiting pip 2", 374, 440),
-            ("orbiting pip 3", 563, 671),
-            ("sweep beam", 703, 357)
-        ]
 
         for (variantName, image) in [("Light", light), ("Dark", dark)] {
-            for (label, x, y) in radarPhosphorPoints {
-                let px = image.pixel(x: x, y: y)
-                XCTAssertGreaterThan(
-                    px.r,
-                    210,
-                    "Expected \(variantName) \(label) at (\(x), \(y)) to have R > 210, got \(px)"
-                )
-                XCTAssertGreaterThan(
-                    px.r,
-                    px.g,
-                    "Expected \(variantName) \(label) at (\(x), \(y)) to have warm amber R > G, got \(px)"
-                )
-                XCTAssertGreaterThan(
-                    px.g,
-                    px.b,
-                    "Expected \(variantName) \(label) at (\(x), \(y)) to have warm amber G > B, got \(px)"
-                )
+            var sumR = 0.0
+            var sumG = 0.0
+            var sumB = 0.0
+            var luminances: [Double] = []
+            luminances.reserveCapacity((630 - 400 + 1) * (440 - 280 + 1))
+
+            for y in 280...440 {
+                for x in 400...630 {
+                    let px = image.pixel(x: x, y: y)
+                    sumR += Double(px.r)
+                    sumG += Double(px.g)
+                    sumB += Double(px.b)
+                    luminances.append(px.luminance)
+                }
             }
+
+            let count = Double(luminances.count)
+            let avgR = sumR / count
+            let avgG = sumG / count
+            let avgB = sumB / count
+            let meanLuma = luminances.reduce(0.0, +) / count
+            let variance = luminances.reduce(0.0) { acc, l in
+                let d = l - meanLuma
+                return acc + d * d
+            } / count
+            let stdDev = sqrt(variance)
+
+            XCTAssertGreaterThan(
+                avgR,
+                avgG + 25.0,
+                "Expected \(variantName) amber CRT screen avgR (\(avgR)) > avgG (\(avgG)) + 25.0"
+            )
+            XCTAssertGreaterThan(
+                avgG,
+                avgB + 40.0,
+                "Expected \(variantName) amber CRT screen avgG (\(avgG)) > avgB (\(avgB)) + 40.0"
+            )
+            XCTAssertGreaterThan(
+                avgR,
+                165.0,
+                "Expected \(variantName) amber CRT screen avgR (\(avgR)) > 165.0"
+            )
+            XCTAssertGreaterThan(
+                stdDev,
+                6.0,
+                "Expected \(variantName) hand-painted brushstroke luminance stdDev (\(stdDev)) > 6.0"
+            )
         }
     }
 }
