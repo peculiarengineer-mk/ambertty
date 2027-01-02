@@ -2,6 +2,7 @@ import SwiftUI
 import SwiftData
 import Store
 import TermUI
+import WidgetKit
 
 /// Saved passwords live in Keychain under the host's ID, never in SwiftData.
 enum HostSecrets {
@@ -61,6 +62,7 @@ struct HostEditorView: View {
     @State private var tmuxOn = false
     @State private var tags: [String] = []
     @State private var tagInput = ""
+    @State private var selectedIconOverride: HostIconKind?
     @State private var proxyJumpHostID: UUID?
     @State private var forwardAgent = false
     /// The host inserted by a first Save, so a retried Save after a Keychain failure updates it
@@ -144,6 +146,14 @@ struct HostEditorView: View {
         host?.id ?? created?.id
     }
 
+    private var autoInferredIconKind: HostIconKind {
+        Self.inferredIconKind(
+            label: label,
+            hostname: effectiveEndpoint.hostname,
+            tags: Self.tagsCommittingPendingInput(tags: tags, pendingInput: tagInput)
+        )
+    }
+
     private var eligibleJumpHosts: [Host] {
         allHosts.filter { candidate in
             SSHOptionsBuilder.canSelectJumpHost(candidate, forHostID: editingHostID, allHosts: allHosts)
@@ -205,6 +215,8 @@ struct HostEditorView: View {
                     .focused($focusedField, equals: .user)
                     .submitLabel(auth == "key" ? .done : .next)
                     .onSubmit { focusedField = auth == "key" ? nil : .password }
+
+                iconPickerRow
 
                 if let duplicateHostNotice {
                     Label(duplicateHostNotice, systemImage: "exclamationmark.triangle.fill")
@@ -444,6 +456,91 @@ struct HostEditorView: View {
         .onDisappear {
             bonjourBrowser.stop()
         }
+    }
+
+    @ViewBuilder
+    private var iconPickerRow: some View {
+        let inferred = autoInferredIconKind
+        let activeSummary = selectedIconOverride?.displayName ?? "Auto · \(inferred.displayName)"
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Icon")
+                    .font(.subheadline)
+                Spacer()
+                Text(activeSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    iconPickerChip(
+                        overrideChoice: nil,
+                        displayedKind: inferred,
+                        caption: "Auto",
+                        accessibilityTitle: "Auto (\(inferred.displayName))"
+                    )
+
+                    ForEach(HostIconKind.allCases) { kind in
+                        iconPickerChip(
+                            overrideChoice: kind,
+                            displayedKind: kind,
+                            caption: kind.shortLabel,
+                            accessibilityTitle: kind.displayName
+                        )
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func iconPickerChip(
+        overrideChoice: HostIconKind?,
+        displayedKind: HostIconKind,
+        caption: String,
+        accessibilityTitle: String
+    ) -> some View {
+        let isSelected = selectedIconOverride == overrideChoice
+        let tint = HostIconStyle.tint(for: displayedKind, theme: theme)
+
+        return Button {
+            guard selectedIconOverride != overrideChoice else { return }
+            AppHaptics.impact(.light)
+            selectedIconOverride = overrideChoice
+        } label: {
+            VStack(spacing: 5) {
+                ProSquircleIcon(
+                    symbolName: displayedKind.symbolName,
+                    tint: tint,
+                    size: .row,
+                    emphasis: isSelected ? .selected : .standard,
+                    theme: theme
+                )
+
+                Text(caption)
+                    .font(.caption2.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .lineLimit(1)
+            }
+            .frame(minWidth: 56)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? tint.opacity(palette.isDark ? 0.12 : 0.08) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(isSelected ? tint.opacity(0.55) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Icon: \(accessibilityTitle)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -713,6 +810,36 @@ struct HostEditorView: View {
         return normalizedTags(from: tags + [trimmedPending])
     }
 
+    nonisolated static func inferredIconKind(
+        label: String,
+        hostname: String,
+        tags: [String]
+    ) -> HostIconKind {
+        HostIconClassifier.classify(tags: tags, label: label, hostname: hostname)
+    }
+
+    @discardableResult
+    nonisolated static func persistIconOverride(
+        _ iconOverride: HostIconKind?,
+        for hostID: UUID,
+        primaryDefaults: UserDefaults = .standard,
+        sharedDefaults: UserDefaults? = HostIconOverrideStore.sharedAppGroupDefaults()
+    ) -> Bool {
+        let previous = HostIconOverrideStore.override(
+            for: hostID,
+            primaryDefaults: primaryDefaults,
+            sharedDefaults: sharedDefaults
+        )
+        guard previous != iconOverride else { return false }
+        HostIconOverrideStore.setOverride(
+            iconOverride,
+            for: hostID,
+            primaryDefaults: primaryDefaults,
+            sharedDefaults: sharedDefaults
+        )
+        return true
+    }
+
     @MainActor
     @discardableResult
     static func persistHostRecord(
@@ -845,6 +972,7 @@ struct HostEditorView: View {
         tmuxOn = host.tmuxCommand != nil
         tmux = host.tmuxCommand ?? ""
         tags = Self.normalizedTags(from: host.tags)
+        selectedIconOverride = HostIconOverrideStore.override(for: host.id)
         proxyJumpHostID = host.proxyJumpHostID
         forwardAgent = host.forwardAgent
         do {
@@ -887,6 +1015,9 @@ struct HostEditorView: View {
             target = persisted.savedHost
             if persisted.insertedNewRecord {
                 created = target
+            }
+            if Self.persistIconOverride(selectedIconOverride, for: target.id) {
+                WidgetCenter.shared.reloadAllTimelines()
             }
         } catch {
             context.rollback()

@@ -871,6 +871,14 @@ struct AgentArtifactsView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 12)
 
+                        AgentBadgeImageView(
+                            assetName: AgentCustomIcons.artifactAssetName(for: .file),
+                            fallbackSymbol: "plus.forwardslash.minus",
+                            tint: p3.schematicBlue,
+                            size: 20,
+                            isDark: palette.isDark
+                        )
+
                         diffFilePathLabel(fileDiff.path, fontWeight: .semibold)
 
                         Spacer(minLength: 6)
@@ -2038,8 +2046,10 @@ struct AgentArtifactsView: View {
     }
 
     private func planRowButton(_ plan: ArtifactPlanDocument) -> some View {
-        let iconAssetName: String? = (plan.source == .workspace && !plan.isAgentRulesFile && plan.isKeyPlan)
-            ? "ArtifactIconPlan"
+        let usesPlanVectorMark = (plan.source == .workspace && !plan.isAgentRulesFile && plan.isKeyPlan)
+            || plan.source == .claudePlans
+        let iconAssetName: String? = usesPlanVectorMark
+            ? AgentCustomIcons.artifactAssetName(for: .plan)
             : nil
         let iconSymbol: String = {
             switch plan.source {

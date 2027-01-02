@@ -535,75 +535,81 @@ extension LiveSession.ConnectionStatus {
     }
 }
 
-/// Environment category inferred from a host's tags, label, and hostname.
-enum HostEnvironment: Sendable, Equatable {
-    case prod
-    case homelab
-    case database
-    case cloud
-
-    private static let prodTokens: Set<String> = ["prod", "production", "api", "live", "web"]
-    private static let homelabTokens: Set<String> = ["homelab", "home", "local", "lan", "mac", "nas", "pi"]
-    private static let databaseTokens: Set<String> = [
-        "db", "sql", "postgres", "postgresql", "mysql", "redis", "mongo", "mongodb", "staging", "stage",
-    ]
-
-    static func classify(tags: [String], label: String, hostname: String) -> HostEnvironment {
-        let lowerHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isLocalSuffix = lowerHost.hasSuffix(".local") || lowerHost.hasSuffix(".ts.net")
-
-        var tokens = Set<String>()
-        for source in tags + [label, hostname] {
-            extractTokens(from: source, into: &tokens)
-        }
-
-        if !tokens.isDisjoint(with: prodTokens) {
-            return .prod
-        }
-        if isLocalSuffix || !tokens.isDisjoint(with: homelabTokens) {
-            return .homelab
-        }
-        if !tokens.isDisjoint(with: databaseTokens) {
-            return .database
-        }
-        return .cloud
+/// Shared semantic tint and icon-kind resolver unifying `HostEnvironmentIcon`, `HostEditorView`, and `GlobalQuickSwitcherView`.
+enum HostIconStyle {
+    static func resolvedKind(
+        hostID: UUID,
+        tags: [String],
+        label: String,
+        hostname: String,
+        primaryDefaults: UserDefaults = .standard,
+        sharedDefaults: UserDefaults? = HostIconOverrideStore.sharedAppGroupDefaults()
+    ) -> HostIconKind {
+        HostIconClassifier.resolve(
+            hostID: hostID,
+            tags: tags,
+            label: label,
+            hostname: hostname,
+            primaryDefaults: primaryDefaults,
+            sharedDefaults: sharedDefaults
+        )
     }
 
-    private static func extractTokens(from text: String, into result: inout Set<String>) {
-        for piece in text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
-            let word = String(piece)
-            result.insert(word)
-            let alphaPrefix = word.prefix(while: \.isLetter)
-            if alphaPrefix.count >= 2 && alphaPrefix.count < word.count {
-                result.insert(String(alphaPrefix))
-            }
-        }
+    static func resolvedKind(
+        for host: Host,
+        primaryDefaults: UserDefaults = .standard,
+        sharedDefaults: UserDefaults? = HostIconOverrideStore.sharedAppGroupDefaults()
+    ) -> HostIconKind {
+        resolvedKind(
+            hostID: host.id,
+            tags: host.tags,
+            label: host.label,
+            hostname: host.hostname,
+            primaryDefaults: primaryDefaults,
+            sharedDefaults: sharedDefaults
+        )
     }
 
-    var symbolName: String {
-        switch self {
-        case .prod: "server.rack"
-        case .homelab: "desktopcomputer"
-        case .database: "cylinder.split.1x2.fill"
-        case .cloud: "cloud.fill"
-        }
+    static func tint(for kind: HostIconKind, theme: TerminalTheme) -> Color {
+        let rgb = kind.rgbComponents(isDark: theme.isDark)
+        return Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
     }
 
-    var gradientColors: [Color] {
-        switch self {
-        case .prod:
-            [Color(red: 0xFF / 255, green: 0x5B / 255, blue: 0x4D / 255),
-             Color(red: 0xE0 / 255, green: 0x3A / 255, blue: 0x2E / 255)]
-        case .homelab:
-            [Color(red: 0x3E / 255, green: 0xC6 / 255, blue: 0xDC / 255),
-             Color(red: 0x1E / 255, green: 0x8F / 255, blue: 0xA5 / 255)]
-        case .database:
-            [Color(red: 0x6F / 255, green: 0x6D / 255, blue: 0xF2 / 255),
-             Color(red: 0x49 / 255, green: 0x47 / 255, blue: 0xC9 / 255)]
-        case .cloud:
-            [Color(red: 0x6E / 255, green: 0x71 / 255, blue: 0x7A / 255),
-             Color(red: 0x4B / 255, green: 0x4E / 255, blue: 0x56 / 255)]
-        }
+    static func appearance(
+        hostID: UUID,
+        tags: [String],
+        label: String,
+        hostname: String,
+        theme: TerminalTheme,
+        primaryDefaults: UserDefaults = .standard,
+        sharedDefaults: UserDefaults? = HostIconOverrideStore.sharedAppGroupDefaults()
+    ) -> (kind: HostIconKind, symbolName: String, tint: Color) {
+        let kind = resolvedKind(
+            hostID: hostID,
+            tags: tags,
+            label: label,
+            hostname: hostname,
+            primaryDefaults: primaryDefaults,
+            sharedDefaults: sharedDefaults
+        )
+        return (kind, kind.symbolName, tint(for: kind, theme: theme))
+    }
+
+    static func appearance(
+        for host: Host,
+        theme: TerminalTheme,
+        primaryDefaults: UserDefaults = .standard,
+        sharedDefaults: UserDefaults? = HostIconOverrideStore.sharedAppGroupDefaults()
+    ) -> (kind: HostIconKind, symbolName: String, tint: Color) {
+        appearance(
+            hostID: host.id,
+            tags: host.tags,
+            label: host.label,
+            hostname: host.hostname,
+            theme: theme,
+            primaryDefaults: primaryDefaults,
+            sharedDefaults: sharedDefaults
+        )
     }
 }
 
@@ -664,18 +670,28 @@ struct SquircleIcon: View {
     }
 }
 
-/// Environment-coded 36×36 pt squircle badge rendered on host launchpad rows.
+/// Smoked-Glass 36×36 pt `ProSquircleIcon` badge rendered on host launchpad rows, `ServerPulseSheet`, and `LaunchAIAgentSheet`.
 struct HostEnvironmentIcon: View {
     let host: Host
+    var size: ProSquircleIcon.Size = .row
+    var emphasis: ProSquircleIcon.Emphasis = .standard
 
-    private var environment: HostEnvironment {
-        HostEnvironment.classify(tags: host.tags, label: host.label, hostname: host.hostname)
+    @AppStorage(AppearanceSettings.themeKey) private var themeName = AppearanceSettings.defaultThemeName
+    @AppStorage(HostIconOverrideStore.userDefaultsKey) private var iconOverridesData = Data()
+
+    private var currentTheme: TerminalTheme {
+        TerminalTheme.preset(named: themeName)
     }
 
     var body: some View {
-        SquircleIcon(
-            symbolName: environment.symbolName,
-            gradientColors: environment.gradientColors
+        let _ = iconOverridesData
+        let appearance = HostIconStyle.appearance(for: host, theme: currentTheme)
+        ProSquircleIcon(
+            symbolName: appearance.symbolName,
+            tint: appearance.tint,
+            size: size,
+            emphasis: emphasis,
+            theme: currentTheme
         )
     }
 }

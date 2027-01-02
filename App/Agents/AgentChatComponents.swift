@@ -1,3 +1,4 @@
+import Store
 import SwiftUI
 import TermUI
 import UIKit
@@ -146,35 +147,10 @@ struct P3PhosphorPalette: Sendable {
     }
 }
 
-/// Maps known AI agent slugs and artifact kinds to bundled Replicate-generated asset catalog names.
+/// Maps known AI agent slugs and artifact kinds to canonical vector-mark token names.
 enum AgentCustomIcons {
     static func assetName(forSlug slug: String) -> String? {
-        let normalized = slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalized.isEmpty else { return nil }
-        if normalized == "claude" || normalized.contains("claude") {
-            return "AgentIconClaude"
-        }
-        if normalized == "codex" || normalized.contains("codex") {
-            return "AgentIconCodex"
-        }
-        if normalized == "agy"
-            || normalized == "antigravity"
-            || normalized.contains("antigravity")
-            || containsStandaloneToken("agy", in: normalized)
-        {
-            return "AgentIconAntigravity"
-        }
-        if normalized == "aider" || normalized.contains("aider") {
-            return "AgentIconAider"
-        }
-        if normalized == "opencode"
-            || normalized.contains("opencode")
-            || normalized.contains("open-code")
-            || normalized.contains("open code")
-        {
-            return "AgentIconOpenCode"
-        }
-        return nil
+        AgentVectorBrand.resolve(slug: slug)?.legacyAssetToken
     }
 
     static func assetName(
@@ -182,37 +158,26 @@ enum AgentCustomIcons {
         fallbackName: String? = nil,
         sessionName: String? = nil
     ) -> String? {
-        if let match = assetName(forSlug: slug) {
-            return match
-        }
-        if let fallbackName, let match = assetName(forSlug: fallbackName) {
-            return match
-        }
-        if let sessionName, let match = assetName(forSlug: sessionName) {
-            return match
-        }
-        return nil
-    }
-
-    private static func containsStandaloneToken(_ token: String, in text: String) -> Bool {
-        text
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .contains(token)
+        AgentVectorBrand.resolve(
+            slug: slug,
+            fallbackName: fallbackName,
+            sessionName: sessionName
+        )?.legacyAssetToken
     }
 
     static func artifactAssetName(for kind: ArtifactHintKind) -> String? {
         switch kind {
         case .file:
-            return "ArtifactIconDiff"
+            return ArtifactVectorKind.diff.legacyAssetToken
         case .plan:
-            return "ArtifactIconPlan"
+            return ArtifactVectorKind.plan.legacyAssetToken
         case .previewURL:
             return nil
         }
     }
 }
 
-/// Reusable squircle badge rendering a bundled Replicate-generated icon with graceful SF Symbol fallback.
+/// Smoked-Glass `ProSquircleIcon` container seating crisp vector AI agent & artifact marks with SF Symbol fallback.
 struct AgentBadgeImageView: View {
     let assetName: String?
     let fallbackSymbol: String
@@ -230,34 +195,53 @@ struct AgentBadgeImageView: View {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     }
 
+    private var resolvedAgentBrand: AgentVectorBrand? {
+        AgentVectorBrand.resolve(tokenOrSlug: assetName)
+    }
+
+    private var resolvedArtifactKind: ArtifactVectorKind? {
+        guard resolvedAgentBrand == nil else { return nil }
+        return ArtifactVectorKind.resolve(tokenOrSlug: assetName)
+    }
+
+    private var brandTint: Color {
+        if let resolvedAgentBrand {
+            return resolvedAgentBrand.brandTint(isDark: isDark)
+        }
+        if let resolvedArtifactKind {
+            return resolvedArtifactKind.brandTint(isDark: isDark)
+        }
+        return tint
+    }
+
     var body: some View {
+        let ledDotSize: CGFloat = size >= 52 ? 8 : 7
+
         ZStack {
             ZStack {
-                if let assetName,
-                   let uiImage = UIImage(named: assetName, in: .main, compatibleWith: nil) {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFill()
-                        .frame(width: size, height: size)
-                        .clipShape(squircle)
-                        .overlay(
-                            squircle
-                                .strokeBorder(
-                                    Color.white.opacity(isDark ? 0.14 : 0.18),
-                                    lineWidth: 0.6
-                                )
-                        )
+                squircle
+                    .fill(brandTint.opacity(isDark ? 0.18 : 0.12))
+
+                squircle
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [brandTint.opacity(0.40), brandTint.opacity(0.16)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.6
+                    )
+
+                if let resolvedAgentBrand {
+                    AgentVectorMarkView(brand: resolvedAgentBrand, isDark: isDark)
+                        .frame(width: size * 0.64, height: size * 0.64)
+                } else if let resolvedArtifactKind {
+                    ArtifactVectorMarkView(kind: resolvedArtifactKind, isDark: isDark)
+                        .frame(width: size * 0.64, height: size * 0.64)
                 } else {
-                    squircle
-                        .fill(tint.opacity(isDark ? 0.18 : 0.13))
-                        .overlay(
-                            squircle
-                                .strokeBorder(tint.opacity(isDark ? 0.36 : 0.30), lineWidth: 0.6)
-                        )
                     Image(systemName: fallbackSymbol)
-                        .font(.system(size: max(10, size * 0.48), weight: .semibold))
-                        .foregroundStyle(tint)
+                        .font(.system(size: max(10, size * 0.44), weight: .semibold))
+                        .foregroundStyle(brandTint)
                 }
 
                 if statusLED != nil {
@@ -271,7 +255,7 @@ struct AgentBadgeImageView: View {
             .compositingGroup()
 
             if let statusLED {
-                ProStatusLED(color: statusLED, size: 7, glow: statusGlow)
+                ProStatusLED(color: statusLED, size: ledDotSize, glow: statusGlow)
                     .frame(width: 12, height: 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     .offset(x: 2, y: 2)

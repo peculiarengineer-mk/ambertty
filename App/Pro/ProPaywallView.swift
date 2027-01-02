@@ -193,11 +193,15 @@ struct ProPaywallView: View {
         .tint(palette.proBrandAmber)
     }
 
+    nonisolated static func heroBadgeSymbolName(isUnlocked: Bool) -> String {
+        isUnlocked ? "checkmark.seal.fill" : "crown.fill"
+    }
+
     private var heroHeader: some View {
         VStack(spacing: 10) {
             ProSquircleIcon(
-                symbolName: "sparkles",
-                tint: palette.proBrandAmber,
+                symbolName: Self.heroBadgeSymbolName(isUnlocked: proStore.isPurchased),
+                tint: proStore.isPurchased ? palette.healthy : palette.proBrandAmber,
                 size: .hero,
                 emphasis: .hero,
                 theme: theme

@@ -5,21 +5,37 @@ import WidgetKit
 struct QuickConnectHostsEntry: TimelineEntry {
     let date: Date
     let hosts: [WidgetHostSnapshot]
+    let iconOverrides: [UUID: HostIconKind]
+
+    init(
+        date: Date,
+        hosts: [WidgetHostSnapshot],
+        iconOverrides: [UUID: HostIconKind] = [:]
+    ) {
+        self.date = date
+        self.hosts = hosts
+        self.iconOverrides = iconOverrides
+    }
 }
 
 struct QuickConnectHostsProvider: TimelineProvider {
     func placeholder(in context: Context) -> QuickConnectHostsEntry {
-        QuickConnectHostsEntry(date: .now, hosts: Self.sampleHosts)
+        QuickConnectHostsEntry(date: .now, hosts: Self.sampleHosts, iconOverrides: [:])
     }
 
     func getSnapshot(in context: Context, completion: @escaping (QuickConnectHostsEntry) -> Void) {
         let hosts = WidgetSnapshotStore.loadHosts()
+        let overrides = HostIconOverrideStore.loadOverrides()
         let resolved = context.isPreview && hosts.isEmpty ? Self.sampleHosts : hosts
-        completion(QuickConnectHostsEntry(date: .now, hosts: resolved))
+        completion(QuickConnectHostsEntry(date: .now, hosts: resolved, iconOverrides: overrides))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<QuickConnectHostsEntry>) -> Void) {
-        let entry = QuickConnectHostsEntry(date: .now, hosts: WidgetSnapshotStore.loadHosts())
+        let entry = QuickConnectHostsEntry(
+            date: .now,
+            hosts: WidgetSnapshotStore.loadHosts(),
+            iconOverrides: HostIconOverrideStore.loadOverrides()
+        )
         let refreshDate = Calendar.current.date(byAdding: .minute, value: 30, to: entry.date) ?? entry.date.addingTimeInterval(1800)
         completion(Timeline(entries: [entry], policy: .after(refreshDate)))
     }
@@ -94,7 +110,7 @@ private struct QuickConnectHostsWidgetView: View {
     @ViewBuilder
     private var smallView: some View {
         if let topHost = entry.hosts.first {
-            let appearance = WidgetVisualStyle.hostAppearance(for: topHost)
+            let appearance = WidgetVisualStyle.hostAppearance(for: topHost, overrides: entry.iconOverrides)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     WidgetSquircleIcon(symbolName: appearance.symbol, tint: appearance.tint, size: 32)
@@ -184,7 +200,7 @@ private struct QuickConnectHostsWidgetView: View {
     @ViewBuilder
     private var accessoryCircularView: some View {
         if let topHost = entry.hosts.first {
-            let appearance = WidgetVisualStyle.hostAppearance(for: topHost)
+            let appearance = WidgetVisualStyle.hostAppearance(for: topHost, overrides: entry.iconOverrides)
             ZStack {
                 AccessoryWidgetBackground()
                 VStack(spacing: 1) {
@@ -215,7 +231,7 @@ private struct QuickConnectHostsWidgetView: View {
     @ViewBuilder
     private var accessoryRectangularView: some View {
         if let topHost = entry.hosts.first {
-            let appearance = WidgetVisualStyle.hostAppearance(for: topHost)
+            let appearance = WidgetVisualStyle.hostAppearance(for: topHost, overrides: entry.iconOverrides)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Image(systemName: appearance.symbol)
@@ -254,7 +270,7 @@ private struct QuickConnectHostsWidgetView: View {
     }
 
     private func hostCardRow(_ host: WidgetHostSnapshot) -> some View {
-        let appearance = WidgetVisualStyle.hostAppearance(for: host)
+        let appearance = WidgetVisualStyle.hostAppearance(for: host, overrides: entry.iconOverrides)
         return HStack(spacing: 8) {
             WidgetSquircleIcon(symbolName: appearance.symbol, tint: appearance.tint, size: 24)
                 .widgetAccentable()

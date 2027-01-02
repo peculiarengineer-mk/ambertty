@@ -101,11 +101,22 @@ private struct ActiveAgentsWidgetView: View {
     private var smallView: some View {
         if let topAgent = entry.agents.first {
             let symbol = WidgetVisualStyle.agentSymbol(for: topAgent.agentSlug)
-            let tint = WidgetVisualStyle.agentTint(for: topAgent.agentSlug)
+            let brand = AgentVectorBrand.resolve(
+                slug: topAgent.agentSlug,
+                fallbackName: topAgent.agentName,
+                sessionName: topAgent.sessionName
+            )
+            let tint = brand?.brandTint(isDark: true) ?? WidgetVisualStyle.agentTint(for: topAgent.agentSlug)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    WidgetSquircleIcon(symbolName: symbol, tint: tint, size: 30)
-                        .widgetAccentable()
+                    AgentVectorSquircleBadgeView(
+                        brand: brand,
+                        fallbackSymbol: symbol,
+                        fallbackTint: tint,
+                        size: 30,
+                        isDark: true
+                    )
+                    .widgetAccentable()
                     Spacer(minLength: 4)
                     WidgetStatusPill(rawStatus: topAgent.status.rawValue)
                         .widgetAccentable()
@@ -227,10 +238,20 @@ private struct ActiveAgentsWidgetView: View {
     private var accessoryRectangularView: some View {
         if let topAgent = entry.agents.first {
             let symbol = WidgetVisualStyle.agentSymbol(for: topAgent.agentSlug)
+            let brand = AgentVectorBrand.resolve(
+                slug: topAgent.agentSlug,
+                fallbackName: topAgent.agentName,
+                sessionName: topAgent.sessionName
+            )
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
-                    Image(systemName: symbol)
-                        .font(.caption.weight(.semibold))
+                    if let brand {
+                        AgentVectorMarkView(brand: brand, isDark: true)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: symbol)
+                            .font(.caption.weight(.semibold))
+                    }
                     Text("\(topAgent.agentName) · \(topAgent.projectSlug)")
                         .font(.headline)
                         .lineLimit(1)
@@ -269,7 +290,12 @@ private struct ActiveAgentsWidgetView: View {
 
     private func agentCardRow(_ agent: WidgetAgentSnapshot) -> some View {
         let symbol = WidgetVisualStyle.agentSymbol(for: agent.agentSlug)
-        let tint = WidgetVisualStyle.agentTint(for: agent.agentSlug)
+        let brand = AgentVectorBrand.resolve(
+            slug: agent.agentSlug,
+            fallbackName: agent.agentName,
+            sessionName: agent.sessionName
+        )
+        let tint = brand?.brandTint(isDark: true) ?? WidgetVisualStyle.agentTint(for: agent.agentSlug)
         let statusColor = WidgetVisualStyle.statusColor(for: agent.status.rawValue)
 
         return HStack(spacing: 8) {
@@ -277,8 +303,14 @@ private struct ActiveAgentsWidgetView: View {
                 .fill(statusColor)
                 .frame(width: 6, height: 6)
 
-            WidgetSquircleIcon(symbolName: symbol, tint: tint, size: 24)
-                .widgetAccentable()
+            AgentVectorSquircleBadgeView(
+                brand: brand,
+                fallbackSymbol: symbol,
+                fallbackTint: tint,
+                size: 24,
+                isDark: true
+            )
+            .widgetAccentable()
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(agent.agentName) · \(agent.projectSlug)")

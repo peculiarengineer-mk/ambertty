@@ -1226,6 +1226,7 @@ struct GlobalQuickSwitcherView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @AppStorage(HostIconOverrideStore.userDefaultsKey) private var hostIconOverridesData = Data()
     @ScaledMetric(relativeTo: .caption2) private var microFontSize: CGFloat = 9
     @ScaledMetric(relativeTo: .caption2) private var miniFontSize: CGFloat = 10
     @ScaledMetric(relativeTo: .caption) private var monoDetailFontSize: CGFloat = 11
@@ -1245,6 +1246,24 @@ struct GlobalQuickSwitcherView: View {
         case .quickConnect, .openSession, .savedHost, .snippet, .section:
             return false
         }
+    }
+
+    nonisolated static func hostAppearance(
+        for host: GlobalQuickSwitcherHostEntry,
+        theme: TerminalTheme,
+        primaryDefaults: UserDefaults = .standard,
+        sharedDefaults: UserDefaults? = HostIconOverrideStore.sharedAppGroupDefaults()
+    ) -> (kind: HostIconKind, symbol: String, tint: Color) {
+        let resolved = HostIconStyle.appearance(
+            hostID: host.id,
+            tags: host.tags,
+            label: host.label,
+            hostname: host.hostname,
+            theme: theme,
+            primaryDefaults: primaryDefaults,
+            sharedDefaults: sharedDefaults
+        )
+        return (resolved.kind, resolved.symbolName, resolved.tint)
     }
 
     private var style: GlobalQuickSwitcherStyle {
@@ -1642,14 +1661,15 @@ struct GlobalQuickSwitcherView: View {
     }
 
     private func savedHostRow(_ host: GlobalQuickSwitcherHostEntry, isHighlighted: Bool) -> some View {
-        let env = HostEnvironment.classify(tags: host.tags, label: host.label, hostname: host.hostname)
+        let _ = hostIconOverridesData
+        let appearance = Self.hostAppearance(for: host, theme: theme)
         let isOpen = host.openSessionID != nil
         let ledColor = host.connectionStatus.map(connectionStatusColor(for:))
 
         return rowButton(item: .savedHost(host), isHighlighted: isHighlighted) {
             ProSquircleIcon(
-                symbolName: env.symbolName,
-                tint: isOpen ? style.mintSignal : palette.proBrandAmber,
+                symbolName: appearance.symbol,
+                tint: appearance.tint,
                 size: .compact,
                 theme: theme,
                 statusLED: ledColor,

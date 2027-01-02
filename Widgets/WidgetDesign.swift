@@ -11,8 +11,13 @@ enum WidgetPalette {
     static let secondary = Color(red: 0x8E / 255.0, green: 0x8E / 255.0, blue: 0x93 / 255.0)
 
     static let amber = Color(red: 0xFF / 255.0, green: 0x9F / 255.0, blue: 0x0A / 255.0)
+    static let goldAmber = Color(red: 0.96, green: 0.72, blue: 0.19)
     static let cyan = Color(red: 0x64 / 255.0, green: 0xD2 / 255.0, blue: 0xFF / 255.0)
+    static let skyBlue = Color(red: 0.35, green: 0.65, blue: 1.0)
+    static let emerald = Color(red: 0.20, green: 0.83, blue: 0.60)
+    static let indigo = Color(red: 0.54, green: 0.52, blue: 0.97)
     static let green = Color(red: 0x30 / 255.0, green: 0xD1 / 255.0, blue: 0x58 / 255.0)
+    static let slateBlue = Color(red: 0.58, green: 0.66, blue: 0.78)
     static let blue = Color(red: 0x0A / 255.0, green: 0x84 / 255.0, blue: 0xFF / 255.0)
     static let purple = Color(red: 0xBF / 255.0, green: 0x5A / 255.0, blue: 0xF2 / 255.0)
     static let red = Color(red: 0xFF / 255.0, green: 0x45 / 255.0, blue: 0x3A / 255.0)
@@ -62,24 +67,24 @@ enum WidgetVisualStyle {
         }
     }
 
-    static func hostAppearance(for host: WidgetHostSnapshot) -> (symbol: String, tint: Color) {
-        let lowerHost = host.hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let combinedTokens = Set(
-            (host.tags + [host.label, host.hostname])
-                .flatMap { $0.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init) }
-        )
+    static func hostTint(for kind: HostIconKind) -> Color {
+        let rgb = kind.rgbComponents(isDark: true)
+        return Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
+    }
 
-        if !combinedTokens.isDisjoint(with: ["prod", "production", "api", "live", "web"]) {
-            return ("server.rack", WidgetPalette.red)
-        }
-        if lowerHost.hasSuffix(".local") || lowerHost.hasSuffix(".ts.net")
-            || !combinedTokens.isDisjoint(with: ["homelab", "home", "local", "lan", "mac", "nas", "pi"]) {
-            return ("desktopcomputer", WidgetPalette.cyan)
-        }
-        if !combinedTokens.isDisjoint(with: ["db", "sql", "postgres", "postgresql", "mysql", "redis", "mongo", "mongodb", "staging", "stage"]) {
-            return ("cylinder.split.1x2.fill", WidgetPalette.purple)
-        }
-        return ("cloud.fill", WidgetPalette.secondary)
+    static func hostAppearance(
+        for host: WidgetHostSnapshot,
+        overrides: [UUID: HostIconKind]? = nil,
+        primaryDefaults: UserDefaults = .standard,
+        sharedDefaults: UserDefaults? = HostIconOverrideStore.sharedAppGroupDefaults()
+    ) -> (symbol: String, tint: Color) {
+        let kind = HostIconClassifier.resolve(
+            snapshot: host,
+            overrides: overrides,
+            primaryDefaults: primaryDefaults,
+            sharedDefaults: sharedDefaults
+        )
+        return (kind.symbolName, hostTint(for: kind))
     }
 
     static func endpointSubtitle(for host: WidgetHostSnapshot) -> String {
@@ -88,7 +93,7 @@ enum WidgetVisualStyle {
     }
 }
 
-/// Frosted continuous-corner squircle icon matching AmberTTY's `ProSquircleIcon`.
+/// Smoked-Glass continuous-corner squircle icon matching AmberTTY's `ProSquircleIcon`.
 struct WidgetSquircleIcon: View {
     let symbolName: String
     let tint: Color
@@ -98,15 +103,15 @@ struct WidgetSquircleIcon: View {
         let cornerRadius = size * (10.0 / 36.0)
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(tint.opacity(0.20))
+                .fill(tint.opacity(0.18))
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
-                        colors: [tint.opacity(0.48), tint.opacity(0.18)],
+                        colors: [tint.opacity(0.36), tint.opacity(0.36 * 0.45)],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
-                    lineWidth: 0.75
+                    lineWidth: 0.5
                 )
             Image(systemName: symbolName)
                 .font(.system(size: size * 0.44, weight: .semibold))

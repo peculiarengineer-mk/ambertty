@@ -1023,65 +1023,13 @@ struct HostListView: View {
     }
 
     private var trailingToolbarControls: some View {
-        HStack(spacing: 8) {
-            Button {
-                AppHaptics.impact(.light)
-                NotificationCenter.default.post(
-                    name: Notification.Name("TermAppPresentGlobalQuickSwitcher"),
-                    object: nil
-                )
-            } label: {
-                toolbarCircleIcon(
-                    systemName: "command",
-                    fontSize: 13.5,
-                    foreground: palette.isDark
-                        ? Color(red: 0xCB / 255.0, green: 0xD5 / 255.0, blue: 0xE1 / 255.0)
-                        : .primary
-                )
+        ProToolbarActionPill(theme: theme, addAccessibilityLabel: "Add") {
+            Button("Add SSH Host", systemImage: "server.rack") { adding = true }
+            Button(Self.addVNCMenuTitle(isProUnlocked: proStore.isProUnlocked), systemImage: "display") {
+                handleAddVNCDesktop()
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Quick Switcher")
-
-            Menu {
-                Button("Add SSH Host", systemImage: "server.rack") { adding = true }
-                Button(Self.addVNCMenuTitle(isProUnlocked: proStore.isProUnlocked), systemImage: "display") {
-                    handleAddVNCDesktop()
-                }
-                Button("Import ~/.ssh/config…", systemImage: "doc.text") { importingConfig = true }
-            } label: {
-                toolbarCircleIcon(
-                    systemName: "plus",
-                    fontSize: 15,
-                    foreground: titleColor
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Add")
+            Button("Import ~/.ssh/config…", systemImage: "doc.text") { importingConfig = true }
         }
-    }
-
-    private func toolbarCircleIcon(
-        systemName: String,
-        fontSize: CGFloat,
-        foreground: Color
-    ) -> some View {
-        let fillColor: Color = palette.isDark
-            ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
-            : Color(uiColor: .secondarySystemGroupedBackground)
-        let borderColor: Color = palette.isDark
-            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
-            : palette.borderSubtle
-
-        return Image(systemName: systemName)
-            .font(.system(size: fontSize, weight: .semibold))
-            .foregroundStyle(foreground)
-            .frame(width: 34, height: 34)
-            .background(fillColor, in: Circle())
-            .overlay(
-                Circle()
-                    .strokeBorder(borderColor, lineWidth: 1)
-            )
-            .contentShape(Circle())
     }
 
     private var calmSearchBar: some View {
@@ -1915,6 +1863,7 @@ struct HostListView: View {
             manager.close(sessionID)
         }
         pinnedHostIDs = PinnedHostsStore.remove(hostID: hostID)
+        HostIconOverrideStore.removeOverride(for: hostID)
         PortForwardStore.deleteAll(for: hostID)
         HostProjectStore.deleteAll(for: hostID)
         AISessionCacheStore.removeAll(for: hostID, defaults: manager.cacheDefaults)

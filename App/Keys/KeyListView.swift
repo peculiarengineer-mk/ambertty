@@ -379,41 +379,21 @@ struct KeyListView: View {
     private var keysToolbarContent: some ToolbarContent {
         if #available(iOS 26.0, macCatalyst 26.0, *) {
             ToolbarItem(placement: .topBarTrailing) {
-                addKeyMenuButton
+                trailingToolbarControls
             }
             .sharedBackgroundVisibility(.hidden)
         } else {
             ToolbarItem(placement: .topBarTrailing) {
-                addKeyMenuButton
+                trailingToolbarControls
             }
         }
     }
 
-    private var addKeyMenuButton: some View {
-        let fillColor: Color = palette.isDark
-            ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
-            : Color(uiColor: .secondarySystemGroupedBackground)
-        let borderColor: Color = palette.isDark
-            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
-            : palette.borderSubtle
-
-        return Menu {
+    private var trailingToolbarControls: some View {
+        ProToolbarActionPill(theme: theme, addAccessibilityLabel: "Add") {
             Button("Generate Key", systemImage: "plus.circle") { showGenerate = true }
             Button("Import Key", systemImage: "square.and.arrow.down") { showImport = true }
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(titleColor)
-                .frame(width: 34, height: 34)
-                .background(fillColor, in: Circle())
-                .overlay(
-                    Circle()
-                        .strokeBorder(borderColor, lineWidth: 1)
-                )
-                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Add")
     }
 
     private func keyListRow(

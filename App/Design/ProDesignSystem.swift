@@ -301,6 +301,8 @@ struct ProFeatureItem: Identifiable, Sendable {
 
 /// Reusable Pro upgrade view shared by gated feature tabs and dashboards.
 struct ProFeatureGateView: View {
+    nonisolated static let unlockCTASymbolName = "crown.fill"
+
     let symbolName: String
     let title: String
     let subtitle: String
@@ -370,7 +372,7 @@ struct ProFeatureGateView: View {
                     AppHaptics.impact(.light)
                     onUnlock()
                 } label: {
-                    Label("Unlock AmberTTY Pro", systemImage: "sparkles")
+                    Label("Unlock AmberTTY Pro", systemImage: Self.unlockCTASymbolName)
                         .fontWeight(.semibold)
                         .foregroundStyle(palette.proBrandAmberButtonInk)
                         .frame(maxWidth: .infinity)
@@ -450,5 +452,90 @@ extension View {
             minHeight: ProDesign.Layout.minTapTarget
         )
         .contentShape(Rectangle())
+    }
+}
+
+/// Smoked-Glass top-level navigation toolbar tokens and Quick Switcher action helper shared by `HostListView` & `KeyListView`.
+struct ProToolbarChrome: Sendable {
+    static let commandSymbolName = "command"
+    static let addSymbolName = "plus"
+
+    let isDark: Bool
+    let fillColor: Color
+    let borderColor: Color
+    let dividerColor: Color
+    let commandIconColor: Color
+    let addIconColor: Color
+
+    init(theme: TerminalTheme = .appleProDark) {
+        let palette = ProDesign.Palette(theme: theme)
+        self.isDark = palette.isDark
+        self.fillColor = palette.isDark
+            ? Color(red: 0x13 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
+            : Color(uiColor: .secondarySystemGroupedBackground)
+        self.borderColor = palette.isDark
+            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+            : palette.borderSubtle
+        self.dividerColor = palette.isDark
+            ? Color(red: 0x24 / 255.0, green: 0x29 / 255.0, blue: 0x33 / 255.0)
+            : palette.hairline
+        self.commandIconColor = palette.isDark
+            ? Color(red: 0xF1 / 255.0, green: 0xF5 / 255.0, blue: 0xF9 / 255.0)
+            : Color(uiColor: .label)
+        self.addIconColor = palette.proBrandAmber
+    }
+
+    static func triggerQuickSwitcher(notificationCenter: NotificationCenter = .default) {
+        notificationCenter.post(name: .termOpenQuickSwitcher, object: nil)
+    }
+}
+
+/// Unified Smoked-Glass capsule pill toolbar control (`[ ⌘ | + ]`) shared across top-level tabs (`Hosts`, `Keys`).
+struct ProToolbarActionPill<AddMenuContent: View>: View {
+    let theme: TerminalTheme
+    var addAccessibilityLabel: String = "Add"
+    @ViewBuilder let addMenuContent: () -> AddMenuContent
+
+    private var chrome: ProToolbarChrome {
+        ProToolbarChrome(theme: theme)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button {
+                AppHaptics.impact(.light)
+                ProToolbarChrome.triggerQuickSwitcher()
+            } label: {
+                Image(systemName: ProToolbarChrome.commandSymbolName)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(chrome.commandIconColor)
+                    .frame(width: 38, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Quick Switcher")
+
+            Rectangle()
+                .fill(chrome.dividerColor)
+                .frame(width: 1, height: 16)
+                .accessibilityHidden(true)
+
+            Menu {
+                addMenuContent()
+            } label: {
+                Image(systemName: ProToolbarChrome.addSymbolName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(chrome.addIconColor)
+                    .frame(width: 38, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(addAccessibilityLabel)
+        }
+        .background(chrome.fillColor, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(chrome.borderColor, lineWidth: 1)
+        )
     }
 }

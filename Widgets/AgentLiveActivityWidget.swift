@@ -14,13 +14,25 @@ struct AgentLiveActivityWidget: Widget {
                 .activitySystemActionForegroundColor(WidgetPalette.foreground)
         } dynamicIsland: { context in
             let agentSymbol = WidgetVisualStyle.agentSymbol(for: context.attributes.agentSlug)
-            let agentTint = WidgetVisualStyle.agentTint(for: context.attributes.agentSlug)
+            let agentBrand = AgentVectorBrand.resolve(
+                slug: context.attributes.agentSlug,
+                fallbackName: context.attributes.agentName,
+                sessionName: context.attributes.sessionName
+            )
+            let agentTint = agentBrand?.brandTint(isDark: true)
+                ?? WidgetVisualStyle.agentTint(for: context.attributes.agentSlug)
             let statusColor = WidgetVisualStyle.statusColor(for: context.state.status)
 
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    WidgetSquircleIcon(symbolName: agentSymbol, tint: agentTint, size: 34)
-                        .padding(.leading, 2)
+                    AgentVectorSquircleBadgeView(
+                        brand: agentBrand,
+                        fallbackSymbol: agentSymbol,
+                        fallbackTint: agentTint,
+                        size: 34,
+                        isDark: true
+                    )
+                    .padding(.leading, 2)
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
@@ -48,15 +60,25 @@ struct AgentLiveActivityWidget: Widget {
                     expandedBottomView(context: context, statusColor: statusColor)
                 }
             } compactLeading: {
-                Image(systemName: agentSymbol)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(agentTint)
+                if let agentBrand {
+                    AgentVectorMarkView(brand: agentBrand, isDark: true)
+                        .frame(width: 16, height: 16)
+                } else {
+                    Image(systemName: agentSymbol)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(agentTint)
+                }
             } compactTrailing: {
                 compactTrailingIcon(status: context.state.status, color: statusColor)
             } minimal: {
-                Image(systemName: agentSymbol)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(statusColor)
+                if let agentBrand {
+                    AgentVectorMarkView(brand: agentBrand, isDark: true, tintOverride: statusColor)
+                        .frame(width: 15, height: 15)
+                } else {
+                    Image(systemName: agentSymbol)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(statusColor)
+                }
             }
             .widgetURL(liveActivityDeepLinkURL(for: context.attributes))
             .keylineTint(agentTint)
@@ -75,12 +97,24 @@ struct AgentLiveActivityWidget: Widget {
     @ViewBuilder
     private func lockScreenBanner(context: ActivityViewContext<AgentActivityAttributes>) -> some View {
         let agentSymbol = WidgetVisualStyle.agentSymbol(for: context.attributes.agentSlug)
-        let agentTint = WidgetVisualStyle.agentTint(for: context.attributes.agentSlug)
+        let agentBrand = AgentVectorBrand.resolve(
+            slug: context.attributes.agentSlug,
+            fallbackName: context.attributes.agentName,
+            sessionName: context.attributes.sessionName
+        )
+        let agentTint = agentBrand?.brandTint(isDark: true)
+            ?? WidgetVisualStyle.agentTint(for: context.attributes.agentSlug)
         let isApproval = context.state.status == WidgetAgentStatus.approval.rawValue
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                WidgetSquircleIcon(symbolName: agentSymbol, tint: agentTint, size: 36)
+                AgentVectorSquircleBadgeView(
+                    brand: agentBrand,
+                    fallbackSymbol: agentSymbol,
+                    fallbackTint: agentTint,
+                    size: 36,
+                    isDark: true
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(context.attributes.agentName) · \(context.attributes.projectName)")

@@ -45,6 +45,10 @@ struct SettingsView: View {
         Self.proStatusTitle(for: proStore.activePlan, isTestFlight: proStore.isTestFlight)
     }
 
+    nonisolated static func proBadgeSymbolName(isProUnlocked: Bool) -> String {
+        isProUnlocked ? "checkmark.seal.fill" : "crown.fill"
+    }
+
     nonisolated static func proStatusTitle(
         for activePlan: ProStore.ActivePlan,
         isTestFlight: Bool,
@@ -434,7 +438,7 @@ struct SettingsView: View {
                 HStack(spacing: 12) {
                     if !dynamicTypeSize.isAccessibilitySize {
                         ProSquircleIcon(
-                            symbolName: proStore.isProUnlocked ? "checkmark.seal.fill" : "sparkles",
+                            symbolName: Self.proBadgeSymbolName(isProUnlocked: proStore.isProUnlocked),
                             tint: proStore.isProUnlocked ? palette.healthy : palette.proBrandAmber,
                             size: .row,
                             theme: currentTheme
@@ -445,7 +449,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             if dynamicTypeSize.isAccessibilitySize {
                                 ProSquircleIcon(
-                                    symbolName: proStore.isProUnlocked ? "checkmark.seal.fill" : "sparkles",
+                                    symbolName: Self.proBadgeSymbolName(isProUnlocked: proStore.isProUnlocked),
                                     tint: proStore.isProUnlocked ? palette.healthy : palette.proBrandAmber,
                                     size: .row,
                                     theme: currentTheme
