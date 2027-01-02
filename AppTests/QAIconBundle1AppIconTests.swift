@@ -163,36 +163,41 @@ final class QAIconBundle1AppIconTests: XCTestCase {
         let light = try loadPNG(named: "AppIcon-1024.png")
         let dark = try loadPNG(named: "AppIcon-1024-Dark.png")
 
-        let outerHousingSamplePoints: [(Int, Int)] = [
-            (20, 20),
-            (1003, 20),
-            (20, 1003),
-            (1003, 1003),
-            (512, 20),
-            (20, 512),
-            (1003, 512)
+        let perimeterBackgroundPoints: [(Int, Int)] = [
+            (16, 16),
+            (1007, 16),
+            (16, 1007),
+            (1007, 1007),
+            (512, 80),
+            (120, 512),
+            (904, 512),
+            (512, 940)
         ]
 
-        for (x, y) in outerHousingSamplePoints {
+        for (x, y) in perimeterBackgroundPoints {
             let lightLuma = light.pixel(x: x, y: y).luminance
             let darkLuma = dark.pixel(x: x, y: y).luminance
             XCTAssertGreaterThan(
                 lightLuma,
-                darkLuma + 10.0,
-                "Expected Light outer CRT slate housing at (\(x), \(y)) (\(lightLuma)) to exceed Dark (\(darkLuma)) by > 10.0"
+                darkLuma + 7.5,
+                "Expected Light matte graphite background at (\(x), \(y)) (\(lightLuma)) to exceed Dark (\(darkLuma)) by > 7.5"
+            )
+            XCTAssertLessThan(
+                lightLuma,
+                45.0,
+                "Expected Light matte graphite background at (\(x), \(y)) (\(lightLuma)) < 45.0"
             )
             XCTAssertGreaterThan(
                 darkLuma,
                 2.0,
-                "Dark outer CRT slate housing should preserve dry-brush grain without clipping to zero at (\(x), \(y))"
+                "Expected Dark OLED background at (\(x), \(y)) (\(darkLuma)) > 2.0"
             )
         }
     }
 
-    func testTintedIconHasPureBlackPerimeterAchromaticGrayscaleAndBrushedTerminalRows() throws {
+    func testTintedIconHasPureBlackCanvasGuttersAndTwoTierAchromaticMatrix() throws {
         let tinted = try loadPNG(named: "AppIcon-1024-Tinted.png")
 
-        // All 12 outer perimeter points must be exact pure #000000 (R == 0, G == 0, B == 0)
         let pureBlackPerimeterPoints: [(Int, Int)] = [
             (0, 0),
             (1023, 0),
@@ -210,10 +215,21 @@ final class QAIconBundle1AppIconTests: XCTestCase {
 
         for (x, y) in pureBlackPerimeterPoints {
             let px = tinted.pixel(x: x, y: y)
-            XCTAssertEqual(px, RGBPixel(r: 0, g: 0, b: 0), "Expected pure #000000 at (\(x), \(y)), got \(px)")
+            XCTAssertEqual(px, RGBPixel(r: 0, g: 0, b: 0), "Expected pure #000000 perimeter at (\(x), \(y)), got \(px)")
         }
 
-        // Every pixel on a 32x32 stride grid across AppIcon-1024-Tinted.png must be pure achromatic grayscale
+        let gutterMidpoints: [(Int, Int)] = [
+            (415, 318),
+            (609, 318),
+            (318, 415),
+            (512, 609)
+        ]
+
+        for (x, y) in gutterMidpoints {
+            let px = tinted.pixel(x: x, y: y)
+            XCTAssertEqual(px, RGBPixel(r: 0, g: 0, b: 0), "Expected pure #000000 gutter midpoint at (\(x), \(y)), got \(px)")
+        }
+
         for y in stride(from: 0, to: tinted.height, by: 32) {
             for x in stride(from: 0, to: tinted.width, by: 32) {
                 let px = tinted.pixel(x: x, y: y)
@@ -224,97 +240,135 @@ final class QAIconBundle1AppIconTests: XCTestCase {
             }
         }
 
-        // Bright specular luminance (> 230.0) across all 7 hand-brushed terminal landmarks
-        let terminalLandmarks: [(String, Int, Int)] = [
-            ("prompt chevron", 242, 290),
-            ("command bar", 480, 295),
-            ("output row 1", 420, 392),
-            ("output row 2", 400, 438),
-            ("output row 3", 400, 480),
-            ("output row 4", 380, 578),
-            ("block cursor", 306, 650)
+        let activeCells: [(Int, Int)] = [
+            (318, 318),
+            (512, 512),
+            (318, 706),
+            (706, 706)
         ]
 
-        for (label, x, y) in terminalLandmarks {
+        for (x, y) in activeCells {
             let luma = tinted.pixel(x: x, y: y).luminance
             XCTAssertGreaterThan(
                 luma,
-                230.0,
-                "Expected Tinted \(label) at (\(x), \(y)) luminance (\(luma)) > 230.0"
+                210.0,
+                "Expected Tinted active matrix cell at (\(x), \(y)) luminance (\(luma)) > 210.0"
             )
         }
 
-        // Deep CRT glass contrast (< 35.0) in the dark screen cavity
-        let cavityLuma = tinted.pixel(x: 680, y: 500).luminance
-        XCTAssertLessThan(
-            cavityLuma,
-            35.0,
-            "Expected Tinted dark CRT screen cavity at (680, 500) luminance (\(cavityLuma)) < 35.0"
+        let cursorLuma = tinted.pixel(x: 706, y: 706).luminance
+        let bottomChevronLuma = tinted.pixel(x: 318, y: 706).luminance
+        XCTAssertGreaterThan(
+            cursorLuma,
+            bottomChevronLuma,
+            "Expected Tinted cursor cell (706, 706) (\(cursorLuma)) to be brighter than chevron cell (318, 706) (\(bottomChevronLuma))"
         )
+
+        let inactiveCells: [(Int, Int)] = [
+            (512, 318),
+            (706, 318),
+            (318, 512),
+            (706, 512),
+            (512, 706)
+        ]
+
+        for (x, y) in inactiveCells {
+            let luma = tinted.pixel(x: x, y: y).luminance
+            XCTAssertTrue(
+                (35.0...65.0).contains(luma),
+                "Expected Tinted inactive matrix cell at (\(x), \(y)) luminance (\(luma)) in 35.0...65.0"
+            )
+        }
     }
 
-    func testLightAndDarkIconsFeatureWarmAmberCommandStrokesAndGouacheBrushTexture() throws {
+    func testAmberMatrixGridSymmetryAndChromaticity() throws {
+        let tinted = try loadPNG(named: "AppIcon-1024-Tinted.png")
         let light = try loadPNG(named: "AppIcon-1024.png")
         let dark = try loadPNG(named: "AppIcon-1024-Dark.png")
 
-        let amberCommandLandmarks: [(String, Int, Int)] = [
-            ("prompt chevron", 242, 290),
-            ("command bar", 480, 295),
-            ("output row 1", 420, 392),
-            ("output row 2", 400, 438),
-            ("output row 3", 400, 480),
-            ("output row 4", 380, 578)
+        let cardinalDirections: [(Int, Int)] = [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1)
+        ]
+
+        var reaches: [Int] = []
+        for (dx, dy) in cardinalDirections {
+            var reach = 0
+            while true {
+                let nx = 512 + dx * (reach + 1)
+                let ny = 512 + dy * (reach + 1)
+                guard nx >= 0, nx < tinted.width, ny >= 0, ny < tinted.height else { break }
+                if tinted.pixel(x: nx, y: ny).luminance > 128.0 {
+                    reach += 1
+                } else {
+                    break
+                }
+            }
+            XCTAssertTrue(
+                (73...75).contains(reach),
+                "Expected center tile reach along (\(dx), \(dy)) (\(reach)) to be in 73...75"
+            )
+            reaches.append(reach)
+        }
+
+        if let minReach = reaches.min(), let maxReach = reaches.max() {
+            XCTAssertLessThanOrEqual(
+                maxReach - minReach,
+                1,
+                "Expected 4-way cardinal reaches \(reaches) around (512, 512) to agree within <= 1 pixel"
+            )
+        }
+
+        let activeCells: [(Int, Int)] = [
+            (318, 318),
+            (512, 512),
+            (318, 706),
+            (706, 706)
+        ]
+
+        let inactiveCells: [(Int, Int)] = [
+            (512, 318),
+            (706, 318),
+            (318, 512),
+            (706, 512),
+            (512, 706)
         ]
 
         for (variantName, image) in [("Light", light), ("Dark", dark)] {
-            for (label, x, y) in amberCommandLandmarks {
+            for (x, y) in activeCells {
                 let px = image.pixel(x: x, y: y)
                 XCTAssertGreaterThan(
                     px.r,
                     220,
-                    "Expected \(variantName) \(label) at (\(x), \(y)) red channel (\(px.r)) > 220"
+                    "Expected \(variantName) active cell at (\(x), \(y)) red (\(px.r)) > 220"
                 )
                 XCTAssertGreaterThan(
                     px.r,
                     px.g,
-                    "Expected \(variantName) \(label) at (\(x), \(y)) red (\(px.r)) > green (\(px.g))"
+                    "Expected \(variantName) active cell at (\(x), \(y)) red (\(px.r)) > green (\(px.g))"
                 )
                 XCTAssertGreaterThan(
                     px.g,
                     px.b,
-                    "Expected \(variantName) \(label) at (\(x), \(y)) green (\(px.g)) > blue (\(px.b))"
+                    "Expected \(variantName) active cell at (\(x), \(y)) green (\(px.g)) > blue (\(px.b))"
                 )
             }
 
-            let cursorLuma = image.pixel(x: 306, y: 650).luminance
-            XCTAssertGreaterThan(
-                cursorLuma,
-                210.0,
-                "Expected \(variantName) cream-gold block cursor at (306, 650) luminance (\(cursorLuma)) > 210.0"
-            )
-
-            var luminances: [Double] = []
-            luminances.reserveCapacity((760 - 220 + 1) * (680 - 240 + 1))
-
-            for y in 240...680 {
-                for x in 220...760 {
-                    luminances.append(image.pixel(x: x, y: y).luminance)
-                }
+            for (x, y) in inactiveCells {
+                let px = image.pixel(x: x, y: y)
+                XCTAssertGreaterThanOrEqual(
+                    px.b,
+                    px.r,
+                    "Expected \(variantName) inactive cool-slate cell at (\(x), \(y)) blue (\(px.b)) >= red (\(px.r))"
+                )
+                let luma = px.luminance
+                XCTAssertTrue(
+                    (15.0...55.0).contains(luma),
+                    "Expected \(variantName) inactive cell at (\(x), \(y)) luminance (\(luma)) in 15.0...55.0"
+                )
             }
-
-            let count = Double(luminances.count)
-            let meanLuma = luminances.reduce(0.0, +) / count
-            let variance = luminances.reduce(0.0) { acc, l in
-                let d = l - meanLuma
-                return acc + d * d
-            } / count
-            let stdDev = sqrt(variance)
-
-            XCTAssertGreaterThan(
-                stdDev,
-                8.0,
-                "Expected \(variantName) CRT screen gouache brush/scanline luminance stdDev (\(stdDev)) > 8.0"
-            )
         }
     }
 }
